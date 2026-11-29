@@ -535,6 +535,7 @@ class SyncHostsTests(unittest.TestCase):
       "sannux-data/workspaces/user-project/code",
       "sannux-data/worktrees/user-project/feature/code",
       "sannux-data/WIP/project/notes.md",
+      "sannux-data/services/immich/.env",
       "sannux-data/backups/fedora-network/snapshot/system-connections/private.conf",
       "Desktop/tutoriais_e_cursos/omxterm-issue-278/source.txt",
     ]

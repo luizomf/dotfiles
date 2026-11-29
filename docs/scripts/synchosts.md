@@ -42,7 +42,7 @@ not write its old state back, and keep backups for recovery.
 | `~/.agents/skills/`             | Whole directory                                                                                                               |
 | `~/.pi/`                        | Whole directory; known auth uses the separate flow below                                                                      |
 | `~/.claude/`                    | Settings, `CLAUDE.md`, skills, agents, commands, and per-project `memory/` only; sessions, caches, and credentials stay local |
-| `~/sannux-data/`                | Whole directory except `workspaces/`, `worktrees/`, `WIP/`, and `backups/fedora-network/`                                     |
+| `~/sannux-data/`                | Whole directory except `workspaces/`, `worktrees/`, `WIP/`, `services/`, and `backups/fedora-network/`                        |
 | `~/.ollama/service/`            | Whole directory                                                                                                               |
 | `~/.config/omxterm/`            | Whole directory                                                                                                               |
 | `~/.codex/`                     | **Only `auth.json`, with `--sync-auth`**                                                                                      |
