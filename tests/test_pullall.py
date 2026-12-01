@@ -150,6 +150,19 @@ class PullAllTests(unittest.TestCase):
       ["dotfiles", "dotfiles", "docs"],
     )
 
+  def test_service_checkouts_are_pulled_but_not_nested_ones(self):
+    services = self.home / "sannux-data" / "services"
+    self.repository(services / "immich")
+    (services / "plain").mkdir()
+    self.repository(services / "native" / "upstream")
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("2 updated, 0 dirty, 0 non-repository, 0 failed", result.stdout)
+    self.assertEqual(
+      (self.home / "pulls").read_text().splitlines(),
+      ["dotfiles", "immich"],
+    )
+
   def test_timed_out_pull_is_reported_and_remaining_repositories_continue(self):
     self.repository(self.projects / "updated")
     result = self.run_pullall(STALLED_REPO="dotfiles")

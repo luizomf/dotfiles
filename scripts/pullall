@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# pullall — fast-forward ~/dotfiles, ~/sannux-data/docs (if present), and the
-# Git checkouts directly under PROJECTS_DIR (or one level below a non-repository
-# child). Dirty checkouts are skipped; one failure does not stop the others.
+# pullall — fast-forward ~/dotfiles, ~/sannux-data/docs (if present), the Git
+# checkouts directly under ~/sannux-data/services, and the Git checkouts directly
+# under PROJECTS_DIR (or one level below a non-repository child). Dirty checkouts are skipped; one failure does not stop the others.
 # Each pull has a 60s timeout (GNU timeout or gtimeout is required; there is no
 # unbounded fallback). An interrupted pull is not rolled back: inspect the
 # checkout before retrying. Test: python3 -m unittest tests.test_pullall
@@ -105,6 +105,14 @@ wiki="${HOME}/sannux-data/docs"
 if [[ -e "$wiki/.git" || -L "$wiki/.git" ]]; then
   pull_repository "$wiki"
 fi
+# Service deployment checkouts. Only direct children are pulled:
+# a nested checkout (like a pinned, patched upstream) is never pulled.
+for repository in "${HOME}/sannux-data/services"/*/; do
+  repository=${repository%/}
+  if [[ -e "$repository/.git" || -L "$repository/.git" ]]; then
+    pull_repository "$repository"
+  fi
+done
 
 if ! repositories_file=$(mktemp "${TMPDIR:-/tmp}/pullall.XXXXXX"); then
   fail 'repository list creation; projects not attempted' 1
