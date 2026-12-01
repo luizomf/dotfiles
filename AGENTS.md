@@ -56,6 +56,6 @@ Preserve personal preferences and keep changes focused on the requested task.
   commands in both discovery lists in `pyproject.toml`.
 - For `scripts/bq` changes, run `python3 -m unittest tests/test_bq.py`.
 - Review the diff for correctness and public-data safety. Commit and push the
-  task's changes to the intended branch unless asked otherwise. Report checks
-  run, blockers, and any required restart or migration; do not silently apply
-  it.
+  task's changes to the intended branch right away (`git pull --rebase` first)
+  unless asked otherwise, so nothing is left behind. Report checks run,
+  blockers, and any required restart or migration; do not silently apply it.

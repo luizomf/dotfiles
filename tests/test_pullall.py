@@ -136,18 +136,20 @@ class PullAllTests(unittest.TestCase):
       {"dotfiles", "direct", "nested repo"},
     )
 
-  def test_wiki_checkout_is_pulled_only_when_present(self):
+  def test_private_checkouts_are_pulled_only_when_present(self):
     (self.home / "sannux-data" / "docs").mkdir(parents=True)
+    (self.home / "sannux-data" / "infra").mkdir(parents=True)
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("1 updated, 0 dirty, 0 non-repository, 0 failed", result.stdout)
     self.repository(self.home / "sannux-data" / "docs")
+    self.repository(self.home / "sannux-data" / "infra")
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("2 updated, 0 dirty, 0 non-repository, 0 failed", result.stdout)
+    self.assertIn("3 updated, 0 dirty, 0 non-repository, 0 failed", result.stdout)
     self.assertEqual(
       (self.home / "pulls").read_text().splitlines(),
-      ["dotfiles", "dotfiles", "docs"],
+      ["dotfiles", "dotfiles", "docs", "infra"],
     )
 
   def test_service_checkouts_are_pulled_but_not_nested_ones(self):
