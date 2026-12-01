@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
+# restart_vpn: restart the WireGuard interface wg0 (wg-quick down, then up).
+#
+# Does nothing, and says why, on a host that no longer uses WireGuard: a Mac
+# whose com.om.wg0 LaunchDaemon is disabled, or a Linux host with neither a
+# wg0 interface nor an enabled wg-quick@wg0 unit. Bringing wg0 up there would
+# start a full tunnel next to Tailscale.
 
 set -euo pipefail
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  if launchctl print-disabled system 2>/dev/null | grep -q '"com.om.wg0" => disabled'; then
+    echo "restart_vpn: WireGuard is retired on this Mac (com.om.wg0 is disabled); nothing to do." >&2
+    exit 0
+  fi
+elif ! ip link show wg0 >/dev/null 2>&1 &&
+  ! systemctl is-enabled --quiet wg-quick@wg0 2>/dev/null; then
+  echo "restart_vpn: no wg0 here (no interface, wg-quick@wg0 not enabled); nothing to do." >&2
+  exit 0
+fi
 
 sudo wg-quick down wg0 >/dev/null 2>&1 || true
 sudo wg-quick up wg0
