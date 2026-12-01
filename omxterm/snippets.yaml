@@ -35,7 +35,7 @@ snippets:
         ssh nas '/home/luizotavio/scripts/restart_vpn';
         prline;
 
-      ping -n -c 3 192.168.0.109;
+      ping -n -c 3 m4128.local;
       echo '\n';
       ping -n -c 3 10.100.0.109;
       echo '\n';
