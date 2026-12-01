@@ -9,7 +9,9 @@
 set -euo pipefail
 
 if [[ "$(uname -s)" == Darwin ]]; then
-  if launchctl print-disabled system 2>/dev/null | grep -q '"com.om.wg0" => disabled'; then
+  # Read it first: `| grep -q` under pipefail can fail on SIGPIPE.
+  disabled=$(launchctl print-disabled system 2>/dev/null || true)
+  if grep -q '"com.om.wg0" => disabled' <<<"$disabled"; then
     echo "restart_vpn: WireGuard is retired on this Mac (com.om.wg0 is disabled); nothing to do." >&2
     exit 0
   fi
