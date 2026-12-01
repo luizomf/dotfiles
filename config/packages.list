@@ -250,7 +250,6 @@ darwin,apt,fedora,arch brew tree-sitter-cli
 darwin,apt brew vhs
 darwin brew watch
 darwin brew wget
-darwin brew wireguard-tools
 darwin,apt,fedora,arch brew woff2
 darwin brew wrk
 darwin brew xxhash
