@@ -9,7 +9,10 @@ shuts the UPS down or runs a test.
 
 Credentials: a dedicated module user (never the phone app's: the module keeps
 one session per user). Read from UPS_USER/UPS_PASS, or from
-~/.config/ups/module.env (KEY=VALUE lines, mode 600).
+~/.config/ups/module.env (KEY=VALUE lines, mode 600). Treat that password as
+able to switch the UPS off. The module's self-signed certificate is pinned by
+its SHA-256 (UPS_CERT_SHA256, same sources): any other certificate is refused
+before the password is sent.
 
 A wrong password (S002) writes ~/.cache/ups-status/bad-login and the script
 refuses to log in again until that file is removed: failed logins count toward
@@ -21,15 +24,16 @@ Exit: 0 mains, 1 battery, 2 unknown (never treat unknown as battery).
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
 import os
 import ssl
 import sys
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
-BASE = os.environ.get("UPS_URL", "https://192.168.0.9")
+HOST = os.environ.get("UPS_HOST", "192.168.0.9")
 ENV_FILE = Path.home() / ".config/ups/module.env"
 BAD_LOGIN = Path.home() / ".cache/ups-status/bad-login"
 
@@ -40,54 +44,58 @@ class UpsError(RuntimeError):
   """Any reason the status is unknown."""
 
 
-def tls_context() -> ssl.SSLContext:
-  # The module's certificate is self-signed and names no host we can check.
-  context = ssl.create_default_context()
-  context.check_hostname = False
-  context.verify_mode = ssl.CERT_NONE
-  return context
-
-
-def credentials() -> tuple[str | None, str | None]:
+def settings() -> dict[str, str]:
   values: dict[str, str] = {}
   if ENV_FILE.exists():
     for line in ENV_FILE.read_text().splitlines():
       key, sep, value = line.partition("=")
       if sep and not key.startswith("#"):
         values[key.strip()] = value.strip()
-  user = os.environ.get("UPS_USER") or values.get("UPS_USER")
-  password = os.environ.get("UPS_PASS") or values.get("UPS_PASS")
-  return user, password
+  for key in ("UPS_USER", "UPS_PASS", "UPS_CERT_SHA256"):
+    if os.environ.get(key):
+      values[key] = os.environ[key]
+  return values
 
 
 def call(
+  pin: str,
   method: str,
   path: str,
   query: dict[str, str] | None = None,
   headers: dict[str, str] | None = None,
 ) -> Json:
-  url = BASE + path + ("?" + urllib.parse.urlencode(query) if query else "")
-  if not url.startswith("https://"):
-    msg = f"refusing non-HTTPS URL: {url}"
-    raise UpsError(msg)
-  request = urllib.request.Request(  # noqa: S310 - https only, checked above
-    url, data=b"" if method == "POST" else None, method=method
-  )
-  for key, value in (headers or {}).items():
-    request.add_header(key, value)
-  with urllib.request.urlopen(request, timeout=10, context=tls_context()) as resp:  # noqa: S310
-    return json.loads(resp.read().decode("utf-8", "replace"))
+  context = ssl.create_default_context()
+  context.check_hostname = False  # self-signed, no usable name: pinned instead
+  context.verify_mode = ssl.CERT_NONE
+  conn = http.client.HTTPSConnection(HOST, 443, timeout=10, context=context)
+  try:
+    conn.connect()
+    der = conn.sock.getpeercert(binary_form=True)  # type: ignore[union-attr]
+    seen = hashlib.sha256(der or b"").hexdigest()
+    if seen != pin.replace(":", "").lower():
+      msg = f"certificate mismatch at {HOST} (sha256 {seen})"
+      raise UpsError(msg)
+    url = path + ("?" + urllib.parse.urlencode(query) if query else "")
+    body = b"" if method == "POST" else None
+    conn.request(method, url, body=body, headers=headers or {})
+    return json.loads(conn.getresponse().read().decode("utf-8", "replace"))
+  finally:
+    conn.close()
 
 
 def read_status() -> Json:
   if BAD_LOGIN.exists():
     msg = f"wrong password earlier; fix it, then rm {BAD_LOGIN}"
     raise UpsError(msg)
-  user, password = credentials()
-  if not user or not password:
-    msg = f"no credentials (UPS_USER/UPS_PASS or {ENV_FILE})"
+  conf = settings()
+  user, password, pin = (
+    conf.get(k) for k in ("UPS_USER", "UPS_PASS", "UPS_CERT_SHA256")
+  )
+  if not user or not password or not pin:
+    msg = f"missing UPS_USER, UPS_PASS or UPS_CERT_SHA256 (env or {ENV_FILE})"
     raise UpsError(msg)
   login = call(
+    pin,
     "POST",
     "/sms/mobile/login/",
     {
@@ -107,6 +115,7 @@ def read_status() -> Json:
     msg = f"login failed: {status}"
     raise UpsError(msg)
   data = call(
+    pin,
     "GET",
     "/sms/mobile/medidores/",
     headers={"token": str(login["token"]), "deployid": str(login["deployId"])},
