@@ -164,6 +164,9 @@ prline
 
 project_excludes=(
   --exclude='.git'
+  # Host-specific: only the DNS host has a valid one; newest-mtime merging once
+  # spread a stale copy there and broke DNS.
+  --exclude='/pi-hole/.env'
   --exclude='*.db'
   --exclude='*.db-*'
   --exclude='*.sqlite'
