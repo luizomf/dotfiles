@@ -1,0 +1,158 @@
+#!/usr/bin/env -S python3 -I
+# Copyright (c) 2026 Luiz Otávio Miranda
+"""ups-status: is the UPS on mains or on battery? Asks its Wi-Fi module.
+
+The SMS Gamer UPS's Wi-Fi module serves PowerView Mobile's REST API on HTTPS
+443 (self-signed cert). This script only logs in and reads
+/sms/mobile/medidores/. It never calls /sms/mobile/disparo: that endpoint
+shuts the UPS down or runs a test.
+
+Credentials: a dedicated module user (never the phone app's: the module keeps
+one session per user). Read from UPS_USER/UPS_PASS, or from
+~/.config/ups/module.env (KEY=VALUE lines, mode 600).
+
+A wrong password (S002) writes ~/.cache/ups-status/bad-login and the script
+refuses to log in again until that file is removed: failed logins count toward
+a lockout on the module.
+
+Usage: ups-status [--json]
+Exit: 0 mains, 1 battery, 2 unknown (never treat unknown as battery).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE = os.environ.get("UPS_URL", "https://192.168.0.9")
+ENV_FILE = Path.home() / ".config/ups/module.env"
+BAD_LOGIN = Path.home() / ".cache/ups-status/bad-login"
+
+Json = dict[str, object]
+
+
+class UpsError(RuntimeError):
+  """Any reason the status is unknown."""
+
+
+def tls_context() -> ssl.SSLContext:
+  # The module's certificate is self-signed and names no host we can check.
+  context = ssl.create_default_context()
+  context.check_hostname = False
+  context.verify_mode = ssl.CERT_NONE
+  return context
+
+
+def credentials() -> tuple[str | None, str | None]:
+  values: dict[str, str] = {}
+  if ENV_FILE.exists():
+    for line in ENV_FILE.read_text().splitlines():
+      key, sep, value = line.partition("=")
+      if sep and not key.startswith("#"):
+        values[key.strip()] = value.strip()
+  user = os.environ.get("UPS_USER") or values.get("UPS_USER")
+  password = os.environ.get("UPS_PASS") or values.get("UPS_PASS")
+  return user, password
+
+
+def call(
+  method: str,
+  path: str,
+  query: dict[str, str] | None = None,
+  headers: dict[str, str] | None = None,
+) -> Json:
+  url = BASE + path + ("?" + urllib.parse.urlencode(query) if query else "")
+  if not url.startswith("https://"):
+    msg = f"refusing non-HTTPS URL: {url}"
+    raise UpsError(msg)
+  request = urllib.request.Request(  # noqa: S310 - https only, checked above
+    url, data=b"" if method == "POST" else None, method=method
+  )
+  for key, value in (headers or {}).items():
+    request.add_header(key, value)
+  with urllib.request.urlopen(request, timeout=10, context=tls_context()) as resp:  # noqa: S310
+    return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def read_status() -> Json:
+  if BAD_LOGIN.exists():
+    msg = f"wrong password earlier; fix it, then rm {BAD_LOGIN}"
+    raise UpsError(msg)
+  user, password = credentials()
+  if not user or not password:
+    msg = f"no credentials (UPS_USER/UPS_PASS or {ENV_FILE})"
+    raise UpsError(msg)
+  login = call(
+    "POST",
+    "/sms/mobile/login/",
+    {
+      "username": user,
+      "password": password,
+      "iddevice": "ups-status",
+      "sodevice": "android",
+    },
+  )
+  status = login.get("responseStatus")
+  if status == "S002":
+    BAD_LOGIN.parent.mkdir(parents=True, exist_ok=True)
+    BAD_LOGIN.write_text("S002 wrong user or password\n")
+    msg = "login refused: wrong user or password (S002)"
+    raise UpsError(msg)
+  if status != "S001":
+    msg = f"login failed: {status}"
+    raise UpsError(msg)
+  data = call(
+    "GET",
+    "/sms/mobile/medidores/",
+    headers={"token": str(login["token"]), "deployid": str(login["deployId"])},
+  )
+  if data.get("responseStatus") != "S001":
+    msg = f"read failed: {data.get('responseStatus')}"
+    raise UpsError(msg)
+  return data
+
+
+def summarize(data: Json) -> tuple[str, Json, Json]:
+  states: Json = {s.get("nome"): s.get("valor") for s in data.get("estados", [])}  # type: ignore[union-attr]
+  readings: Json = {
+    m.get("nome"): m.get("fases", {}).get("valor")  # type: ignore[union-attr]
+    for m in data.get("medidores", [])  # type: ignore[union-attr]
+  }
+  mains = states.get("Rede Eletrica")
+  if mains is True:
+    return "mains", states, readings
+  if mains is False:
+    return "battery", states, readings
+  return "unknown", states, readings
+
+
+def main() -> int:
+  as_json = "--json" in sys.argv[1:]
+  error = None
+  try:
+    mode, states, readings = summarize(read_status())
+  except (OSError, ValueError, KeyError, UpsError) as exc:
+    mode, states, readings, error = "unknown", {}, {}, str(exc)
+  if as_json:
+    payload = {"mode": mode, "error": error, "states": states, "readings": readings}
+    print(json.dumps(payload, ensure_ascii=False))
+  elif error:
+    print(f"unknown: {error}")
+  else:
+    print(
+      f"{mode} in={readings.get('Tensao de Entrada')}V"
+      f" out={readings.get('Tensao de Saida')}V"
+      f" battery={readings.get('Nivel da Bateria')}%"
+      f" load={readings.get('Potencia de Saida')}%"
+      f" temp={readings.get('Temperatura')}C"
+    )
+  return {"mains": 0, "battery": 1}.get(mode, 2)
+
+
+if __name__ == "__main__":
+  sys.exit(main())
