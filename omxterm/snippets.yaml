@@ -34,12 +34,11 @@ snippets:
       Codex Ollama, Pi and Agy
     execute: true
 
-  - name: Clear Docker History, Volumes and Networks
+  - name: Clear Docker History and Networks
     body: |2-
        docker stop `docker ps -q -a` ;
       docker builder prune -f ;
       docker system prune -f ;
-      docker volume prune -f ;
       docker builder prune -f ;
       docker network prune -f ;
       docker builder history rm --all ;
