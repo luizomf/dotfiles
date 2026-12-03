@@ -139,7 +139,7 @@ run_ping() {
   else
     (( cycle_failures += 1 ))
     log "$label ping FAILED (rc=$rc): $(printf '%s' "$err" | tr '\n' ' ')"
-    inbox_ping_failed "$label" "$rc" "$err"
+    inbox_ping_failed "$label" "$rc" "${err:0:2000}"
   fi
 }
 
