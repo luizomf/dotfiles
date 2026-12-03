@@ -64,7 +64,7 @@ RUN_BUDGET = 60  # Stop starting new alerts after this; the rest wait.
 # Anything else (421 Host check, 5xx, a proxy page) means "retry next run".
 PERMANENT_REJECT = {400, 413, 422}
 SECRET = re.compile(
-  r"""(?i)(\bbearer\s+|\b(?:\w*token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["']?)"""
+  r"""(?i)(\bbearer\s+|\b\w*(?:token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["']?)"""
   r"""[^\s"'&,;]+"""
   r"|\b(?:sk-|ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_-]{8,}"
 )
