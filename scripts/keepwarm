@@ -76,8 +76,13 @@ inbox_ping_failed() {
   marker="$state_dir/failing-${label//\//_}"
   # shellcheck disable=SC2016 # Python source, not shell.
   response="$(python3 -c '
-import json, os, socket, sys
+import json, os, re, socket, sys
 label, rc, err, host = sys.argv[1:5]
+# Mask obvious secrets: this inbox has no auth.
+err = re.sub(
+    r"(?i)(\bbearer\s+|\b(?:\w*token|password|passwd|secret|api[_-]?key)[\"\x27]?\s*[=:]\s*[\"\x27]?)"
+    r"[^\s\"\x27&,;]+|\b(?:sk-|ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_-]{8,}",
+    lambda m: (m.group(1) or "") + "***", err)
 print(json.dumps({
     "author": "keepwarm-" + host, "host": host, "project": "keepwarm",
     "category": "alert", "priority": "high", "tags": ["keepwarm", "login"],

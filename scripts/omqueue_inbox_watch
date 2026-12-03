@@ -15,15 +15,17 @@ message with a repeat count until it is marked done.
 Environment:
   OMQUEUE_WATCH_INBOX  Inbox URL (default http://127.0.0.1:3788); "" or "none"
                        turns posting off (state still advances).
-  OMQUEUE_WATCH_SKIP   Comma-separated labels to ignore (default
-                       daily-paper-automation, which reports its own outcome).
-                       The watcher's own label is always ignored.
+  OMQUEUE_WATCH_SKIP   Comma-separated labels to ignore (default none). The
+                       watcher's own label is always ignored.
   OMQUEUE_WATCH_STATE  State file (default
                        ${XDG_STATE_HOME:-~/.local/state}/omqueue-inbox-watch/seen).
 
-The first run only records what already failed and posts one low note with the
-backlog count. Best effort: bounded calls, one warning line on a problem, and
-always exit 0. If a post fails, that failure and the rest wait for the next run.
+The first run (or an unreadable state file) only records what already failed
+and posts one low note with the backlog count. Best effort: bounded calls, a
+time budget per run, one warning line per problem, and always exit 0. If the
+inbox is down, that failure and the rest wait for the next run; if one Job
+can't be inspected, it gets a short alert instead. Obvious secrets in the text
+(Bearer tokens, token=, password=, api_key=, sk-..., ghp_...) are masked.
 """
 
 from __future__ import annotations
@@ -33,9 +35,11 @@ import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -43,7 +47,7 @@ from pathlib import Path
 from typing import Any, cast
 
 OWN_LABEL = "omqueue-inbox-watch"
-DEFAULT_SKIP = "daily-paper-automation"
+DEFAULT_SKIP = ""
 STATES = "failed,unknown"
 PAGE_LIMIT = 200
 MAX_PAGES = 10
@@ -54,14 +58,26 @@ STDERR_LINES = 20
 MAX_LINE = 400
 OMQUEUE_TIMEOUT = 30
 POST_TIMEOUT = 5
-HTTP_CLIENT_ERROR = 400
-HTTP_SERVER_ERROR = 500
+POST_DEADLINE = 10  # The whole post; the socket timeout bounds each read only.
+RUN_BUDGET = 60  # Stop starting new alerts after this; the rest wait.
+# Statuses that mean "this message is bad": retrying the same one can't help.
+# Anything else (421 Host check, 5xx, a proxy page) means "retry next run".
+PERMANENT_REJECT = {400, 413, 422}
+SECRET = re.compile(
+  r"""(?i)(\bbearer\s+|\b(?:\w*token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*["']?)"""
+  r"""[^\s"'&,;]+"""
+  r"|\b(?:sk-|ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_-]{8,}"
+)
 
 Json = dict[str, Any]
 
 
 class InboxDownError(Exception):
   pass
+
+
+def mask_secrets(text: str) -> str:
+  return SECRET.sub(lambda match: (match.group(1) or "") + "***", text)
 
 
 def obj(value: Any) -> Json:  # noqa: ANN401 - parsed JSON is untyped.
@@ -118,9 +134,13 @@ def state_file() -> Path:
 
 
 def load_seen(path: Path) -> set[str] | None:
+  """Return the seen keys, or None to start over as a first run."""
   try:
     return set(path.read_text(encoding="utf-8").split())
   except FileNotFoundError:
+    return None
+  except (OSError, UnicodeDecodeError) as error:
+    warn(f"unreadable state file {path} ({error}); starting over without alerts")
     return None
 
 
@@ -206,13 +226,10 @@ def build_alert(job: Json, detail: Json, host: str) -> Json:
   if stderr_output.get("artifactId"):
     body += f"; stderr completo: `omqueue output read {stderr_output['artifactId']}`"
   body += "\n"
+  body = mask_secrets(body)
 
   # Unlabeled: the same command (Trigger input) failing again is one message.
   digest = str(obj(detail.get("job")).get("triggerInputSha256") or job_id)
-  dedupe_name = str(label) if label is not None else f"input-{digest[:16]}"
-  if len(dedupe_name) > MAX_DEDUPE_NAME:
-    dedupe_name = hashlib.sha256(dedupe_name.encode()).hexdigest()[:32]
-
   origin = obj(job.get("origin"))
   return {
     "author": f"omqueue-{host}",
@@ -231,8 +248,46 @@ def build_alert(job: Json, detail: Json, host: str) -> Json:
       "exit_code": exit_code,
       "schedule_id": origin.get("scheduleId"),
     },
-    "dedupe_key": f"omqueue-{host}-{dedupe_name}",
+    "dedupe_key": dedupe_key(host, label, digest),
   }
+
+
+def dedupe_key(host: str, label: Any, digest: str) -> str:  # noqa: ANN401
+  dedupe_name = str(label) if label is not None else f"input-{digest[:16]}"
+  if len(dedupe_name) > MAX_DEDUPE_NAME:
+    dedupe_name = hashlib.sha256(dedupe_name.encode()).hexdigest()[:32]
+  return f"omqueue-{host}-{dedupe_name}"
+
+
+def minimal_alert(job: Json, host: str, error: Exception) -> Json:
+  """A short alert for a Job whose details couldn't be read."""
+  job_id = str(job.get("jobId"))
+  label = job.get("label")
+  name = label if label is not None else "(sem rótulo)"
+  state = job.get("state")
+  reason = one_line(mask_secrets(f"{type(error).__name__}: {error}"), 300)
+  body = (
+    f"- Label: `{name}`\n- Job: `{job_id}`\n- Estado: `{state}`\n\n"
+    f"Detalhes indisponíveis: {reason}\n\n"
+    f"Inspecionar no {host}: `omqueue job inspect {job_id}`\n"
+  )
+  return {
+    "author": f"omqueue-{host}",
+    "host": host,
+    "project": "omqueue",
+    "category": "alert",
+    "priority": "high",
+    "tags": ["omqueue"],
+    "title": one_line(f"Job da fila terminou {state} no {host}: {name}", 200),
+    "body": body,
+    "context": {"job_id": job_id, "label": label, "state": state},
+    "dedupe_key": dedupe_key(host, label, job_id),
+  }
+
+
+def on_alarm(_signum: int, _frame: object) -> None:
+  message = "post took too long"
+  raise TimeoutError(message)
 
 
 def post(inbox: str, message: Json) -> None:
@@ -244,18 +299,24 @@ def post(inbox: str, message: Json) -> None:
     method="POST",
   )
   opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+  # The socket timeout bounds each read; the alarm bounds a server that trickles.
+  previous = signal.signal(signal.SIGALRM, on_alarm)
+  signal.alarm(POST_DEADLINE)
   try:
-    with opener.open(request, timeout=POST_TIMEOUT):
-      return
+    with opener.open(request, timeout=POST_TIMEOUT) as response:
+      response.read()
   except urllib.error.HTTPError as error:
-    if HTTP_CLIENT_ERROR <= error.code < HTTP_SERVER_ERROR:
+    if error.code in PERMANENT_REJECT:
       body = error.read().decode("utf-8", "replace")
-      warn(f"inbox rejected alert ({error.code}): {one_line(body, 300)}")
+      warn(f"inbox rejected alert ({error.code}), dropping it: {one_line(body, 300)}")
       return
     message_text = f"HTTP {error.code}"
     raise InboxDownError(message_text) from error
   except (OSError, TimeoutError) as error:
-    raise InboxDownError(str(error)) from error
+    raise InboxDownError(str(error) or type(error).__name__) from error
+  finally:
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
 
 
 def first_run(inbox: str | None, host: str, path: Path) -> None:
@@ -293,6 +354,7 @@ def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
     first_run(inbox, host, path)
     return
 
+  started = time.monotonic()
   jobs, complete = failed_jobs()
   current = {job_key(job) for job in jobs}
   # Oldest first, so the inbox order follows the queue order.
@@ -303,17 +365,22 @@ def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
       if job.get("label") in skip or not inbox:
         seen.add(job_key(job))
         continue
-      if posted >= MAX_POSTS:
+      if posted >= MAX_POSTS or time.monotonic() - started > RUN_BUDGET:
         break
-      detail = obj(omqueue("job", "inspect", job["jobId"]).get("job"))
-      post(inbox, build_alert(job, detail, host))
+      try:
+        detail = obj(omqueue("job", "inspect", job["jobId"]).get("job"))
+        alert = build_alert(job, detail, host)
+      except Exception as error:  # noqa: BLE001 - one bad Job must not block the rest.
+        warn(f"job {job.get('jobId')}: details unavailable ({type(error).__name__})")
+        alert = minimal_alert(job, host, error)
+      post(inbox, alert)
       posted += 1
       seen.add(job_key(job))
   except InboxDownError as error:
     warn(f"inbox unreachable at {inbox} ({error}); will retry next run")
   finally:
-    # Forget keys that left the list, unless the list was cut short.
-    save_seen(path, (seen & current) if complete else seen)
+    # Forget keys that left the list, unless the list was cut short or empty.
+    save_seen(path, (seen & current) if complete and jobs else seen)
 
 
 def main() -> None:
