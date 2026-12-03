@@ -32,6 +32,7 @@ include = [
   "scripts/bq",
   "scripts/clear_sannux_transients",
   "scripts/genimage-server",
+  "scripts/omqueue_inbox_watch",
   "scripts/password_generator",
   "scripts/termbench",
 ]
@@ -76,6 +77,7 @@ include = [
   "scripts/bq",
   "scripts/clear_sannux_transients",
   "scripts/genimage-server",
+  "scripts/omqueue_inbox_watch",
   "scripts/password_generator",
   "scripts/termbench",
 ]

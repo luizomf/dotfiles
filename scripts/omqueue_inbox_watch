@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Luiz Otávio Miranda
+"""Post one local-inbox alert per OMQueue Job that ends failed or unknown.
+
+Usage: omqueue_inbox_watch
+
+Meant to run every few minutes from OMQueue itself. Each run lists Jobs in the
+failed or unknown state, skips the ones it already saw, and posts one high
+alert per new failure: label, outcome, exit code, the last stderr lines, and
+the commands to inspect it. A Job cancelled by a person is not a failure.
+
+The dedupe_key is per host and label, so a Job failing every hour is one inbox
+message with a repeat count until it is marked done.
+
+Environment:
+  OMQUEUE_WATCH_INBOX  Inbox URL (default http://127.0.0.1:3788); "" or "none"
+                       turns posting off (state still advances).
+  OMQUEUE_WATCH_SKIP   Comma-separated labels to ignore (default
+                       daily-paper-automation, which reports its own outcome).
+                       The watcher's own label is always ignored.
+  OMQUEUE_WATCH_STATE  State file (default
+                       ${XDG_STATE_HOME:-~/.local/state}/omqueue-inbox-watch/seen).
+
+The first run only records what already failed and posts one low note with the
+backlog count. Best effort: bounded calls, one warning line on a problem, and
+always exit 0. If a post fails, that failure and the rest wait for the next run.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any, cast
+
+OWN_LABEL = "omqueue-inbox-watch"
+DEFAULT_SKIP = "daily-paper-automation"
+STATES = "failed,unknown"
+PAGE_LIMIT = 200
+MAX_PAGES = 10
+MAX_POSTS = 20
+MAX_BACKLOG_LABELS = 30
+MAX_DEDUPE_NAME = 150
+STDERR_LINES = 20
+MAX_LINE = 400
+OMQUEUE_TIMEOUT = 30
+POST_TIMEOUT = 5
+HTTP_CLIENT_ERROR = 400
+HTTP_SERVER_ERROR = 500
+
+Json = dict[str, Any]
+
+
+class InboxDownError(Exception):
+  pass
+
+
+def obj(value: Any) -> Json:  # noqa: ANN401 - parsed JSON is untyped.
+  """Return value when it is a JSON object, else an empty one."""
+  return cast("Json", value) if isinstance(value, dict) else {}
+
+
+def warn(message: str) -> None:
+  print(f"omqueue_inbox_watch: {message}", file=sys.stderr)
+
+
+def omqueue(*arguments: str) -> Json:
+  # The personal wrapper on PATH finds Node, also in the clean Job environment.
+  command = ["omqueue", *arguments, "--json"]
+  completed = subprocess.run(  # noqa: S603
+    command,
+    capture_output=True,
+    text=True,
+    timeout=OMQUEUE_TIMEOUT,
+    check=False,
+  )
+  if completed.returncode != 0:
+    detail = (completed.stderr or completed.stdout).strip().splitlines()
+    message = detail[-1] if detail else f"exit {completed.returncode}"
+    text = f"omqueue {arguments[0]} {arguments[1]}: {message}"
+    raise RuntimeError(text)
+  return obj(json.loads(completed.stdout))
+
+
+def failed_jobs() -> tuple[list[Json], bool]:
+  """Return failed/unknown Jobs, newest first, and whether the list is complete."""
+  jobs: list[Json] = []
+  arguments = ["job", "list", "--state", STATES, "--limit", str(PAGE_LIMIT)]
+  cursor = None
+  for _ in range(MAX_PAGES):
+    page = omqueue(*arguments, *(["--cursor", cursor] if cursor else []))
+    jobs.extend(page.get("jobs", []))
+    cursor = page.get("nextCursor") if page.get("hasMore") else None
+    if not cursor:
+      return jobs, True
+  return jobs, False
+
+
+def job_key(job: Json) -> str:
+  attempt = obj(job.get("latestAttempt"))
+  return f"{job['jobId']}:{attempt.get('attemptId', '-')}:{job['state']}"
+
+
+def state_file() -> Path:
+  if os.environ.get("OMQUEUE_WATCH_STATE"):
+    return Path(os.environ["OMQUEUE_WATCH_STATE"])
+  base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+  return Path(base) / "omqueue-inbox-watch" / "seen"
+
+
+def load_seen(path: Path) -> set[str] | None:
+  try:
+    return set(path.read_text(encoding="utf-8").split())
+  except FileNotFoundError:
+    return None
+
+
+def save_seen(path: Path, seen: set[str]) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  temporary = path.with_suffix(f".{os.getpid()}.tmp")
+  temporary.write_text("".join(f"{key}\n" for key in sorted(seen)), encoding="utf-8")
+  temporary.replace(path)
+
+
+def preview_text(chunk: Json) -> str:
+  if chunk.get("encoding") == "base64":
+    return base64.b64decode(chunk.get("base64", "")).decode("utf-8", "replace")
+  return str(chunk.get("text", ""))
+
+
+def stderr_tail(output: Json) -> str:
+  if not output:
+    return "(sem stderr registrado)"
+  if output.get("availability") != "available":
+    return f"(stderr indisponível: {output.get('availability')})"
+  text = preview_text(obj(output.get("first")))
+  if output.get("omittedBytes"):
+    text += f"\n[... {output['omittedBytes']} bytes omitidos ...]\n"
+    text += preview_text(obj(output.get("tail")))
+  lines = [one_cut(line, MAX_LINE) for line in text.splitlines()[-STDERR_LINES:]]
+  # Keep the Markdown code fence intact.
+  return "\n".join(lines).replace("```", "'''") if lines else "(stderr vazio)"
+
+
+def one_cut(text: str, limit: int) -> str:
+  return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def one_line(text: str, limit: int) -> str:
+  return one_cut(" ".join(text.split()), limit)
+
+
+def local_time(instant: str | None) -> str:
+  if not instant:
+    return "?"
+  moment = datetime.fromisoformat(instant.replace("Z", "+00:00"))
+  return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+def host_name() -> str:
+  name = socket.gethostname().split(".")[0].lower()
+  return re.sub(r"[^a-z0-9._-]", "-", name).strip("-.") or "host"
+
+
+def build_alert(job: Json, detail: Json, host: str) -> Json:
+  job_id = job["jobId"]
+  label = job.get("label")
+  name = label if label is not None else "(sem rótulo)"
+  attempts: list[Any] = detail.get("attempts") or [None]
+  attempt = obj(attempts[-1])
+  outcome = obj(attempt.get("outcome"))
+  code = outcome.get("code") or obj(job.get("latestAttempt")).get("outcomeCode")
+  stderr_output = obj(obj(attempt.get("output")).get("stderr"))
+
+  if job["state"] == "unknown":
+    what = "terminou sem resultado conhecido"
+  elif attempt.get("state") == "timed_out" or code == "EXECUTION_TIMED_OUT":
+    what = "estourou o tempo"
+  else:
+    what = "falhou"
+  title = one_line(f"Job da fila {what} no {host}: {name}", 200)
+
+  trigger = obj(obj(detail.get("snapshot")).get("triggerInput"))
+  arguments: list[Any] = trigger.get("arguments") or []
+  command = shlex.join(
+    str(part) for part in [trigger.get("executable", ""), *arguments]
+  )
+  exit_code: Any = outcome.get("exitCode")
+  signal: Any = outcome.get("exitSignal")
+  lines = [
+    f"- Label: `{name}`",
+    f"- Job: `{job_id}` (tentativa {attempt.get('attemptNumber', '?')})",
+    f"- Estado: `{job['state']}`, resultado `{code}`"
+    + (f", saída {exit_code}" if exit_code is not None else "")
+    + (f", sinal {signal}" if signal else ""),
+    f"- Diagnóstico: {outcome.get('diagnostic') or '-'}",
+    f"- Terminou: {local_time(attempt.get('finishedAt'))}",
+  ]
+  if command.strip():
+    lines.append(f"- Comando: `{one_line(command, 500)}`")
+  body = "\n".join(lines)
+  body += f"\n\nÚltimas linhas do stderr:\n\n```\n{stderr_tail(stderr_output)}\n```\n"
+  body += f"\nInspecionar no {host}: `omqueue job inspect {job_id}`"
+  if stderr_output.get("artifactId"):
+    body += f"; stderr completo: `omqueue output read {stderr_output['artifactId']}`"
+  body += "\n"
+
+  # Unlabeled: the same command (Trigger input) failing again is one message.
+  digest = str(obj(detail.get("job")).get("triggerInputSha256") or job_id)
+  dedupe_name = str(label) if label is not None else f"input-{digest[:16]}"
+  if len(dedupe_name) > MAX_DEDUPE_NAME:
+    dedupe_name = hashlib.sha256(dedupe_name.encode()).hexdigest()[:32]
+
+  origin = obj(job.get("origin"))
+  return {
+    "author": f"omqueue-{host}",
+    "host": host,
+    "project": "omqueue",
+    "category": "alert",
+    "priority": "high",
+    "tags": ["omqueue"],
+    "title": title,
+    "body": body,
+    "context": {
+      "job_id": job_id,
+      "label": label,
+      "state": job["state"],
+      "outcome_code": code,
+      "exit_code": exit_code,
+      "schedule_id": origin.get("scheduleId"),
+    },
+    "dedupe_key": f"omqueue-{host}-{dedupe_name}",
+  }
+
+
+def post(inbox: str, message: Json) -> None:
+  """Post a message. Raise InboxDownError when a retry later could work."""
+  request = urllib.request.Request(  # noqa: S310 - URL comes from our own config.
+    f"{inbox.rstrip('/')}/api/messages",
+    data=json.dumps(message).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+  )
+  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+  try:
+    with opener.open(request, timeout=POST_TIMEOUT):
+      return
+  except urllib.error.HTTPError as error:
+    if HTTP_CLIENT_ERROR <= error.code < HTTP_SERVER_ERROR:
+      body = error.read().decode("utf-8", "replace")
+      warn(f"inbox rejected alert ({error.code}): {one_line(body, 300)}")
+      return
+    message_text = f"HTTP {error.code}"
+    raise InboxDownError(message_text) from error
+  except (OSError, TimeoutError) as error:
+    raise InboxDownError(str(error)) from error
+
+
+def first_run(inbox: str | None, host: str, path: Path) -> None:
+  jobs, _ = failed_jobs()
+  save_seen(path, {job_key(job) for job in jobs})
+  if not jobs or not inbox:
+    return
+  labels = sorted({job.get("label") or "(sem rótulo)" for job in jobs})
+  shown = ", ".join(f"`{label}`" for label in labels[:MAX_BACKLOG_LABELS])
+  more = " …" if len(labels) > MAX_BACKLOG_LABELS else ""
+  body = (
+    f"O vigia de falhas da fila começou agora no {host}. Já havia {len(jobs)} "
+    f"job(s) falhos ou sem resultado conhecido; não gerei alerta para eles.\n\n"
+    f"Labels: {shown}{more}\n\n"
+    f"Ver: `omqueue jobs --state failed,unknown` no {host}.\n"
+  )
+  post(
+    inbox,
+    {
+      "author": f"omqueue-{host}",
+      "host": host,
+      "project": "omqueue",
+      "category": "note",
+      "priority": "low",
+      "tags": ["omqueue"],
+      "title": f"Fila do {host}: {len(jobs)} falhas antigas (sem alerta)",
+      "body": body,
+    },
+  )
+
+
+def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
+  seen = load_seen(path)
+  if seen is None:
+    first_run(inbox, host, path)
+    return
+
+  jobs, complete = failed_jobs()
+  current = {job_key(job) for job in jobs}
+  # Oldest first, so the inbox order follows the queue order.
+  new = [job for job in reversed(jobs) if job_key(job) not in seen]
+  posted = 0
+  try:
+    for job in new:
+      if job.get("label") in skip or not inbox:
+        seen.add(job_key(job))
+        continue
+      if posted >= MAX_POSTS:
+        break
+      detail = obj(omqueue("job", "inspect", job["jobId"]).get("job"))
+      post(inbox, build_alert(job, detail, host))
+      posted += 1
+      seen.add(job_key(job))
+  except InboxDownError as error:
+    warn(f"inbox unreachable at {inbox} ({error}); will retry next run")
+  finally:
+    # Forget keys that left the list, unless the list was cut short.
+    save_seen(path, (seen & current) if complete else seen)
+
+
+def main() -> None:
+  if len(sys.argv) > 1:
+    usage = (__doc__ or "").strip()
+    print(usage if sys.argv[1] in ("-h", "--help") else usage.splitlines()[2])
+    return
+  inbox: str | None = os.environ.get("OMQUEUE_WATCH_INBOX", "http://127.0.0.1:3788")
+  if inbox in ("", "none"):
+    inbox = None
+  skip_text = os.environ.get("OMQUEUE_WATCH_SKIP", DEFAULT_SKIP)
+  skip = {label.strip() for label in skip_text.split(",") if label.strip()}
+  skip.add(OWN_LABEL)
+  try:
+    watch(inbox, host_name(), skip, state_file())
+  except Exception as error:  # noqa: BLE001 - best effort: one line, exit 0.
+    warn(f"{type(error).__name__}: {error}")
+
+
+if __name__ == "__main__":
+  main()
