@@ -33,7 +33,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import socket
 import subprocess
 import sys
@@ -190,11 +189,6 @@ def build_alert(job: Json, detail: Json, host: str) -> Json:
     what = "falhou"
   title = one_line(f"Job da fila {what} no {host}: {name}", 200)
 
-  trigger = obj(obj(detail.get("snapshot")).get("triggerInput"))
-  arguments: list[Any] = trigger.get("arguments") or []
-  command = shlex.join(
-    str(part) for part in [trigger.get("executable", ""), *arguments]
-  )
   exit_code: Any = outcome.get("exitCode")
   signal: Any = outcome.get("exitSignal")
   lines = [
@@ -206,8 +200,6 @@ def build_alert(job: Json, detail: Json, host: str) -> Json:
     f"- Diagnóstico: {outcome.get('diagnostic') or '-'}",
     f"- Terminou: {local_time(attempt.get('finishedAt'))}",
   ]
-  if command.strip():
-    lines.append(f"- Comando: `{one_line(command, 500)}`")
   body = "\n".join(lines)
   body += f"\n\nÚltimas linhas do stderr:\n\n```\n{stderr_tail(stderr_output)}\n```\n"
   body += f"\nInspecionar no {host}: `omqueue job inspect {job_id}`"
