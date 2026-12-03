@@ -14,10 +14,15 @@
 set -uo pipefail
 
 LOG_FILE="$HOME/dotfiles/scripts/keepwarm.log"
+state_dir="$HOME/.cache/keepwarm"
 
 INTERVAL=3600        # Seconds between ping pairs
 INITIAL_RUN=1        # 1 = ping once shortly after starting
 INITIAL_DELAY=10     # Seconds before the first ping
+
+# Local inbox (best effort): failures are posted as alerts, in addition to the
+# log. Set KEEPWARM_INBOX to another URL, or to "" or "none" to disable.
+INBOX_URL="${KEEPWARM_INBOX-http://127.0.0.1:3788}"
 
 hosts=(m132 m4128 fedoraair)
 daily_driver=m132
@@ -60,6 +65,58 @@ maybe_sleep() {
   check_ownership
 }
 
+inbox_enabled() { [[ -n "$INBOX_URL" && "$INBOX_URL" != none ]]; }
+
+# Alert once per failing target (dedupe_key makes repeats count up); when the
+# target works again, note the recovery and close the alert.
+inbox_ping_failed() {
+  local label="$1" rc="$2" err="$3" marker response id
+  inbox_enabled || return 0
+  mkdir -p "$state_dir"
+  marker="$state_dir/failing-${label//\//_}"
+  # shellcheck disable=SC2016 # Python source, not shell.
+  response="$(python3 -c '
+import json, os, socket, sys
+label, rc, err, host = sys.argv[1:5]
+print(json.dumps({
+    "author": "keepwarm-" + host, "host": host, "project": "keepwarm",
+    "category": "alert", "priority": "high", "tags": ["keepwarm", "login"],
+    "title": "keepwarm: ping falhou em " + label,
+    "body": "O ping horario falhou (rc=%s). Pode ser login expirado ou "
+            "host fora do ar.\n\n```\n%s\n```" % (rc, err[:500]),
+    "context": {"target": label, "rc": int(rc)},
+    "dedupe_key": "keepwarm-" + label,
+}))' "$label" "$rc" "$err" "$(hostname -s | tr '[:upper:]' '[:lower:]')" |
+    curl -fsS --max-time 5 --noproxy '*' -H 'Content-Type: application/json' \
+      --data-binary @- "${INBOX_URL%/}/api/messages" 2>&1)" \
+    || { log "inbox: alert for $label failed"; return 0; }
+  id="$(printf '%s' "$response" | sed -n 's/^{"id": *\([0-9][0-9]*\).*/\1/p')"
+  [[ -n "$id" ]] && printf '%s\n' "$id" > "$marker"
+  return 0
+}
+
+inbox_ping_ok() {
+  local label="$1" marker id
+  inbox_enabled || return 0
+  marker="$state_dir/failing-${label//\//_}"
+  [[ -f "$marker" ]] || return 0
+  read -r id < "$marker"
+  rm -f "$marker"
+  curl -fsS --max-time 5 --noproxy '*' -o /dev/null -X PATCH \
+    -H 'Content-Type: application/json' -d '{"done": true}' \
+    "${INBOX_URL%/}/api/messages/$id" 2>/dev/null || log "inbox: closing alert $id failed"
+  # shellcheck disable=SC2016 # Python source, not shell.
+  python3 -c '
+import json, sys
+print(json.dumps({"author": "keepwarm-" + sys.argv[2], "host": sys.argv[2],
+    "project": "keepwarm", "category": "note", "priority": "low",
+    "tags": ["keepwarm"], "title": "keepwarm: " + sys.argv[1] + " voltou a responder"}))' \
+    "$label" "$(hostname -s | tr '[:upper:]' '[:lower:]')" |
+    curl -fsS --max-time 5 --noproxy '*' -o /dev/null -H 'Content-Type: application/json' \
+      --data-binary @- "${INBOX_URL%/}/api/messages" 2>/dev/null || log "inbox: recovery note for $label failed"
+  return 0
+}
+
 run_ping() {
   # $1 = label for the log; remaining args = the command to pipe the prompt to.
   local label="$1"; shift
@@ -78,9 +135,11 @@ run_ping() {
   if [ "$rc" -eq 0 ]; then
     (( cycle_successes += 1 ))
     log "$label ping ok: $(printf '%s' "$out" | tr '\n' ' ')"
+    inbox_ping_ok "$label"
   else
     (( cycle_failures += 1 ))
     log "$label ping FAILED (rc=$rc): $(printf '%s' "$err" | tr '\n' ' ')"
+    inbox_ping_failed "$label" "$rc" "$err"
   fi
 }
 
@@ -166,7 +225,6 @@ fi
 # Concurrent launchers are last-publication-wins. Keep the record on exit so
 # an older worker cannot erase a newer worker's ownership.
 umask 077
-state_dir="$HOME/.cache/keepwarm"
 STATE_FILE="$state_dir/current"
 mkdir -p "$state_dir" || exit 1
 [[ ! -d "$STATE_FILE" ]] || exit 1
