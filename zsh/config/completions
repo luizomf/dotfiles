@@ -6,7 +6,7 @@ _om_lazy_completion() {
   local tool="${service:-${words[1]}}"
   local completion_script completion_function
   case "$tool" in
-    codex|docker)
+    codex|docker|tailscale)
       completion_script="$(command "$tool" completion zsh)" || return
       completion_function="_$tool"
       ;;
@@ -45,6 +45,7 @@ _om_lazy_completion() {
 (( $+commands[codex] )) && compdef _om_lazy_completion codex
 (( $+commands[gh] )) && compdef _om_lazy_completion gh
 (( $+commands[omqueue] )) && compdef _om_lazy_completion omqueue
+(( $+commands[tailscale] )) && compdef _om_lazy_completion tailscale
 if (( $+commands[just] )) && [[ -f Justfile ]]; then
   compdef _om_lazy_completion just
 fi
