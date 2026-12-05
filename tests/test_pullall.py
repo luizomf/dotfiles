@@ -73,7 +73,7 @@ class PullAllTests(unittest.TestCase):
     prline.chmod(0o755)
     self.repository(self.home / "dotfiles")
 
-  def repository(self, path: Path) -> Path:
+  def repository(self, path: Path, *, remote: bool = True) -> Path:
     git = self.git
     if git is None:
       self.fail("Git executable is unavailable")
@@ -84,6 +84,21 @@ class PullAllTests(unittest.TestCase):
       check=True,
       capture_output=True,
     )
+    if remote:
+      subprocess.run(  # noqa: S603
+        [
+          git,
+          "-C",
+          str(path),
+          "remote",
+          "add",
+          "origin",
+          "https://example.invalid/r.git",
+        ],
+        env=self.env,
+        check=True,
+        capture_output=True,
+      )
     return path
 
   def run_pullall(self, **env: str) -> subprocess.CompletedProcess[str]:
@@ -104,13 +119,16 @@ class PullAllTests(unittest.TestCase):
     dirty = self.repository(self.projects / "dirty")
     (dirty / "work.txt").write_text("uncommitted work")
     (self.projects / "ordinary directory").mkdir()
+    self.repository(self.projects / "local only", remote=False)
     broken = self.projects / "broken"
     broken.mkdir()
     (broken / ".git").write_text("gitdir: /nonexistent-fixture-git")
     result = self.run_pullall()
     self.assertEqual(result.returncode, 1, result.stderr)
     summary = result.stdout.split("pullall summary:")[-1]
-    self.assertIn("2 updated, 1 dirty, 1 non-repository, 2 failed", summary)
+    self.assertIn(
+      "2 updated, 1 dirty, 1 non-repository, 1 local-only, 2 failed", summary
+    )
     for reason in ["pull", "inspection"]:
       self.assertIn("FAILED: " + reason, summary)
     self.assertIn(str(broken), summary)
@@ -130,7 +148,9 @@ class PullAllTests(unittest.TestCase):
     self.repository(parent / "must not pull")
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("3 updated, 2 dirty, 3 non-repository, 0 failed", result.stdout)
+    self.assertIn(
+      "3 updated, 2 dirty, 3 non-repository, 0 local-only, 0 failed", result.stdout
+    )
     self.assertEqual(
       set((self.home / "pulls").read_text().splitlines()),
       {"dotfiles", "direct", "nested repo"},
@@ -141,12 +161,16 @@ class PullAllTests(unittest.TestCase):
     (self.home / "sannux-data" / "infra").mkdir(parents=True)
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("1 updated, 0 dirty, 0 non-repository, 0 failed", result.stdout)
+    self.assertIn(
+      "1 updated, 0 dirty, 0 non-repository, 0 local-only, 0 failed", result.stdout
+    )
     self.repository(self.home / "sannux-data" / "docs")
     self.repository(self.home / "sannux-data" / "infra")
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("3 updated, 0 dirty, 0 non-repository, 0 failed", result.stdout)
+    self.assertIn(
+      "3 updated, 0 dirty, 0 non-repository, 0 local-only, 0 failed", result.stdout
+    )
     self.assertEqual(
       (self.home / "pulls").read_text().splitlines(),
       ["dotfiles", "dotfiles", "docs", "infra"],
@@ -159,7 +183,9 @@ class PullAllTests(unittest.TestCase):
     self.repository(services / "native" / "upstream")
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("2 updated, 0 dirty, 0 non-repository, 0 failed", result.stdout)
+    self.assertIn(
+      "2 updated, 0 dirty, 0 non-repository, 0 local-only, 0 failed", result.stdout
+    )
     self.assertEqual(
       (self.home / "pulls").read_text().splitlines(),
       ["dotfiles", "immich"],
@@ -170,7 +196,9 @@ class PullAllTests(unittest.TestCase):
     result = self.run_pullall(STALLED_REPO="dotfiles")
     self.assertEqual(result.returncode, 1, result.stderr)
     summary = result.stdout.split("pullall summary:")[-1]
-    self.assertIn("1 updated, 0 dirty, 0 non-repository, 1 failed", summary)
+    self.assertIn(
+      "1 updated, 0 dirty, 0 non-repository, 0 local-only, 1 failed", summary
+    )
     self.assertIn("FAILED: pull timeout", summary)
     self.assertIn(str(self.home / "dotfiles"), summary)
     self.assertIn("exit 124", summary)
@@ -228,7 +256,9 @@ class PullAllTests(unittest.TestCase):
     (dirty / "work.txt").write_text("keep me")
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn("1 updated, 1 dirty, 0 non-repository, 0 failed", result.stdout)
+    self.assertIn(
+      "1 updated, 1 dirty, 0 non-repository, 0 local-only, 0 failed", result.stdout
+    )
 
   def test_partial_enumeration_is_not_treated_as_a_complete_project_list(self):
     self.repository(self.projects / "unlisted")
