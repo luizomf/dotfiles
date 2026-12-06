@@ -20,6 +20,9 @@ Environment:
   OMQUEUE_WATCH_STATE  State file (default
                        ${XDG_STATE_HOME:-~/.local/state}/omqueue-inbox-watch/seen).
 
+Each run ends with a check-in (POST /api/checkins/queue-<host>), so the
+inbox's overdue watcher notices when the queue or this watcher stops running.
+
 The first run (or an unreadable state file) only records what already failed
 and posts one low note with the backlog count. Best effort: bounded calls, a
 time budget per run, one warning line per problem, and always exit 0. If the
@@ -59,6 +62,7 @@ MAX_LINE = 400
 OMQUEUE_TIMEOUT = 30
 POST_TIMEOUT = 5
 POST_DEADLINE = 10  # The whole post; the socket timeout bounds each read only.
+CHECKIN_RETRY_DELAYS = (5, 5, 0)  # seconds after each failed try
 RUN_BUDGET = 60  # Stop starting new alerts after this; the rest wait.
 # Statuses that mean "this message is bad": retrying the same one can't help.
 # Anything else (421 Host check, 5xx, a proxy page) means "retry next run".
@@ -398,6 +402,33 @@ def main() -> None:
     watch(inbox, host_name(), skip, state_file())
   except Exception as error:  # noqa: BLE001 - best effort: one line, exit 0.
     warn(f"{type(error).__name__}: {error}")
+  if inbox:
+    check_in(inbox, f"queue-{host_name()}")
+
+
+def check_in(inbox: str, name: str) -> None:
+  """Tell the inbox this run happened (its overdue watcher notices silence)."""
+  error = ""
+  for delay in CHECKIN_RETRY_DELAYS:
+    error = check_in_once(inbox, name)
+    if not error:
+      return
+    time.sleep(delay)
+  warn(f"check-in failed: {error}")
+
+
+def check_in_once(inbox: str, name: str) -> str:
+  """One check-in try: empty string on success, else the error."""
+  request = urllib.request.Request(  # noqa: S310 - URL comes from our own config.
+    f"{inbox.rstrip('/')}/api/checkins/{name}", data=b"", method="POST"
+  )
+  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+  try:
+    with opener.open(request, timeout=POST_TIMEOUT) as response:
+      response.read()
+  except Exception as error:  # noqa: BLE001 - best effort, like the rest.
+    return str(error) or type(error).__name__
+  return ""
 
 
 if __name__ == "__main__":
