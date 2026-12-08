@@ -539,6 +539,9 @@ class SyncHostsTests(unittest.TestCase):
       "Desktop/tutoriais_e_cursos/pi-hole/.env",
       "Desktop/tutoriais_e_cursos/pi-hole/etc-pihole/tls.pem",
       "sannux-data/backups/fedora-network/snapshot/system-connections/private.conf",
+      "sannux-data/backups/pi-hole/update-1/.env",
+      "sannux-data/backups/pi-hole/state-move/etc-pihole/pihole-FTL.db",
+      "sannux-data/backups/pihole/clients.sql",
       "Desktop/tutoriais_e_cursos/omxterm-issue-278/source.txt",
     ]
     for host in ["m132", "m4128", "fedoraair"]:

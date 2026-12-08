@@ -36,18 +36,18 @@ not write its old state back, and keep backups for recovery.
 
 ## What travels
 
-| Root                            | Scope                                                                                                                         |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `~/Desktop/tutoriais_e_cursos/` | Projects, with the project exclusions below                                                                                   |
-| `~/.agents/skills/`             | Whole directory                                                                                                               |
-| `~/.pi/`                        | Whole directory; known auth uses the separate flow below                                                                      |
-| `~/.claude/`                    | Settings, `CLAUDE.md`, skills, agents, commands, and per-project `memory/` only; sessions, caches, and credentials stay local |
-| `~/sannux-data/`                | Whole directory except `workspaces/`, `worktrees/`, `WIP/`, `services/`, and `backups/fedora-network/`                        |
-| `~/.ollama/service/`            | Whole directory                                                                                                               |
-| `~/.config/omxterm/`            | Whole directory                                                                                                               |
-| `~/.codex/`                     | **Only `auth.json`, with `--sync-auth`**                                                                                      |
-| `~/.local/share/tmux/lazy/`     | Only the caller's exported `state.json`                                                                                       |
-| `~/.zsh_history`                | Merged from the main fleet, then sent to every destination                                                                    |
+| Root                            | Scope                                                                                                                                        |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `~/Desktop/tutoriais_e_cursos/` | Projects, with the project exclusions below                                                                                                  |
+| `~/.agents/skills/`             | Whole directory                                                                                                                              |
+| `~/.pi/`                        | Whole directory; known auth uses the separate flow below                                                                                     |
+| `~/.claude/`                    | Settings, `CLAUDE.md`, skills, agents, commands, and per-project `memory/` only; sessions, caches, and credentials stay local                |
+| `~/sannux-data/`                | Whole directory except `workspaces/`, `worktrees/`, `WIP/`, `services/`, `backups/fedora-network/`, `backups/pi-hole/` and `backups/pihole/` |
+| `~/.ollama/service/`            | Whole directory                                                                                                                              |
+| `~/.config/omxterm/`            | Whole directory                                                                                                                              |
+| `~/.codex/`                     | **Only `auth.json`, with `--sync-auth`**                                                                                                     |
+| `~/.local/share/tmux/lazy/`     | Only the caller's exported `state.json`                                                                                                      |
+| `~/.zsh_history`                | Merged from the main fleet, then sent to every destination                                                                                   |
 
 Shared exclusions apply everywhere. The Sannux tree includes its nested agent
 homes, so private SSH, browser, and config files stored there travel too.

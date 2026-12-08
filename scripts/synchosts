@@ -164,11 +164,10 @@ prline
 
 project_excludes=(
   --exclude='.git'
-  # Host-specific: only the DNS host has a valid one; newest-mtime merging once
-  # spread a stale copy there and broke DNS.
+  # Pi-hole's .env and etc-pihole/ live in ~/sannux-data/services/pi-hole on the
+  # DNS host since 2026-12-08. Kept as guards: a stray copy in the checkout must
+  # never spread (a stale .env once won the mtime merge and broke DNS).
   --exclude='/pi-hole/.env'
-  # Pi-hole's live state and secrets (CLI password, TLS key, gravity) stay on
-  # fedoraair: a newer Mac copy would overwrite the DNS host's config.
   --exclude='/pi-hole/etc-pihole/'
   --exclude='*.db'
   --exclude='*.db-*'
@@ -294,6 +293,9 @@ sync_data_home() {
       --exclude='/workspaces/'
       --exclude='/worktrees/'
       --exclude='/backups/fedora-network/'
+      # Pi-hole backups hold its .env, TLS key, query log and client list.
+      --exclude='/backups/pi-hole/'
+      --exclude='/backups/pihole/'
       --include='/backups/**.db'
       --include='/backups/**.sqlite'
       --include='/backups/**.sqlite3'
