@@ -7,7 +7,7 @@
 #
 # Usage: sannux_update [--checks-only] [TEMPLATE...]
 #
-#   TEMPLATE       Templates to update (default: codex codex-ollama agy pi claude-code).
+#   TEMPLATE       Templates to update (default: agy pi claude-code).
 #   --checks-only  Skip setup/rebuild; only run test_models and the smoke.
 #
 # Before the first rebuild of an update, each `sannux/<t>:latest` is tagged
@@ -48,7 +48,7 @@ for arg in "$@"; do
     *) templates+=("$arg") ;;
   esac
 done
-[[ ${#templates[@]} -gt 0 ]] || templates=(codex codex-ollama agy pi claude-code)
+[[ ${#templates[@]} -gt 0 ]] || templates=(agy pi claude-code)
 
 host="$(hostname -s | tr '[:upper:]' '[:lower:]')"
 inbox="${SANNUX_UPDATE_INBOX:-${INBOX_URL:-http://fedoraair:3788}}"
