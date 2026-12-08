@@ -74,8 +74,11 @@ refresh_pi_resources() (
     if [[ -f "$package_dir/package-lock.json" ]]; then
       npm_args=(ci)
     fi
+    # Keep npm's download cache in the throwaway container, not in the
+    # persistent home that synchosts copies (it had grown to 619 MB).
     docker compose run --rm -T --entrypoint npm agent \
-      "${npm_args[@]}" --prefix "/home/agent/${stage_name}/${package_suffix}" --omit=dev
+      "${npm_args[@]}" --cache /tmp/npm-cache \
+      --prefix "/home/agent/${stage_name}/${package_suffix}" --omit=dev
   done < <(find "$stage/extensions" -type f -name package.json -print0)
 
   local agent_dir="${persistent_home}/.pi/agent"
@@ -184,7 +187,7 @@ case $template in
     ;;
   claude-ollama)
     mkdir -p "${tmp_home}"
-    cp -rf "$persistent_home/.claude/" "$tmp_home/.claude/"
+    cp -Rf "$persistent_home/.claude/" "$tmp_home/.claude/"
 
     if [[ -f "$persistent_home/.claude.json" ]]; then
       cp "$persistent_home/.claude.json" "$tmp_home/.claude.json"

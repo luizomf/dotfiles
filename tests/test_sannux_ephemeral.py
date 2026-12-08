@@ -240,6 +240,10 @@ class SannuxEphemeralTests(unittest.TestCase):
     self.assertIn("install", commands_by_package["unlocked"])
     self.assertIn("--package-lock=false", commands_by_package["unlocked"])
     self.assertIn("--omit=dev", commands_by_package["unlocked"])
+    for invocation in invocations:
+      cache = invocation[invocation.index("--cache") + 1]
+      # Container path, discarded with the --rm container.
+      self.assertEqual(cache, "/tmp/npm-cache", invocation)  # noqa: S108
 
 
 if __name__ == "__main__":
