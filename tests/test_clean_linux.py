@@ -140,7 +140,7 @@ class CleanLinuxTests(unittest.TestCase):
         )
         self.assertTrue(applying or not recorded)
         self.assertEqual(
-          f"trash-empty --trash-dir {home.resolve()}/.local/share/Trash -f 30"
+          f"trash-empty --trash-dir {home.resolve()}/.local/share/Trash -f 7"
           in recorded,
           applying,
         )
