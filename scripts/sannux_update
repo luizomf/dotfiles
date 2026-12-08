@@ -20,7 +20,8 @@
 # Logs: ${XDG_STATE_HOME:-~/.local/state}/sannux-update/logs/
 #
 # Environment:
-#   SANNUX_UPDATE_INBOX         Inbox URL (default http://fedoraair:3788); "none" skips posting.
+#   SANNUX_UPDATE_INBOX         Inbox URL (default $INBOX_URL, else http://fedoraair:3788);
+#                               "none" skips posting.
 #   SANNUX_UPDATE_SMOKE_RUNNER  Replace the smoke runner, e.g. /usr/bin/false to test the alert path.
 
 set -uo pipefail
@@ -46,7 +47,7 @@ done
 [[ ${#templates[@]} -gt 0 ]] || templates=(codex codex-ollama agy pi claude-code)
 
 host="$(hostname -s | tr '[:upper:]' '[:lower:]')"
-inbox="${SANNUX_UPDATE_INBOX:-http://fedoraair:3788}"
+inbox="${SANNUX_UPDATE_INBOX:-${INBOX_URL:-http://fedoraair:3788}}"
 daily_env="$HOME/.config/daily-paper/host.env"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sannux-update"
 mkdir -p "$state_dir/logs" "$state_dir/pinned"
