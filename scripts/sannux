@@ -12,4 +12,14 @@ justfile="${sannux_dir}/justfile"
   exit 1
 }
 
+# Sannux bind-mounts this host's paths, so a remote Docker endpoint (a `docker
+# context use` left on a VPS) would build the image there and then fail. Stop
+# instead and say how to get back; switching contexts is the user's call.
+endpoint="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
+if [[ -n "$endpoint" && "$endpoint" != unix://* ]]; then
+  echo "sannux: Docker points at $endpoint, not this host." >&2
+  echo "Sannux needs the local Docker: docker context use $( [[ $(uname -s) == Darwin ]] && echo desktop-linux || echo default )" >&2
+  exit 1
+fi
+
 exec just -f "$justfile" "$@"
