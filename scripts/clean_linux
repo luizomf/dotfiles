@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Clean rebuildable Linux caches without uninstalling tools or touching user data.
+# Clean rebuildable Linux caches without uninstalling tools; the only user data
+# touched is home Trash older than 30 days (already deleted by the user).
 set -euo pipefail
 
 usage() {
@@ -138,9 +139,13 @@ clean_docker_cache
 
 clean_trash() {
   # SSD-local Trash frees nothing until emptied; 30 days matches GNOME's default.
+  # Home Trash only: trash-empty would also reach .Trash-UID on other mounts.
+  local trash="$home/.local/share/Trash"
   command -v trash-empty >/dev/null || { printf 'Skipping Trash: trash-empty not installed.\n'; return; }
-  printf 'Trash items trashed over 30 days ago: %s\n' "$(trash-empty --dry-run 30 | grep -c 'would remove .*/files/' || true)"
-  run trash-empty -f 30
+  cache_is_safe "$trash" || return 0
+  printf 'Trash items trashed over 30 days ago: %s\n' \
+    "$(trash-empty --trash-dir "$trash" --dry-run 30 | grep -c 'would remove .*/files/' || true)"
+  run trash-empty --trash-dir "$trash" -f 30
 }
 
 clean_trash

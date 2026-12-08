@@ -50,7 +50,7 @@ class CleanLinuxTests(unittest.TestCase):
           "systemd-tmpfiles": "exit 99\n",
           "fstrim": "exit 99\n",
           "trash-empty": (
-            '[ "$1" = --dry-run ] && exit 0\n'
+            '[ "$3" = --dry-run ] && exit 0\n'
             'printf "trash-empty %s\\n" "$*" >> "$CALLS"\n'
           ),
           "findmnt": 'printf "/\\n"; [ -z "$MOUNTED" ] || printf "%s\\n" "$MOUNTED"\n',
@@ -73,6 +73,7 @@ class CleanLinuxTests(unittest.TestCase):
           ".cache/uv",
           ".cache/nvim",
         )
+        (home / ".local/share/Trash").mkdir(parents=True)
         for relative in disposable:
           directory = home / relative
           directory.mkdir(parents=True)
@@ -138,7 +139,11 @@ class CleanLinuxTests(unittest.TestCase):
           and not mounted_cache.startswith(".cache/Homebrew"),
         )
         self.assertTrue(applying or not recorded)
-        self.assertEqual("trash-empty -f 30" in recorded, applying)
+        self.assertEqual(
+          f"trash-empty --trash-dir {home.resolve()}/.local/share/Trash -f 30"
+          in recorded,
+          applying,
+        )
         if applying and "--system" in arguments:
           self.assertIn("sudo -n systemd-tmpfiles --clean", recorded)
           self.assertIn(
