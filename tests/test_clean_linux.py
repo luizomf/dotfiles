@@ -49,6 +49,10 @@ class CleanLinuxTests(unittest.TestCase):
           "journalctl": "exit 99\n",
           "systemd-tmpfiles": "exit 99\n",
           "fstrim": "exit 99\n",
+          "trash-empty": (
+            '[ "$1" = --dry-run ] && exit 0\n'
+            'printf "trash-empty %s\\n" "$*" >> "$CALLS"\n'
+          ),
           "findmnt": 'printf "/\\n"; [ -z "$MOUNTED" ] || printf "%s\\n" "$MOUNTED"\n',
           # macOS rm lacks --one-file-system. Only the deletion primitive is
           # adapted; production path selection still executes unchanged.
@@ -134,6 +138,7 @@ class CleanLinuxTests(unittest.TestCase):
           and not mounted_cache.startswith(".cache/Homebrew"),
         )
         self.assertTrue(applying or not recorded)
+        self.assertEqual("trash-empty -f 30" in recorded, applying)
         if applying and "--system" in arguments:
           self.assertIn("sudo -n systemd-tmpfiles --clean", recorded)
           self.assertIn(
@@ -228,6 +233,7 @@ class CleanLinuxTests(unittest.TestCase):
             '  "buildx prune --help") '
             f'echo "{"--max-used-space --reserved-space" if supported else "old"}"'
             " ;;\n"
+            '  "image prune --force") exit 0 ;;\n'
             f'  "{prune}") '
             f"exit {prune_status} ;;\n"
             "  *) exit 96 ;;\n"
@@ -264,7 +270,10 @@ class CleanLinuxTests(unittest.TestCase):
         if eligible:
           self.assertIn(prune, result.stdout)
         self.assertNotIn("system prune", recorded)
-        self.assertNotIn("image prune", recorded)
+        # Only dangling images: never --all, which would drop :rollback tags.
+        self.assertEqual("image prune --force" in recorded, applying and eligible)
+        self.assertNotIn("image prune --all", recorded)
+        self.assertNotIn("image prune -a", recorded)
         self.assertNotIn("volume prune", recorded)
 
   def test_invalid_options_do_not_mutate(self):
