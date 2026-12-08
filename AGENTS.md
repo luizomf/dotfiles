@@ -1,5 +1,8 @@
 # Dotfiles
 
+> **Public repository.** Code, commits, issues and PRs here are public: keep
+> secrets, credentials, private IPs or paths, and personal context out of them.
+
 Personal dotfiles, bootstrap automation, and standalone utilities for macOS,
 Ubuntu, and traditional Fedora/Asahi—not a unified application or framework.
 Preserve personal preferences and keep changes focused on the requested task.
