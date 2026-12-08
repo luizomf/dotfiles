@@ -184,9 +184,12 @@ $rollback
 else
   rollback_text="No \`:rollback\` image differs from \`:latest\`, so there is nothing to roll back; fix the cause and run \`sannux_update --checks-only\`."
 fi
+why="nothing retries it, and the current \`:latest\` images stay in use by every Sannux session"
+[[ ! -f "$daily_env" ]] || why+=" and by the next Daily Paper run (05:15)"
+[[ -z "$rollback" ]] || why+="; \`:rollback\` stays pinned until a run passes"
 body="$(printf '%s\n' "${failures[@]/#/- }")
 
-Why it won't fix itself: the new \`:latest\` images stay in use by every Sannux session and by the next Daily Paper run (05:15); nothing retries, and \`:rollback\` stays pinned until a run passes.
+Why it won't fix itself: $why.
 
 $rollback_text
 
