@@ -167,6 +167,9 @@ project_excludes=(
   # Host-specific: only the DNS host has a valid one; newest-mtime merging once
   # spread a stale copy there and broke DNS.
   --exclude='/pi-hole/.env'
+  # Pi-hole's live state and secrets (CLI password, TLS key, gravity) stay on
+  # fedoraair: a newer Mac copy would overwrite the DNS host's config.
+  --exclude='/pi-hole/etc-pihole/'
   --exclude='*.db'
   --exclude='*.db-*'
   --exclude='*.sqlite'
