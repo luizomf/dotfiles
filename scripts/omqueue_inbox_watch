@@ -16,7 +16,8 @@ Environment:
   OMQUEUE_WATCH_INBOX  Inbox URL (default http://127.0.0.1:3788); "" or "none"
                        turns posting off (state still advances).
   OMQUEUE_WATCH_SKIP   Comma-separated labels to ignore (default none). The
-                       watcher's own label is always ignored.
+                       watcher's own label and sannux-update-smoke (sannux_update
+                       posts its own alert, with the rollback) are always ignored.
   OMQUEUE_WATCH_STATE  State file (default
                        ${XDG_STATE_HOME:-~/.local/state}/omqueue-inbox-watch/seen).
 
@@ -50,6 +51,8 @@ from pathlib import Path
 from typing import Any, cast
 
 OWN_LABEL = "omqueue-inbox-watch"
+# Jobs whose submitter posts its own, more useful alert.
+ALWAYS_SKIP = {OWN_LABEL, "sannux-update-smoke"}
 DEFAULT_SKIP = ""
 STATES = "failed,unknown"
 PAGE_LIMIT = 200
@@ -397,7 +400,7 @@ def main() -> None:
     inbox = None
   skip_text = os.environ.get("OMQUEUE_WATCH_SKIP", DEFAULT_SKIP)
   skip = {label.strip() for label in skip_text.split(",") if label.strip()}
-  skip.add(OWN_LABEL)
+  skip |= ALWAYS_SKIP
   try:
     watch(inbox, host_name(), skip, state_file())
   except Exception as error:  # noqa: BLE001 - best effort: one line, exit 0.
