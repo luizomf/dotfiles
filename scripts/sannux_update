@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016,SC2329 # Markdown backticks; functions run via step.
+#
+# Daily Sannux update: `sannux setup` + `sannux rebuild` for each template,
+# then `test_models`, then the Daily Paper Queue smoke test on the host that
+# runs the Daily Paper (the one with ~/.config/daily-paper/host.env).
+#
+# Usage: sannux_update [--checks-only] [TEMPLATE...]
+#
+#   TEMPLATE       Templates to update (default: codex codex-ollama agy pi claude-code).
+#   --checks-only  Skip setup/rebuild; only run test_models and the smoke.
+#
+# Before the first rebuild of an update, each `sannux/<t>:latest` is tagged
+# `sannux/<t>:rollback`. That tag stays pinned until a run passes every check,
+# so re-running after a bad build never overwrites the good image. Going back:
+#   docker tag sannux/<t>:rollback sannux/<t>:latest
+#
+# Any failure posts one high alert to the local inbox with the rollback command
+# and the log path; nothing is rolled back automatically. Success stays quiet.
+# Logs: ${XDG_STATE_HOME:-~/.local/state}/sannux-update/logs/
+#
+# Environment:
+#   SANNUX_UPDATE_INBOX         Inbox URL (default $INBOX_URL, else http://fedoraair:3788);
+#                               "none" skips posting.
+#   SANNUX_UPDATE_SMOKE_RUNNER  Replace the smoke runner, e.g. /usr/bin/false to test the alert path.
+
+set -uo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck disable=SC1090
+source "${OM_PATHS_FILE:-$script_dir/../config/paths.sh}"
+export PATH="$script_dir:$PATH"
+: "${PROJECTS_DIR:?Set PROJECTS_DIR before running sannux_update}"
+
+usage() { sed -n '4,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
+
+checks_only=false
+templates=()
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help) usage; exit 0 ;;
+    --checks-only) checks_only=true ;;
+    -*) usage >&2; exit 2 ;;
+    *) templates+=("$arg") ;;
+  esac
+done
+[[ ${#templates[@]} -gt 0 ]] || templates=(codex codex-ollama agy pi claude-code)
+
+host="$(hostname -s | tr '[:upper:]' '[:lower:]')"
+inbox="${SANNUX_UPDATE_INBOX:-${INBOX_URL:-http://fedoraair:3788}}"
+daily_env="$HOME/.config/daily-paper/host.env"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sannux-update"
+mkdir -p "$state_dir/logs" "$state_dir/pinned"
+log="$state_dir/logs/$(date +%Y%m%d-%H%M%S).log"
+work="$(mktemp -d "${TMPDIR:-/tmp}/sannux-update.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+exec > >(tee -a "$log") 2>&1
+
+failures=()
+details=""
+
+# Run one step, keep its output for the alert, and record a failure.
+step() {
+  local name="$1" out="$work/step.out" status
+  shift
+  printf '\n========== %s ==========\n' "$name"
+  "$@" 2>&1 | tee "$out"
+  status=${PIPESTATUS[0]}
+  [[ "$status" != 130 && "$status" != 143 ]] || exit "$status"
+  [[ "$status" -eq 0 ]] && return 0
+  failures+=("$name (exit $status)")
+  details+="$(printf '\n### %s (exit %s)\n\n```\n%s\n```\n' "$name" "$status" \
+    "$(grep -E '^(FAIL|Smoke|Site|Report)' "$out" || tail -n 15 "$out")")"
+  return "$status"
+}
+
+# Keep the image this update replaces, unless an unverified update already did.
+pin_rollback() {
+  local t="$1"
+  [[ -e "$state_dir/pinned/$t" ]] && {
+    echo "Keeping sannux/$t:rollback from an update not yet verified."
+    return 0
+  }
+  docker image inspect "sannux/$t:latest" > /dev/null 2>&1 || return 0
+  docker tag "sannux/$t:latest" "sannux/$t:rollback" && touch "$state_dir/pinned/$t" &&
+    echo "Tagged sannux/$t:latest as sannux/$t:rollback."
+}
+
+image_id() { docker image inspect --format '{{.Id}}' "$1" 2> /dev/null; }
+
+job_field() {
+  omqueue job inspect "$1" --json | python3 -c '
+import json, sys
+job = json.load(sys.stdin)["job"]
+attempt = (job.get("attempts") or [{}])[-1]
+print(job["job"]["state"], (attempt.get("outcome") or {}).get("exitCode"))'
+}
+
+# Submit the smoke through the Queue (bash: host-paths.sh is bash-only), wait
+# for the Job to end, and pass only on a succeeded Job with the PASS line.
+smoke() {
+  local accepted job state exit_code out="$work/smoke.out"
+  accepted="$(
+    export OM_PATHS_FILE="$daily_env"
+    # shellcheck disable=SC1091
+    source "$PROJECTS_DIR/daily-paper/lib/host-paths.sh" || exit 1
+    runner="${SANNUX_UPDATE_SMOKE_RUNNER:-$AUTOMATION_ROOT/runners/queue-automatic-daily-paper-live.sh}"
+    bq --json --concurrency-key daily-paper-automation --label sannux-update-smoke \
+      --cwd "$SITE_ROOT" -- /usr/bin/env "OM_PATHS_FILE=$OM_PATHS_FILE" "$runner" --smoke-test
+  )" || return 1
+  job="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["jobId"])' "$accepted")" || return 1
+  echo "Smoke job: $job (queued behind any Daily Paper work)"
+  omqueue logs "$job" --raw 2>&1 | tee "$out"
+  while :; do
+    read -r state exit_code < <(job_field "$job") || state=""
+    case "$state" in succeeded | failed | cancelled | unknown | "") break ;; esac
+    sleep 15
+  done
+  echo "Smoke job $job: state=${state:-unreadable} exit=${exit_code:-?}"
+  if [[ "${exit_code:-}" == 75 ]]; then
+    echo "Site precondition failed (exit 75): the site checkout must be clean and equal origin/main; not an image problem."
+  fi
+  [[ "${state:-}" == succeeded ]] && grep -q '^PASS: Daily Paper smoke test' "$out"
+}
+
+rollback_command() {
+  local t cmd=""
+  for t in "${templates[@]}"; do
+    [[ -n "$(image_id "sannux/$t:rollback")" ]] || continue
+    [[ "$(image_id "sannux/$t:rollback")" != "$(image_id "sannux/$t:latest")" ]] || continue
+    cmd+="${cmd:+ && }docker tag sannux/$t:rollback sannux/$t:latest"
+  done
+  echo "$cmd"
+}
+
+post_alert() {
+  local title="$1" body="$2"
+  [[ "$inbox" != none ]] || return 0
+  python3 -c '
+import json, sys
+print(json.dumps({"author": sys.argv[1], "host": sys.argv[2], "project": "sannux",
+  "category": "alert", "priority": "high", "tags": ["sannux-update"],
+  "title": sys.argv[3], "body": sys.argv[4], "context": {"log": sys.argv[5]}}))' \
+    "sannux-update-$host" "$host" "$title" "$body" "$log" |
+    curl -sS -o /dev/null --fail-with-body --connect-timeout 5 --max-time 30 \
+      -H 'Content-Type: application/json' -d @- "$inbox/api/messages" ||
+    echo "Could not post the alert to $inbox; see $log." >&2
+}
+
+echo "sannux_update on $host: ${templates[*]}; log: $log"
+
+if [[ "$checks_only" == false ]]; then
+  for t in "${templates[@]}"; do
+    step "Pin rollback / $t" pin_rollback "$t" || continue
+    step "Setup / $t" sannux setup "$t" || continue
+    step "Rebuild / $t" sannux rebuild "$t"
+  done
+  sleep 10 # as the manual loop did, before testing fresh images
+fi
+
+step "test_models" test_models
+if [[ -f "$daily_env" ]]; then
+  step "Daily Paper smoke" smoke
+else
+  echo "No $daily_env here; skipping the Daily Paper smoke."
+fi
+
+rollback="$(rollback_command)"
+if [[ ${#failures[@]} -eq 0 ]]; then
+  for t in "${templates[@]}"; do rm -f "$state_dir/pinned/$t"; done
+  printf '\nsannux_update on %s: all checks passed. Log: %s\n' "$host" "$log"
+  [[ -z "$rollback" ]] || printf 'If a problem shows up later: %s\n' "$rollback"
+  exit 0
+fi
+
+printf '\nsannux_update on %s FAILED:\n' "$host"
+printf '  %s\n' "${failures[@]}"
+if [[ -n "$rollback" ]]; then
+  rollback_text="Roll back to the images from before the last update (nothing was rolled back automatically):
+
+\`\`\`sh
+$rollback
+\`\`\`"
+else
+  rollback_text="No \`:rollback\` image differs from \`:latest\`, so there is nothing to roll back; fix the cause and run \`sannux_update --checks-only\`."
+fi
+body="$(printf '%s\n' "${failures[@]/#/- }")
+
+Why it won't fix itself: the new \`:latest\` images stay in use by every Sannux session and by the next Daily Paper run (05:15); nothing retries, and \`:rollback\` stays pinned until a run passes.
+
+$rollback_text
+
+Log: \`less $log\`
+$details"
+post_alert "sannux_update failed on $host: ${failures[0]}" "$body"
+printf '%s\n' "$rollback_text"
+exit 1
