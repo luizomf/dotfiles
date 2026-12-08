@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Clean rebuildable Linux caches without uninstalling tools; the only user data
-# touched is home Trash older than 30 days (already deleted by the user).
+# touched is home Trash older than 7 days (Trash is an undo window, not storage).
 set -euo pipefail
 
 usage() {
@@ -9,7 +9,7 @@ usage() {
     'Default: show the plan only. Run as the normal user, not with sudo.' \
     '  --apply   Remove listed caches, clean Homebrew, dangling Docker images and' \
     '            local build cache (5 GB budget); tagged images, containers and' \
-    '            volumes stay. Empty Trash items trashed over 30 days ago.' \
+    '            volumes stay. Empty Trash items trashed over 7 days ago.' \
     '  --system  Also clean aged system temporaries and archived journals' \
     '            (7 days / 8 MiB); requires passwordless sudo when applying.' \
     '  --trim    Also discard unused blocks on supported mounts (sudo fstrim -av).'  \
@@ -138,14 +138,14 @@ clean_docker_cache() {
 clean_docker_cache
 
 clean_trash() {
-  # SSD-local Trash frees nothing until emptied; 30 days matches GNOME's default.
+  # SSD-local Trash frees nothing until emptied; 7 days leaves a week of undo.
   # Home Trash only: trash-empty would also reach .Trash-UID on other mounts.
   local trash="$home/.local/share/Trash"
   command -v trash-empty >/dev/null || { printf 'Skipping Trash: trash-empty not installed.\n'; return; }
   cache_is_safe "$trash" || return 0
-  printf 'Trash items trashed over 30 days ago: %s\n' \
-    "$(trash-empty --trash-dir "$trash" --dry-run 30 | grep -c 'would remove .*/files/' || true)"
-  run trash-empty --trash-dir "$trash" -f 30
+  printf 'Trash items trashed over 7 days ago: %s\n' \
+    "$(trash-empty --trash-dir "$trash" --dry-run 7 | grep -c 'would remove .*/files/' || true)"
+  run trash-empty --trash-dir "$trash" -f 7
 }
 
 clean_trash
