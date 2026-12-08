@@ -30,8 +30,8 @@ snippets:
     body: |2-
        test_models
     description:
-      Test local Sannux Ephemeral Models with sannux_ephemeral script for Codex,
-      Codex Ollama, Pi and Agy
+      Test local Sannux Ephemeral Models with sannux_ephemeral script for Claude
+      Code, Pi and Agy
     execute: true
 
   - name: Clear Docker History and Networks
