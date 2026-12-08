@@ -6,8 +6,9 @@ usage() {
   printf '%s\n' \
     'Usage: clean_linux [--apply] [--system] [--trim]' \
     'Default: show the plan only. Run as the normal user, not with sudo.' \
-    '  --apply   Remove listed caches, clean Homebrew and local Docker build cache.' \
-    '            Docker keeps a 5 GB cache budget; images/containers/volumes stay.' \
+    '  --apply   Remove listed caches, clean Homebrew, dangling Docker images and' \
+    '            local build cache (5 GB budget); tagged images, containers and' \
+    '            volumes stay. Empty Trash items trashed over 30 days ago.' \
     '  --system  Also clean aged system temporaries and archived journals' \
     '            (7 days / 8 MiB); requires passwordless sudo when applying.' \
     '  --trim    Also discard unused blocks on supported mounts (sudo fstrim -av).'  \
@@ -124,7 +125,9 @@ clean_docker_cache() {
     printf 'Skipping Docker: Buildx lacks bounded cache cleanup options.\n'
     return
   fi
-  printf 'Local Docker build cache only; preserve images, containers and volumes.\n'
+  printf 'Local Docker: dangling images and build cache; tagged images, containers and volumes stay.\n'
+  # Dangling = untagged and unused: old builds replaced by a newer tag.
+  run "${docker_command[@]}" image prune --force
   # No age filter: repeated builds can fill the disk within a single day.
   # Shared image layers/in-use records can keep total cache above this budget.
   run "${docker_command[@]}" buildx prune --builder default \
@@ -132,6 +135,15 @@ clean_docker_cache() {
 }
 
 clean_docker_cache
+
+clean_trash() {
+  # SSD-local Trash frees nothing until emptied; 30 days matches GNOME's default.
+  command -v trash-empty >/dev/null || { printf 'Skipping Trash: trash-empty not installed.\n'; return; }
+  printf 'Trash items trashed over 30 days ago: %s\n' "$(trash-empty --dry-run 30 | grep -c 'would remove .*/files/' || true)"
+  run trash-empty -f 30
+}
+
+clean_trash
 
 brew_command=$(command -v brew || true)
 if [[ -z $brew_command && -x /home/linuxbrew/.linuxbrew/bin/brew ]]; then
@@ -168,4 +180,4 @@ fi
 if [[ $trim == true ]]; then run sudo -n "$trim_command" -av; fi
 printf '\nDisk space after cleanup (unchanged by a dry run):\n'
 df -h -- "$home"
-printf 'Done. Installed tools, Docker images/containers/volumes, configs, histories, backups and unknown caches were preserved.\n'
+printf 'Done. Installed tools, tagged Docker images, containers/volumes, configs, histories, backups, recent Trash and unknown caches were preserved.\n'

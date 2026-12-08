@@ -15,6 +15,10 @@
 # so re-running after a bad build never overwrites the good image. Going back:
 #   docker tag sannux/<t>:rollback sannux/<t>:latest
 #
+# After a passing run, dangling images (the previous `:rollback`, untagged)
+# and build cache beyond a 5 GB budget are pruned, so daily rebuilds can't fill
+# the disk; tagged images stay. A prune error is printed, never an alert.
+#
 # Any failure posts one high alert to the local inbox with the rollback command
 # and the log path; nothing is rolled back automatically. Success stays quiet.
 # Logs: ${XDG_STATE_HOME:-~/.local/state}/sannux-update/logs/
@@ -84,6 +88,13 @@ pin_rollback() {
   docker image inspect "sannux/$t:latest" > /dev/null 2>&1 || return 0
   docker tag "sannux/$t:latest" "sannux/$t:rollback" && touch "$state_dir/pinned/$t" &&
     echo "Tagged sannux/$t:latest as sannux/$t:rollback."
+}
+
+# Daily rebuilds leave the replaced image untagged and grow the build cache
+# (37 GB on one host before this existed).
+prune_docker() {
+  docker image prune --force &&
+    docker buildx prune --force --max-used-space 5GB --reserved-space 5GB
 }
 
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2> /dev/null; }
@@ -168,6 +179,8 @@ fi
 rollback="$(rollback_command)"
 if [[ ${#failures[@]} -eq 0 ]]; then
   for t in "${templates[@]}"; do rm -f "$state_dir/pinned/$t"; done
+  printf '\n========== Docker prune ==========\n'
+  prune_docker || echo "Docker prune failed; images are fine, see $log."
   printf '\nsannux_update on %s: all checks passed. Log: %s\n' "$host" "$log"
   [[ -z "$rollback" ]] || printf 'If a problem shows up later: %s\n' "$rollback"
   exit 0
