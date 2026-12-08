@@ -536,6 +536,8 @@ class SyncHostsTests(unittest.TestCase):
       "sannux-data/worktrees/user-project/feature/code",
       "sannux-data/WIP/project/notes.md",
       "sannux-data/services/immich/.env",
+      "Desktop/tutoriais_e_cursos/pi-hole/.env",
+      "Desktop/tutoriais_e_cursos/pi-hole/etc-pihole/tls.pem",
       "sannux-data/backups/fedora-network/snapshot/system-connections/private.conf",
       "Desktop/tutoriais_e_cursos/omxterm-issue-278/source.txt",
     ]
