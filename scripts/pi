@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
+# dotfiles-pi-wrapper: every PATH entry carrying this marker is skipped.
 
 set -euo pipefail
 
 t="${t:-}"
 
-wrapper_path="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$(basename -- "${BASH_SOURCE[0]}")"
 real_pi=""
 
+# Skip this wrapper and any other checkout's copy of it (worktrees), which
+# would otherwise exec each other until the argument list overflows.
 while IFS= read -r candidate; do
-  if [[ "$candidate" != "$wrapper_path" ]]; then
+  if ! grep -q '^# dotfiles-pi-wrapper:' < <(head -c 256 "$candidate"); then
     real_pi="$candidate"
     break
   fi

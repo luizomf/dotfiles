@@ -73,14 +73,10 @@ snippets:
 
   - name: Sannux Rebuild (only used)
     body: |2-
-       for t in codex codex-ollama agy pi claude-code; do
-        sannux setup "$t";
-        sannux rebuild "$t";
-      done;
-
-      sleep 10;
-      test_models
-    description: Rebuild selected Sannux Templates
+       sannux_update
+    description:
+      Rebuild selected Sannux Templates, run test_models and the Daily Paper
+      smoke; alerts the inbox with a rollback command on failure
     execute: false
 
   - name: Change tmux popup size (temp)
