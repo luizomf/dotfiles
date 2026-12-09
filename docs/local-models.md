@@ -9,13 +9,8 @@ it: its default mode also accesses another host.
 ## One shell default
 
 [`zsh/config/env`](../zsh/config/env), loaded by `.zshenv`, owns the local shell
-default:
-
-```sh
-export LOCAL_MODEL="${LOCAL_MODEL:-qwen3.8:27b-mlx}"
-export LOCAL_MODEL_REASONING="${LOCAL_MODEL_REASONING:-high}"
-export MODEL="${LOCAL_MODEL}"
-```
+default: the `LOCAL_MODEL` fallback (read the current value there), with
+`LOCAL_MODEL_REASONING` and `MODEL="${LOCAL_MODEL}"` beside it.
 
 Change the fallback in `LOCAL_MODEL` only. `MODEL` is a compatibility alias, not
 another default to maintain. The deployed `~/.zshenv` may be a live symlink. An
