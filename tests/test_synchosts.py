@@ -376,6 +376,11 @@ class SyncHostsTests(unittest.TestCase):
       ".codex/automations/daily/hooks/state/marker",
       ".codex/auth.json",
       ".pi/agent/auth.json",
+      # Pi's managed install is per host: its node_modules never travel, so a
+      # peer's newer current-version would point at a release missing here.
+      ".pi/agent/install/current-version",
+      ".pi/agent/install/managed-install.json",
+      ".pi/agent/bin/pi",
       "sannux-data/agent-homes/pi.ephemeral-runs/run.ABC123/auth",
       "sannux-data/agent-homes/pi/.pi/agent/auth.json",
       "sannux-data/agent-homes/codex/.codex/auth.json",

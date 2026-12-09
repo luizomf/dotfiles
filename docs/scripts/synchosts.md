@@ -40,7 +40,7 @@ not write its old state back, and keep backups for recovery.
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `~/Desktop/tutoriais_e_cursos/` | Projects, with the project exclusions below                                                                                                  |
 | `~/.agents/skills/`             | Whole directory                                                                                                                              |
-| `~/.pi/`                        | Whole directory; known auth uses the separate flow below                                                                                     |
+| `~/.pi/`                        | Whole directory except the per-host managed install (`agent/install/`, `agent/bin/`); known auth uses the separate flow below                |
 | `~/.claude/`                    | Settings, `CLAUDE.md`, skills, agents, commands, and per-project `memory/` only; sessions, caches, and credentials stay local                |
 | `~/sannux-data/`                | Whole directory except `workspaces/`, `worktrees/`, `WIP/`, `services/`, `backups/fedora-network/`, `backups/pi-hole/` and `backups/pihole/` |
 | `~/.ollama/service/`            | Whole directory                                                                                                                              |

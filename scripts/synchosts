@@ -272,7 +272,12 @@ sync_data_home() {
       --exclude='.pi' --exclude='.codex' --exclude='.claude'
     )
   elif [[ "$directory" == '.pi/' ]]; then
-    excludes+=(--exclude='/agent/auth.json')
+    # Pi's managed install is per host: node_modules never travel, so a peer's
+    # newer current-version would point at a release missing here.
+    excludes+=(
+      --exclude='/agent/auth.json'
+      --exclude='/agent/install/' --exclude='/agent/bin/'
+    )
   elif [[ "$directory" == '.claude/' ]]; then
     # Share configuration, skills and per-project memory. Sessions, history,
     # caches, plugins, Linux credentials and account-synced skills stay with
