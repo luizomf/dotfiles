@@ -897,6 +897,36 @@ class SyncHostsTests(unittest.TestCase):
       (self.root / "homes/extra/.local/share/tmux/lazy/state.json").exists()
     )
 
+  def write_post_sync_hook(self, body: str) -> Path:
+    hook = self.home / ".config/synchosts/post-sync"
+    hook.parent.mkdir(parents=True)
+    hook.write_text(f"#!/bin/sh\n{body}\n")
+    hook.chmod(0o755)
+    return self.root / "hook-ran"
+
+  def test_post_sync_hook_runs_last_on_the_caller_only_when_present(self):
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("post-sync", result.stdout)
+    marker = self.write_post_sync_hook(f'echo "$HOME" > "{self.root}/hook-ran"')
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(marker.read_text().strip(), str(self.home))
+    self.assertIn("0 failed", result.stdout)
+    # Outside the synced roots: peers never receive the caller's hook.
+    self.assertFalse((self.root / "homes/m4128/.config/synchosts/post-sync").exists())
+
+  def test_failed_post_sync_hook_is_reported_after_the_sync_completes(self):
+    self.write_post_sync_hook("exit 7")
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn("FAILED: post-sync hook (exit 7)", result.stdout)
+    self.assertTrue(
+      (
+        self.root / "homes/fedoraair/Desktop/tutoriais_e_cursos/project/m132.txt"
+      ).exists()
+    )
+
   def test_only_disposable_stage_is_trashed(self):
     result = self.run_sync()
     self.assertEqual(result.returncode, 0, result.stderr)

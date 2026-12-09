@@ -121,11 +121,17 @@ Elsewhere it uses `rsync` from PATH; `RSYNC_BIN` overrides the local choice.
 ## Workflow and failures
 
 Order: validate hosts, merge Zsh history, stage tmux state, run `pullall`,
-collect from main peers, then distribute to main and additional peers. A
-`pullall` failure is reported but does not stop the transfers. If any main-host
-collection fails, data, history, and auth publication are skipped (already
-collected files are not rolled back). A failed push does not stop the others.
-The summary lists failures and exits nonzero.
+collect from main peers, distribute to main and additional peers, then run the
+optional post-sync hook. A `pullall` failure is reported but does not stop the
+transfers. If any main-host collection fails, data, history, and auth
+publication are skipped (already collected files are not rolled back). A failed
+push does not stop the others. The summary lists failures and exits nonzero.
+
+**Post-sync hook:** if `~/.config/synchosts/post-sync` is executable on the
+caller, it runs last (stdin closed), on every sync. That path is outside the
+synced roots, so each machine opts in on its own. A hook failure shows in the
+summary and the exit status like any other step; it never undoes the sync. Keep
+it unattended and quick: it must not prompt.
 
 Main-host data uses rsync's mtime merge (`-u`), not version control:
 simultaneous edits are not resolved, and same-size, same-mtime changes can be
