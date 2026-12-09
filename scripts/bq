@@ -146,12 +146,12 @@ Execution:
   affect execution. A finite repetition applies the same Label to each Schedule.
 
   Commands use literal argument vectors without shell evaluation or wholesale
-  inheritance of the submitting shell environment. Personal scripts, common
-  Homebrew locations, and system commands are on PATH; PROJECTS_DIR is exported
-  separately. On Linux, a valid private per-user runtime and its D-Bus socket
-  are discovered at execution time for desktop services such as audio. On macOS,
-  commands receive application scheduling policy like an interactive terminal
-  command.
+  inheritance of the submitting shell environment. Personal scripts, nvm's
+  default Node, common Homebrew locations, and system commands are on PATH;
+  PROJECTS_DIR is exported separately. On Linux, a valid private per-user
+  runtime and its D-Bus socket are discovered at execution time for desktop
+  services such as audio. On macOS, commands receive application scheduling
+  policy like an interactive terminal command.
 
 Examples:
   bq ./script --flag value
@@ -1038,6 +1038,8 @@ def internal_run() -> NoReturn:
   scripts_directory = str(Path(__file__).resolve().parent)
   preferred_path = [
     scripts_directory,
+    # nvm's default Node (link kept by zsh/config/path), ahead of brew/system.
+    str(Path.home() / ".local" / "share" / "nvm-default" / "bin"),
     str(Path.home() / ".local" / "bin"),
     "/opt/homebrew/bin",
     "/opt/homebrew/sbin",

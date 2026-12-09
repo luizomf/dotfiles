@@ -280,6 +280,29 @@ class BqCliTests(unittest.TestCase):
     self.assertEqual(command_result["arguments"], literal_arguments)
     self.assertFalse(shell_marker.exists())
 
+  def test_internal_run_puts_nvm_default_node_after_personal_scripts(self) -> None:
+    nvm_bin = self.home / ".local" / "share" / "nvm-default" / "bin"
+    nvm_bin.mkdir(parents=True)
+    result_path = self.root / "path.txt"
+    trigger_input = {
+      "executable": "/bin/sh",
+      "arguments": ["-c", 'printf %s "$PATH" > "$1"', "sh", str(result_path)],
+      "workingDirectory": str(self.root),
+    }
+
+    # BQ is repository-owned and this test controls every literal argument.
+    result = subprocess.run(  # noqa: S603
+      [str(BQ), "--internal-run"],
+      input=json.dumps(trigger_input).encode("utf-8"),
+      capture_output=True,
+      env=self.environment(),
+      check=False,
+    )
+
+    self.assertEqual(result.returncode, 0, result.stderr.decode())
+    entries = result_path.read_text(encoding="utf-8").split(os.pathsep)
+    self.assertEqual(entries[0:2], [str(BQ.resolve().parent), str(nvm_bin)])
+
   def test_linux_session_environment_uses_only_a_private_owned_runtime(self) -> None:
     runtime_path = self.root / "run" / str(os.getuid())
     runtime_path.mkdir(parents=True, mode=0o700)

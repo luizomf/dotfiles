@@ -5,6 +5,9 @@
 () {
   local directory
   local -a fallbacks=(/usr/local/bin)
+  # Stable link to nvm's default version, for shells and services that never
+  # load nvm (SSH commands, queue jobs, units): ~/.local/share/nvm-default/bin.
+  local nvm_dir=${NVM_DIR:-$HOME/.nvm} nvm_link=$HOME/.local/share/nvm-default
 
   if [[ "$OSTYPE" == darwin* ]]; then
     fallbacks+=(/opt/homebrew/bin /opt/homebrew/sbin)
@@ -17,13 +20,34 @@
     for directory in "${fallbacks[@]}"; do
       path=("${(@)path:#$directory}")
     done
+
+    # Repoint the link after `nvm alias default`. Builtins only, unless stale.
+    # Resolves exact or prefix aliases ("24.24.0", "24"); others (lts/*) keep
+    # the current link.
+    local nvm_alias=
+    local -a nvm_found
+    [[ -r $nvm_dir/alias/default ]] && read -r nvm_alias <"$nvm_dir/alias/default"
+    if [[ -n $nvm_alias ]]; then
+      nvm_alias=${nvm_alias#v}
+      nvm_found=(
+        "$nvm_dir/versions/node/v$nvm_alias"(N/)
+        "$nvm_dir/versions/node/v$nvm_alias".*(N/nOn)
+      )
+      if (( $#nvm_found )) && [[ ${nvm_link:A} != ${nvm_found[1]:A} ]]; then
+        command mkdir -p "${nvm_link:h}" &&
+          command ln -sfn "$nvm_found[1]" "$nvm_link"
+      fi
+    fi
   fi
 
   path=("$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.docker/bin" "${path[@]}")
 
-  # Keep an active/inherited nvm Node ahead of local, Homebrew and system Node.
+  # Keep an active/inherited nvm Node, else nvm's default, ahead of local,
+  # Homebrew and system Node.
   if [[ -n ${NVM_BIN:-} && -x "$NVM_BIN/node" ]]; then
     path=("$NVM_BIN" "${path[@]}")
+  elif [[ -x $nvm_link/bin/node ]]; then
+    path=("$nvm_link/bin" "${path[@]}")
   fi
 
   path=("$HOME/dotfiles/scripts" "${path[@]}" "${fallbacks[@]}")

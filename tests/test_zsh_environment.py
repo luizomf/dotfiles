@@ -335,6 +335,46 @@ class ZshEnvironmentTests(unittest.TestCase):
               paths.index("/opt/homebrew/bin"), paths.index("/example/venv/bin")
             )
 
+  def test_nvm_default_link_follows_alias_and_leads_path_without_nvm(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      home = Path(temporary)
+      (home / "dotfiles").symlink_to(REPO, target_is_directory=True)
+      (home / ".zshenv").write_text('source "$HOME/dotfiles/zsh/.zshenv"\n')
+      (home / ".zprofile").write_text('source "$HOME/dotfiles/zsh/.zprofile"\n')
+      versions = home / ".nvm/versions/node"
+      for version in ("v24.2.0", "v24.10.0", "v22.1.0"):
+        node = versions / version / "bin/node"
+        node.parent.mkdir(parents=True)
+        node.write_text("#!/bin/sh\nexit 0\n")
+        node.chmod(0o700)
+      alias = home / ".nvm/alias/default"
+      alias.parent.mkdir(parents=True)
+      link = home / ".local/share/nvm-default"
+      # Exact, prefix (numeric highest), v-prefixed without newline, then an
+      # alias the shell cannot resolve (lts/*), which keeps the last link.
+      for content, expected in (
+        ("24.2.0\n", "v24.2.0"),
+        ("24\n", "v24.10.0"),
+        ("v22.1.0", "v22.1.0"),
+        ("lts/*\n", "v22.1.0"),
+      ):
+        alias.write_text(content)
+        for mode in ("-c", "-lc"):
+          with self.subTest(alias=content, mode=mode):
+            result = subprocess.run(  # noqa: S603
+              [str(ZSH), mode, "print -l -- $path"],
+              env={"HOME": str(home), "PATH": "/usr/bin:/bin", "TERM": "dumb"},
+              text=True,
+              capture_output=True,
+              check=True,
+            )
+            self.assertEqual(link.resolve(), (versions / expected).resolve())
+            paths = result.stdout.splitlines()
+            self.assertEqual(
+              paths[0:2], [str(home / "dotfiles/scripts"), str(link / "bin")]
+            )
+            self.assertLess(paths.index(str(link / "bin")), paths.index("/usr/bin"))
+
   def test_lfs_exports_keep_native_tools_ahead_of_brew_dependencies(self):
     with tempfile.TemporaryDirectory() as temporary:
       home = Path(temporary)
