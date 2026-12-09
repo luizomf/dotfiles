@@ -20,12 +20,12 @@ changes it again.
   inherited paths, so app-bundled Node links in `~/.local/bin` cannot shadow
   nvm. Without an active nvm (SSH commands, `zsh -c`/`-lc`), nvm's default takes
   that slot through `~/.local/share/nvm-default`, a link the first call repoints
-  after `nvm alias default` (exact or prefix aliases). `bq` jobs and service
-  configs use that path too, so a Node upgrade needs no edits there. The first
-  call moves system fallback directories to the end. Homebrew (`/opt/homebrew`,
-  or `/home/linuxbrew/.linuxbrew` on Linux) is a fallback too, so
-  non-interactive SSH commands find brew tools such as `trash`; interactive
-  shells move it ahead in `config/exports`.
+  after `nvm alias default`. `bq` jobs and service configs use that path too, so
+  a Node upgrade needs no edits there. The first call moves system fallback
+  directories to the end. Homebrew (`/opt/homebrew`, or
+  `/home/linuxbrew/.linuxbrew` on Linux) is a fallback too, so non-interactive
+  SSH commands find brew tools such as `trash`; interactive shells move it ahead
+  in `config/exports`.
 - **`zsh/config/env`**: public defaults that non-interactive Zsh also needs,
   such as `OLLAMA_*` and `LOCAL_MODEL` (`MODEL` follows `LOCAL_MODEL`). No
   credential lookups or toolchain initialization here.
