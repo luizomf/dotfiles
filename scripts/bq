@@ -20,8 +20,31 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import NoReturn, TextIO, TypedDict, TypeGuard
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def reexec_with_supported_python() -> None:
+  """Re-run under the next python3 >= 3.10 on PATH, or exit with a clear error.
+
+  macOS login Bash (`bash -lc`) runs path_helper, which puts /usr/bin first, so
+  `env python3` picks the Command Line Tools Python 3.9.
+  """
+  current = Path(sys.executable).resolve()
+  for directory in os.environ.get("PATH", "").split(os.pathsep):
+    candidate = Path(directory or ".") / "python3"
+    if not os.access(candidate, os.X_OK) or candidate.resolve() == current:
+      continue
+    probe = [candidate, "-c", "import sys; sys.exit(sys.version_info < (3, 10))"]
+    if subprocess.run(probe, check=False).returncode == 0:  # noqa: S603
+      script = str(Path(__file__).resolve())
+      os.execv(candidate, [str(candidate), script, *sys.argv[1:]])  # noqa: S606
+  sys.exit(f"bq: Python 3.10+ required; {sys.executable} is {sys.version.split()[0]}")
+
+
+if sys.version_info < (3, 10):  # noqa: UP036
+  reexec_with_supported_python()
+
+from typing import NoReturn, TextIO, TypedDict, TypeGuard  # noqa: E402
 
 CONFIG_PATH = Path.home() / ".config" / "bq" / "config.json"
 CONFIG_LOCK_PATH = CONFIG_PATH.with_name("config.lock")

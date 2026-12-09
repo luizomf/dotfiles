@@ -8,6 +8,7 @@ import runpy
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -836,6 +837,44 @@ class BqCliTests(unittest.TestCase):
 
     self.assertEqual(result.returncode, 0, result.stderr.decode())
     self.assertEqual(result.stdout, b"bq: accepted Job job-123 (queued)\n")
+
+
+OLD_PYTHON = Path("/usr/bin/python3")
+
+
+def old_python_available() -> bool:
+  if not OLD_PYTHON.exists():
+    return False
+  probe = [str(OLD_PYTHON), "-c", "import sys; sys.exit(sys.version_info >= (3, 10))"]
+  return subprocess.run(probe, check=False).returncode == 0  # noqa: S603
+
+
+@unittest.skipUnless(
+  old_python_available(), "needs a Python older than 3.10 at /usr/bin/python3"
+)
+class BqOldInterpreterTests(unittest.TestCase):
+  """macOS `bash -lc` puts the Command Line Tools Python 3.9 first on PATH."""
+
+  def run_bq_help(self, path: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+      [str(OLD_PYTHON), str(BQ), "--help"],
+      env={**os.environ, "PATH": path},
+      capture_output=True,
+      text=True,
+      check=False,
+    )
+
+  def test_reexecs_under_newer_python_on_path(self) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+      (Path(temporary) / "python3").symlink_to(os.path.realpath(sys.executable))
+      result = self.run_bq_help(f"/usr/bin:{temporary}")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("Usage:", result.stdout)
+
+  def test_explains_when_no_supported_python_exists(self) -> None:
+    result = self.run_bq_help("/usr/bin:/bin")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("bq: Python 3.10+ required", result.stderr)
 
 
 if __name__ == "__main__":
