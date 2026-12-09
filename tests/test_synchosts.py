@@ -33,7 +33,14 @@ class SyncHostsTests(unittest.TestCase):
     for name in ["synchosts", "run_all_hosts", "zsh_history_sync.py"]:
       shutil.copy2(REPOSITORY / "scripts" / name, scripts / name)
     self.script = scripts / "synchosts"
+    # Run the rsync synchosts itself selects: on macOS, Homebrew's before
+    # Apple's openrsync, which cannot run the PATH-prefixed --rsync-path.
     real_rsync = shutil.which("rsync")
+    if sys.platform == "darwin":
+      for candidate in ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync"):
+        if os.access(candidate, os.X_OK):
+          real_rsync = candidate
+          break
     if real_rsync is None:
       self.fail("rsync is required")
     self.real_rsync = real_rsync
