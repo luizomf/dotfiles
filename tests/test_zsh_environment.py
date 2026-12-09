@@ -350,13 +350,17 @@ class ZshEnvironmentTests(unittest.TestCase):
       alias = home / ".nvm/alias/default"
       alias.parent.mkdir(parents=True)
       link = home / ".local/share/nvm-default"
-      # Exact, prefix (numeric highest), v-prefixed without newline, then an
-      # alias the shell cannot resolve (lts/*), which keeps the last link.
+      (home / ".nvm/alias/lts").mkdir()
+      (home / ".nvm/alias/lts/*").write_text("lts/iron\n")
+      (home / ".nvm/alias/lts/iron").write_text("v24.2.0\n")
+      # Exact, prefix (numeric highest), v-prefixed without newline, an alias
+      # chain (lts/* -> lts/iron), then one without a file (node): keeps link.
       for content, expected in (
         ("24.2.0\n", "v24.2.0"),
         ("24\n", "v24.10.0"),
         ("v22.1.0", "v22.1.0"),
-        ("lts/*\n", "v22.1.0"),
+        ("lts/*\n", "v24.2.0"),
+        ("node\n", "v24.2.0"),
       ):
         alias.write_text(content)
         for mode in ("-c", "-lc"):

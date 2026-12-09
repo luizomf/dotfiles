@@ -22,12 +22,15 @@
     done
 
     # Repoint the link after `nvm alias default`. Builtins only, unless stale.
-    # Resolves exact or prefix aliases ("24.24.0", "24"); others (lts/*) keep
-    # the current link.
-    local nvm_alias=
+    # Follows alias files (lts/* -> lts/<name> -> v24.24.0) to an exact or
+    # prefix version ("24.24.0", "24"); anything else (node) keeps the link.
+    local nvm_alias=default hop
     local -a nvm_found
-    [[ -r $nvm_dir/alias/default ]] && read -r nvm_alias <"$nvm_dir/alias/default"
-    if [[ -n $nvm_alias ]]; then
+    for hop in 1 2 3; do
+      [[ -r $nvm_dir/alias/$nvm_alias ]] || break
+      read -r nvm_alias <"$nvm_dir/alias/$nvm_alias" || [[ -n $nvm_alias ]] || break
+    done
+    if [[ $nvm_alias != default ]]; then
       nvm_alias=${nvm_alias#v}
       nvm_found=(
         "$nvm_dir/versions/node/v$nvm_alias"(N/)
