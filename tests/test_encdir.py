@@ -30,6 +30,10 @@ class EncdirTests(unittest.TestCase):
     fake_trash = bin_dir / "trash"
     fake_trash.write_text(f'#!/bin/sh\nmv "$@" "{self.trashed}/"\n')
     fake_trash.chmod(0o755)
+    self.cleared = self.root / "cleared"
+    fake_pbcopy = bin_dir / "pbcopy"
+    fake_pbcopy.write_text(f'#!/bin/sh\ncat >/dev/null; touch "{self.cleared}"\n')
+    fake_pbcopy.chmod(0o755)
     self.env = {
       **os.environ,
       "GNUPGHOME": str(self.gnupg),
@@ -101,6 +105,7 @@ class EncdirTests(unittest.TestCase):
     self.assertTrue((self.trashed / "old" / "a.txt").is_file())
     restored = self.decrypt(archive)
     self.assertEqual((restored / "sub" / "b.txt").read_text(), "beta\n")
+    self.assertTrue(self.cleared.exists(), "clipboard not cleared")
 
   def test_passphrase_alone_opens_it(self):
     self.make_key()
@@ -123,6 +128,7 @@ class EncdirTests(unittest.TestCase):
     self.assertTrue((self.src / "a.txt").is_file())
     self.assertEqual(list(self.trashed.iterdir()), [])
     self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["old"])
+    self.assertTrue(self.cleared.exists(), "clipboard not cleared on failure")
 
   def test_refuses_existing_output_and_dot(self):
     self.make_key()

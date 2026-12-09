@@ -2,7 +2,7 @@
 # encdir: pack a folder (or file) into <name>.tar.gz.gpg next to it, readable
 # with your default GPG key or with a passphrase, prove the archive decrypts
 # and holds every entry, then move the original to the trash. Any failure
-# keeps the original and leaves no output behind.
+# keeps the original and leaves no output behind. Clears the clipboard at exit.
 #
 # Usage: encdir <path>
 # Open:  gpg -d <name>.tar.gz.gpg | tar -xzf -
@@ -35,8 +35,16 @@ read -r -a extra <<<"${ENCDIR_GPG_ARGS:-}"
 # again, which also proves it was typed right.
 extra+=(--no-symkey-cache)
 
+# The passphrase is often pasted from a password manager: clear the clipboard
+# on the way out, success or not.
+clear_clipboard() {
+  if command -v pbcopy >/dev/null; then pbcopy </dev/null
+  elif command -v wl-copy >/dev/null; then wl-copy --clear
+  elif command -v xclip >/dev/null; then xclip -selection clipboard </dev/null
+  fi 2>/dev/null || true
+}
 rm -f "$partial"
-trap 'rm -f "$partial"' EXIT
+trap 'rm -f "$partial"; clear_clipboard' EXIT
 
 want=$(cd "$dir" && find "$name" | wc -l)
 tar -C "$dir" -czf - "$name" |
@@ -49,6 +57,5 @@ got=$(gpg "${extra[@]}" -d "$partial" | tar -tzf - | wc -l)
 ((got == want)) || die "archive lists $((got)) entries, source has $((want)); original kept"
 
 mv "$partial" "$out"
-trap - EXIT
 trash "$dir/$name"
 echo "encdir: $out (original in the trash)"
