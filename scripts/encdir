@@ -31,18 +31,21 @@ partial="$out.partial"
 if tty -s; then GPG_TTY=$(tty); export GPG_TTY; fi
 # Extra gpg options, for tests (batch mode, a fixed passphrase).
 read -r -a extra <<<"${ENCDIR_GPG_ARGS:-}"
+# Never leave the passphrase cached in gpg-agent; the check below asks for it
+# again, which also proves it was typed right.
+extra+=(--no-symkey-cache)
 
 rm -f "$partial"
 trap 'rm -f "$partial"' EXIT
 
 want=$(cd "$dir" && find "$name" | wc -l)
 tar -C "$dir" -czf - "$name" |
-  gpg ${extra[@]+"${extra[@]}"} --symmetric --cipher-algo AES256 \
+  gpg "${extra[@]}" --symmetric --cipher-algo AES256 \
     --encrypt --default-recipient-self -o "$partial"
 
 # bsdtar lists an empty stream without error, so count the entries instead
 # of trusting the exit status.
-got=$(gpg ${extra[@]+"${extra[@]}"} -d "$partial" | tar -tzf - | wc -l)
+got=$(gpg "${extra[@]}" -d "$partial" | tar -tzf - | wc -l)
 ((got == want)) || die "archive lists $((got)) entries, source has $((want)); original kept"
 
 mv "$partial" "$out"
