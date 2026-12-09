@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# encdir: pack a folder (or file) into <name>.tar.gz.gpg next to it, readable
+# with your default GPG key or with a passphrase, prove the archive decrypts
+# and holds every entry, then move the original to the trash. Any failure
+# keeps the original and leaves no output behind.
+#
+# Usage: encdir <path>
+# Open:  gpg -d <name>.tar.gz.gpg | tar -xzf -
+set -euo pipefail
+
+if [[ $# -ne 1 || $1 == -h || $1 == --help ]]; then
+  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+  [[ $# -eq 1 ]] && exit 0 || exit 2
+fi
+
+die() { echo "encdir: $*" >&2; exit 1; }
+
+src=${1%/}
+[[ -n $src && -e $src ]] || die "no such path: $1"
+dir=$(cd "$(dirname "$src")" && pwd -P)
+name=$(basename "$src")
+[[ $name != . && $name != .. && $dir/$name != / && $dir/$name != "$HOME" ]] ||
+  die "refusing $dir/$name"
+
+out="$dir/$name.tar.gz.gpg"
+partial="$out.partial"
+[[ ! -e $out ]] || die "$out already exists"
+
+# gpg asks for the passphrase on the terminal; with data on stdin it can't find
+# one unless told ("Inappropriate ioctl for device").
+if tty -s; then GPG_TTY=$(tty); export GPG_TTY; fi
+# Extra gpg options, for tests (batch mode, a fixed passphrase).
+read -r -a extra <<<"${ENCDIR_GPG_ARGS:-}"
+
+rm -f "$partial"
+trap 'rm -f "$partial"' EXIT
+
+want=$(cd "$dir" && find "$name" | wc -l)
+tar -C "$dir" -czf - "$name" |
+  gpg ${extra[@]+"${extra[@]}"} --symmetric --cipher-algo AES256 \
+    --encrypt --default-recipient-self -o "$partial"
+
+# bsdtar lists an empty stream without error, so count the entries instead
+# of trusting the exit status.
+got=$(gpg ${extra[@]+"${extra[@]}"} -d "$partial" | tar -tzf - | wc -l)
+((got == want)) || die "archive lists $((got)) entries, source has $((want)); original kept"
+
+mv "$partial" "$out"
+trap - EXIT
+trash "$dir/$name"
+echo "encdir: $out (original in the trash)"
