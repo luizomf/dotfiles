@@ -35,7 +35,7 @@ brew upgrade
 # A Docker Desktop upgrade can leave root bits that make it ask for the admin
 # password at every start (and hang `docker desktop stop`); fix them now.
 if [[ $(uname) == Darwin ]] && "${HOME}/dotfiles/scripts/docker-noprompt" -n |
-  grep -cE '^(fix mode|install|relink):' >/dev/null; then
+  grep -c '^fix mode:' >/dev/null; then
   echo "Fixing Docker Desktop's admin prompt (sudo)"
   sudo "${HOME}/dotfiles/scripts/docker-noprompt"
 fi

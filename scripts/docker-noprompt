@@ -4,33 +4,27 @@
 #
 #   sudo ~/dotfiles/scripts/docker-noprompt
 #
-# `updateall` runs it after `brew upgrade` (sudo only when something's off).
+# `updateall` runs it after `brew upgrade` (sudo only when something's off);
+# `sweep` runs `-n` (report only, no root) and warns.
 #
-# Docker asks when one of its root-owned bits looks broken. Two causes, both
-# seen 2026-12-09:
-#  1. CLI symlinks in /usr/local/bin and /usr/local/cli-plugins created with
-#     mode 0700 (by a `brew upgrade` of the docker-desktop cask; its Caskroom
-#     dir came out 0700 too): Docker's readlink fails, so it "repairs" them,
-#     with a prompt, at every start. `chmod -h` fixes the link itself; plain
-#     chmod follows it to the target.
-#  2. Docker's own com.docker.socket daemon isn't loaded at boot (macOS 27,
-#     Docker 4.102; why is unknown, re-check after macOS/Docker updates),
-#     so /var/run/docker.sock is missing after every reboot and Docker
-#     prompts to recreate it. com.om.docker-sock recreates the link at boot.
-# Idempotent. Pass -n to only report (no root needed); `sweep` runs that.
+# Cause (seen 2026-12-09): a `brew upgrade` of the docker-desktop cask left the
+# CLI symlinks in /usr/local/bin and /usr/local/cli-plugins with mode 0700 (its
+# Caskroom dir came out 0700 too). Docker's readlink fails, so it "repairs"
+# them, with a prompt, at every start. `chmod -h` fixes the link itself; plain
+# chmod follows it to the target.
+#
+# Not fixed here: Docker's own com.docker.socket daemon loads a few seconds
+# after login (macOS 27). When the Docker login item wins that race, Docker
+# prompts once to recreate /var/run/docker.sock (1 of 3 reboots on 12-09). A
+# root daemon of ours loads at the same moment, so it doesn't help; if it
+# recurs, start Docker from a LaunchAgent that waits for the link instead.
 set -eu
 
 dry=false; [ "${1:-}" = -n ] && dry=true
 [ "$(uname)" = Darwin ] || { echo "Mac only" >&2; exit 1; }
 $dry || [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
-user=${SUDO_USER:-$(stat -f %Su /dev/console)}
-home=$(dscl . -read "/Users/$user" NFSHomeDirectory | awk '{print $2}')
-sock=$home/.docker/run/docker.sock
-label=com.om.docker-sock
-plist=/Library/LaunchDaemons/$label.plist
 run() { if $dry; then echo "would: $*"; else "$@"; fi; }
 
-# 1. Docker CLI symlinks that aren't world-readable.
 for link in /usr/local/bin/* /usr/local/cli-plugins/*; do
   [ -L "$link" ] || continue
   [ "$(stat -f %Lp "$link")" = 755 ] && continue
@@ -40,38 +34,4 @@ for link in /usr/local/bin/* /usr/local/cli-plugins/*; do
     /Applications/Docker.app/*) echo "fix mode: $link"; run chmod -h 755 "$link" ;;
   esac
 done
-
-# 2. Boot daemon that keeps /var/run/docker.sock pointing at the user socket.
-want=$(cat <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <!-- Written by ~/dotfiles/scripts/docker-noprompt; see its header. -->
-  <key>Label</key>
-  <string>$label</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>ln -sfn $sock /var/run/docker.sock &amp;&amp; chown -h root:daemon /var/run/docker.sock</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-</dict>
-</plist>
-EOF
-)
-if [ "$(cat "$plist" 2>/dev/null)" != "$want" ]; then
-  echo "install: $plist"
-  if ! $dry; then
-    launchctl bootout "system/$label" 2>/dev/null || true
-    printf '%s\n' "$want" > "$plist"
-    chown root:wheel "$plist"; chmod 644 "$plist"
-    launchctl bootstrap system "$plist"
-  fi
-elif [ "$(readlink /var/run/docker.sock 2>/dev/null)" != "$sock" ]; then
-  echo "relink: /var/run/docker.sock"
-  run launchctl kickstart "system/$label"
-fi
-echo "ok: $(readlink /var/run/docker.sock 2>/dev/null || echo 'no /var/run/docker.sock')"
+echo ok
