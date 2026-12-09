@@ -13,11 +13,10 @@
 # them, with a prompt, at every start. `chmod -h` fixes the link itself; plain
 # chmod follows it to the target.
 #
-# Not fixed here: Docker's own com.docker.socket daemon loads a few seconds
-# after login (macOS 27). When the Docker login item wins that race, Docker
-# prompts once to recreate /var/run/docker.sock (1 of 3 reboots on 12-09). A
-# root daemon of ours loads at the same moment, so it doesn't help; if it
-# recurs, start Docker from a LaunchAgent that waits for the link instead.
+# Not fixed here, a boot race: Docker's com.docker.socket daemon loads a few
+# seconds after login (macOS 27); when Docker's login item starts first, it
+# prompts once to recreate /var/run/docker.sock. Fix: start Docker from a
+# LaunchAgent that waits for that link, in place of the login item.
 set -eu
 
 dry=false; [ "${1:-}" = -n ] && dry=true
