@@ -54,7 +54,11 @@ export BAT_STYLE="header"
 export BAT_THEME="ansi"
 
 if [[ "$OSTYPE" == darwin* ]]; then
-  PATH="/opt/homebrew/opt/curl/bin:/opt/homebrew/opt/mysql-client/bin:/opt/homebrew/opt/libpq/bin:${PATH}"
+  # Keg-only formulae, when installed.
+  for keg in libpq mysql-client curl; do
+    [[ -d /opt/homebrew/opt/$keg/bin ]] && PATH="/opt/homebrew/opt/$keg/bin:${PATH}"
+  done
+  unset keg
   # Start the lazy tmux server through launchd so terminal-app updates don't
   # cut its Local Network access (see tmux/README.md).
   export TMUX_LAZY_LAUNCHD=1
@@ -69,7 +73,9 @@ elif [[ "$OSTYPE" == darwin* && -x /opt/homebrew/bin/brew ]]; then
 fi
 
 export PYENV_ROOT="${HOME}/.pyenv"
-PATH="${PYENV_ROOT}/bin:${PYENV_ROOT}/shims:${PATH}"
+# A Homebrew pyenv has no ${PYENV_ROOT}/bin.
+[[ -d "${PYENV_ROOT}/bin" ]] && PATH="${PYENV_ROOT}/bin:${PATH}"
+PATH="${PYENV_ROOT}/shims:${PATH}"
 if [[ "$(command -v pyenv)" ]]; then
   # Avoid racing pyenv's global rehash lock when tmux restores many shells.
   [[ -z "$PYENV_ROOT" ]] || eval "$(pyenv init - --no-rehash)"
