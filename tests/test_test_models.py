@@ -11,7 +11,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 
 
 class TestModelsTests(unittest.TestCase):
-  def test_nested_codex_failure_is_visible_and_does_not_skip_other_checks(self):
+  def test_nested_failure_is_visible_and_does_not_skip_other_checks(self):
     with tempfile.TemporaryDirectory() as temporary:
       root = Path(temporary)
       home = root / "home"
@@ -30,13 +30,13 @@ class TestModelsTests(unittest.TestCase):
       )
       fake_agent = (
         "#!/bin/sh\n"
-        'if [ "$1" = compose ] && [ "$2" = pi ]; then\n'
-        '  printf "fixture nested Codex has no login\\n" >&2\n'
+        'if [ "$1" = run ] && [ "$2" = pi ]; then\n'
+        '  printf "fixture persistent Pi has no login\\n" >&2\n'
         "  exit 23\n"
         "fi\n"
         "printf 'OK\\n'\n"
       )
-      for name in ("codex", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
+      for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
         executable = scripts / name
         executable.write_text(fake_agent, encoding="utf-8")
         executable.chmod(0o755)
@@ -57,10 +57,11 @@ class TestModelsTests(unittest.TestCase):
         check=False,
       )
       self.assertNotEqual(result.returncode, 0)
-      self.assertIn("FAIL: Codex inside Pi persistent home /", result.stdout)
+      self.assertIn("FAIL: Pi persistent home /", result.stdout)
       self.assertIn("(exit 23)", result.stdout)
       self.assertIn("PASS: Daily Pi ephemeral home /", result.stdout)
-      self.assertIn("Failures: 3", result.stdout)
+      self.assertIn("PASS: Claude host / opus", result.stdout)
+      self.assertIn("Failures: 1", result.stdout)
 
 
 if __name__ == "__main__":
