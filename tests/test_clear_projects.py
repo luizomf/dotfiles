@@ -217,6 +217,8 @@ class ClearProjectsTests(unittest.TestCase):
     hook = self.root / ".githooks/pre-commit"
     hook.parent.mkdir()
     shutil.copy2(PROJECT_ROOT / ".githooks/pre-commit", hook)
+    self.file("scripts/run_tests")
+    shutil.copy2(PROJECT_ROOT / "scripts/run_tests", self.root / "scripts/run_tests")
     checker = self.file("scripts/check_staged")
     checker.write_text("#!/bin/sh\nexit 0\n")
     checker.chmod(0o755)

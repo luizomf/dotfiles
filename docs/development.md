@@ -26,7 +26,10 @@ use it from installed scripts, tmux hooks, queue jobs, or host maintenance.
 
 `scripts/check_staged` runs the non-fixing checks shared by `commit` and the
 optional Git hook (`scripts/setup_git_hooks` activates it), using tools on PATH.
-For locked manual checks on changed files:
+The hook then runs `scripts/run_tests --staged`: the tests covering the staged
+files. `scripts/run_tests PATH...` does the same for any paths, and plain
+`scripts/run_tests` runs every test (the Python suite alone takes minutes). For
+locked manual checks on changed files:
 
 ```sh
 uv run --locked ruff check --no-fix path/to/file.py

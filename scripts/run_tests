@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+#
+# run_tests — run the dotfiles tests in tests/.
+#
+#   run_tests               every test (the Python suite alone takes minutes)
+#   run_tests PATH...       the tests covering these repository paths
+#   run_tests --staged      the tests covering the staged files (pre-commit)
+#
+# A test covers a path when it is that test or names the path in its text, as
+# "scripts/foo" or split like "scripts" / "foo". Paths under nvim/ select the
+# Neovim tests. Python tests run with python3 -m unittest, shell tests with
+# bash, Lua tests with headless nvim (skipped when nvim is missing).
+# tests/test_cred.sh writes to the host's real secret store, so it runs only in
+# a full run or when named.
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$repo_root"
+
+full_run_only=(tests/test_cred.sh)
+
+all_tests() {
+  local test_file
+  for test_file in tests/test_*.py tests/test_*.sh tests/test_*.lua; do
+    [[ -f "$test_file" ]] && printf '%s\n' "$test_file"
+  done
+}
+
+# "scripts/foo" -> a regex matching scripts/foo, "scripts" / "foo" and
+# "scripts", "foo", ending at a name boundary.
+path_pattern() {
+  local escaped joiner='"?[[:space:]]*[/,][[:space:]]*"?'
+  escaped="$(printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
+  printf '%s([^[:alnum:]_.-]|$)' "${escaped//\//$joiner}"
+}
+
+covering_tests() {
+  local path="$1" test_file pattern
+  case "$path" in
+    tests/test_*)
+      [[ -f "$path" ]] && printf '%s\n' "$path"
+      return 0
+      ;;
+    nvim/*)
+      for test_file in tests/test_nvim_*.lua; do
+        [[ -f "$test_file" ]] && printf '%s\n' "$test_file"
+      done
+      return 0
+      ;;
+  esac
+  pattern="$(path_pattern "$path")"
+  while IFS= read -r test_file; do
+    case " ${full_run_only[*]} " in
+      *" $test_file "*) continue ;;
+    esac
+    if grep -Eq -- "$pattern" "$test_file"; then
+      printf '%s\n' "$test_file"
+    fi
+  done < <(all_tests)
+}
+
+selected=()
+if (($# == 0)); then
+  while IFS= read -r test_file; do
+    selected+=("$test_file")
+  done < <(all_tests)
+else
+  paths=()
+  if [[ "$1" == --staged ]]; then
+    while IFS= read -r -d '' path; do
+      paths+=("$path")
+    done < <(git diff --cached --name-only --no-renames -z)
+  else
+    paths=("$@")
+  fi
+  ((${#paths[@]})) || exit 0
+  while IFS= read -r test_file; do
+    selected+=("$test_file")
+  done < <(
+    for path in "${paths[@]}"; do
+      covering_tests "${path#./}"
+    done | sort -u
+  )
+fi
+((${#selected[@]})) || exit 0
+
+python_modules=()
+failed=()
+for test_file in "${selected[@]}"; do
+  case "$test_file" in
+    *.py)
+      test_module="${test_file%.py}"
+      python_modules+=("${test_module//\//.}")
+      ;;
+    *.sh)
+      printf '== %s\n' "$test_file"
+      bash "$test_file" || failed+=("$test_file")
+      ;;
+    *.lua)
+      if ! command -v nvim >/dev/null 2>&1; then
+        printf 'Skipping %s: nvim not found.\n' "$test_file"
+        continue
+      fi
+      printf '== %s\n' "$test_file"
+      nvim --clean --headless -i NONE -l "$test_file" || failed+=("$test_file")
+      ;;
+  esac
+done
+if ((${#python_modules[@]})); then
+  printf '== python3 -m unittest %s\n' "${python_modules[*]}"
+  python3 -m unittest "${python_modules[@]}" || failed+=("Python tests")
+fi
+
+if ((${#failed[@]})); then
+  printf 'Failed: %s\n' "${failed[@]}" >&2
+  exit 1
+fi
+printf 'Tests passed: %s file(s).\n' "${#selected[@]}"

@@ -1,0 +1,102 @@
+# Copyright (c) 2026 Otávio Miranda
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+
+PASSING_PY = """import unittest
+class Passing(unittest.TestCase):
+  def test_ok(self):
+    open("ran-{name}", "w").close()
+"""
+FAILING_PY = """import unittest
+class Failing(unittest.TestCase):
+  def test_fail(self):
+    self.fail("python regression")
+"""
+
+
+class RunTestsTests(unittest.TestCase):
+  def setUp(self) -> None:
+    temporary = tempfile.TemporaryDirectory()
+    self.addCleanup(temporary.cleanup)
+    self.root = Path(temporary.name)
+    (self.root / "scripts").mkdir()
+    (self.root / "tests").mkdir()
+    shutil.copy2(REPOSITORY / "scripts/run_tests", self.root / "scripts/run_tests")
+    (self.root / "tests/__init__.py").write_text("")
+    self.git("init", "-q")
+
+  def git(self, *args: str) -> None:
+    # Safe: fixed git executable and test-supplied literals.
+    subprocess.run(["git", *args], cwd=self.root, check=True)  # noqa: S603, S607
+
+  def write(self, relative: str, text: str) -> None:
+    (self.root / relative).write_text(text)
+
+  def run_tests(self, *args: str) -> subprocess.CompletedProcess[str]:
+    # Safe: the copied repository script with test-supplied literals.
+    return subprocess.run(  # noqa: S603
+      [str(self.root / "scripts/run_tests"), *args],
+      cwd=self.root,
+      capture_output=True,
+      text=True,
+      check=False,
+      timeout=60,
+    )
+
+  def test_path_selects_only_tests_naming_it(self) -> None:
+    self.write(
+      "tests/test_foo.py",
+      '# covers "scripts" / "foo"\n' + PASSING_PY.format(name="foo"),
+    )
+    self.write("tests/test_food.py", "# scripts/food\n" + FAILING_PY)
+    self.write("tests/test_other.sh", "exit 1\n")
+
+    result = self.run_tests("scripts/foo")
+
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertTrue((self.root / "ran-foo").exists())
+
+  def test_each_kind_of_failure_fails_the_run(self) -> None:
+    self.write("tests/test_py.py", "# scripts/tool\n" + FAILING_PY)
+    self.write("tests/test_sh.sh", "# scripts/tool\nexit 3\n")
+    cases = ["tests/test_py.py", "tests/test_sh.sh"]
+    if shutil.which("nvim"):
+      self.write("tests/test_lua.lua", '-- scripts/tool\nerror("lua regression")\n')
+      cases.append("tests/test_lua.lua")
+    for case in cases:
+      with self.subTest(case=case):
+        result = self.run_tests(case)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+          case if case.endswith((".sh", ".lua")) else "Python", result.stderr
+        )
+    self.assertEqual(self.run_tests("scripts/tool").returncode, 1)
+
+  def test_staged_files_select_tests_and_nothing_staged_runs_nothing(self) -> None:
+    self.write("tests/test_bar.py", "# scripts/bar\n" + FAILING_PY)
+    self.write("scripts/bar", "")
+
+    self.assertEqual(self.run_tests("--staged").returncode, 0)
+    self.git("add", "scripts/bar")
+    result = self.run_tests("--staged")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("python regression", result.stderr)
+
+  def test_secret_store_smoke_runs_only_in_full_runs(self) -> None:
+    self.write("tests/test_cred.sh", "# scripts/cred\ntouch ran-cred\n")
+
+    self.assertEqual(self.run_tests("scripts/cred").returncode, 0)
+    self.assertFalse((self.root / "ran-cred").exists())
+    result = self.run_tests()
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertTrue((self.root / "ran-cred").exists())
+
+
+if __name__ == "__main__":
+  unittest.main()
