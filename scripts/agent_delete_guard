@@ -210,7 +210,7 @@ FIND_PATTERN_FILTERS = {
   "-iwholename",
 }
 REDIRECT_RE = re.compile(r"^\d*(?:>>?|<<<|<|>&|&>>?)(.*)$")
-UNARY_TESTS = {"-n", "-z", "-d", "-e", "-f", "-L", "-h", "-s", "-r", "-w", "-x", "-a"}
+UNARY_TESTS = {"-n", "-z", "-d", "-e", "-f", "-L", "-h", "-s", "-r", "-w", "-x"}
 DELETE_HINT_RE = re.compile(r"(?:^|[\s;&|(`$])(?:g?rm|trash|g?find)\b")
 RECURSIVE_HINT_RE = re.compile(r"\s-[a-zA-Z]*[rR]|--rec|-delete|trash")
 MIN_LITERAL = 3  # `*.log`, `build-*`: a glob with this much literal text filters
@@ -323,6 +323,14 @@ def scan(  # noqa: C901, PLR0912, PLR0915
       while i < n and text[i] != "\n":
         i += 1
       continue
+    elif not arith and text.startswith("&>", i):  # `&>file`: a redirection, not `&`
+      out.append(">")
+      i += 2
+      continue
+    elif not arith and char in "<>" and text.startswith("&", i + 1):  # `2>&1`
+      out.append(char + "__fd__")
+      i += 2
+      continue
     elif text.startswith("<<<", i):  # a here-string, not a here-document
       out.append(" <<< ")
       i += 3
@@ -358,7 +366,7 @@ def split_commands(command: str, ctx: Scan) -> list[tuple[list[str], str]]:
   current: list[str] = []
   try:
     for token in lexer:
-      if token in SEPARATORS or set(token) <= set(";&|"):
+      if token in SEPARATORS or (token and set(token) <= set(";&|")):
         commands.append((current, token))
         current = []
       else:
@@ -650,49 +658,67 @@ def tested_names(words: list[str]) -> set[str]:
   """
   body = [w for w in words[1:] if w not in {"]", "]]", "!"}]
   if len(body) == 1:
-    return var_names(body[0])
-  if len(body) == 2 and "!=" in body:  # noqa: PLR2004 - `[ "$X" != "" ]`, the "" dropped
-    return var_names("".join(body))
+    return only_name(body[0])
+  if len(body) == 3 and body[1] == "!=" and "" in (body[0], body[2]):  # noqa: PLR2004
+    return only_name(body[0] or body[2])  # `[ "$X" != "" ]`
   return {
     name
     for n, word in enumerate(body[:-1])
     if word in UNARY_TESTS
-    for name in var_names(body[n + 1])
+    for name in only_name(body[n + 1])
   }
 
 
+def only_name(word: str) -> set[str]:
+  """`$X` or `${X}` alone: `-d "$X/bin"` passes with X empty, so it proves nothing."""
+  match = re.fullmatch(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", word)
+  return {match.group(1) or match.group(2)} if match else set()
+
+
+def whole_condition(words: list[str], before: str) -> bool:
+  """The test is the entire condition: not `A && B`, `-a`/`-o`, or a cut `[[ ]]`."""
+  cut = words[0] == "[[" and "]]" not in words
+  return before not in {"&&", "||"} and not cut and not {"-a", "-o", "||"} & set(words)
+
+
 def exits_ahead(
-  commands: list[tuple[list[str], str]], start: int, end_word: str
+  commands: list[tuple[list[str], str]], start: int, end_word: str, exits: set[str]
 ) -> bool:
   """Whether the `{ ...; }` group or `then ... fi` body from `start` always exits.
 
-  Only an `exit` at the body's own level counts: not one after `&&`/`||`, nor
-  one inside a nested `if`, loop or `case`.
+  Only an `exit` at the body's own level counts: not one after `&&`, `||` or
+  `|`, nor one inside a nested `if`, loop, `case` or subshell; and not when the
+  group runs in the background.
   """
   depth = 0
   previous = ";"
+  found = False
   for raw, sep in commands[start:]:
-    words = [w for w in raw if w not in {"{", "then", "("}]
-    unconditional = depth == 0 and previous not in {"&&", "||"}
-    if unconditional and words[:1] and words[0] in {"exit", "return"}:
-      return True
+    first = next((w for w in raw if w not in {"{", "then"}), "")
+    if depth == 0 and previous not in {"&&", "||", "|", "|&"} and first in exits:
+      found = sep not in {"|", "|&", "&"}
     for word in raw:
-      if word in {"if", "while", "until", "for", "case"}:
+      if word in {"if", "while", "until", "for", "case"} or (
+        word.startswith("(") and not word.startswith(("((", "$("))
+      ):
         depth += 1
-      elif word in {"fi", "done", "esac"} and depth:
+      elif (word in {"fi", "done", "esac"} or word.endswith(")")) and depth:
         depth -= 1
       elif depth == 0 and word in (
         {end_word, "else", "elif"} if end_word == "fi" else {"}"}
       ):
-        return False
+        return found and sep != "&"
     previous = sep
   return False
 
 
-def track_test(shell: Shell, words: list[str], following: str, *, exits: bool) -> None:
+def track_test(
+  shell: Shell, words: list[str], following: str, *, exits: bool, negated: bool
+) -> None:
   """`[ -n "$X" ] && rm ...`, `[ -z "$X" ] && exit`: X is non-empty after."""
-  names = tested_names(words)
-  negated = "!" in words or "-z" in words
+  names: set[str] = (
+    tested_names(words) if "-o" not in words and "||" not in words else set()
+  )
   if (negated and following == "&&" and exits) or (
     not negated and following == "||" and exits
   ):
@@ -731,6 +757,8 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
   elif first in {"cd", "pushd"}:
     args = [w for w in words[1:] if not w.startswith("-") or w == "-"]
     target = args[0] if args else "~"
+    if target == "":
+      return True
     if first == "pushd":
       shell.dirstack.append(shell.cwd)
     shell.empty = []
@@ -776,7 +804,7 @@ def segment(raw: list[str], shell: Shell) -> Segment:
       shell.functions += 1
     elif word == "}" and shell.functions:
       shell.functions -= 1
-  words = [w for w in words if w and w != ")"]
+  words = [w for w in words if w != ")"]  # keep "": `[ "$X" != "" ]`
   while words:
     if words[0] == "case":  # `case $x in a) rm ...`: skip to the label
       words = words[words.index("in") + 1 :] if "in" in words else []
@@ -852,16 +880,22 @@ def inspect(  # noqa: C901, PLR0912
     words = part.words
     is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
     if is_test:
-      following = commands[n + 1][0] if n + 1 < len(commands) else []
-      exits = following[:1] in (["exit"], ["return"]) or (
-        following[:1] == ["{"] and exits_ahead(commands, n + 1, "}")
+      stops = {"exit", "return"} if shell.functions else {"exit"}
+      following, after = commands[n + 1] if n + 1 < len(commands) else ([], ";")
+      exits = (following[:1] and following[0] in stops and after not in {"|", "&"}) or (
+        following[:1] == ["{"] and exits_ahead(commands, n + 1, "}", stops)
       )
-      negated = "!" in words or "-z" in words
-      if part.starts_if and negated and exits_ahead(commands, n + 1, "fi"):
+      prefix = raw[: raw.index(words[0])] if words[0] in raw else []
+      negated = (("!" in words) != ("-z" in words)) != ("!" in prefix)
+      before = commands[n - 1][1] if n else ";"
+      whole = whole_condition(words, before)
+      exits = exits and whole and sep in {"&&", "||"}
+      if_body = part.starts_if and sep not in {"&&", "||"} and whole
+      if if_body and negated and exits_ahead(commands, n + 1, "fi", stops):
         for name in tested_names(words):
           shell.env[name] = GUARDED
-      track_test(shell, words, sep, exits=exits)
-      if part.starts_if and not negated:
+      track_test(shell, words, sep, exits=bool(exits), negated=negated)
+      if if_body and not negated:
         shell.if_guards |= tested_names(words)
     elif words:
       reason = judge_words(words, shell, ctx)
