@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Otávio Miranda
+"""PreToolUse hook: stop a recursive delete that would hit / or a home.
+
+Wired into Claude Code (and Codex) as a Bash PreToolUse hook. It reads the
+hook JSON on stdin and, when the command would recursively delete (`rm -r`,
+`find -delete`, `trash`) a protected path or the contents of `/`, the home or
+its parent, prints a deny decision whose reason tells the agent what to do
+instead. An anti-accident guard, not a sandbox: it reads the command without
+running it.
+
+An expansion it can't resolve (an unset `$VAR`, a `$(...)`) is assumed empty,
+the case that turns `"$DIR"/*` into `/*`. `${VAR:?}` makes the shell abort on
+an empty value, so it passes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+HOME = Path.home().resolve()
+SYSTEM_DIRS = (
+  "/",
+  "/Applications",
+  "/Library",
+  "/System",
+  "/Users",
+  "/Volumes",
+  "/bin",
+  "/boot",
+  "/dev",
+  "/etc",
+  "/home",
+  "/lib",
+  "/mnt",
+  "/opt",
+  "/private",
+  "/root",
+  "/sbin",
+  "/srv",
+  "/tmp",  # noqa: S108 - a path to protect, not a temp file
+  "/usr",
+  "/var",
+)
+PROTECTED = {Path(path) for path in SYSTEM_DIRS} | {HOME, *HOME.parents}
+PROTECTED_CONTENTS = {Path("/"), HOME, HOME.parent}
+SEPARATORS = {";", "&&", "||", "|", "&"}
+ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# ${NAME:?...}, ${NAME?...}, ${NAME:-default}, ${NAME}, $NAME, $(...), `...`
+EXPANSION_RE = re.compile(
+  r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?-])?([^}]*)\}"
+  r"|\$([A-Za-z_][A-Za-z0-9_]*)"
+  r"|\$\{[^}]*\}"
+  r"|\$\([^)]*\)"
+  r"|`[^`]*`"
+)
+HEREDOC_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+GUARDED = "\0guarded\0"
+WRAPPERS = {
+  "sudo",
+  "doas",
+  "env",
+  "command",
+  "builtin",
+  "noglob",
+  "rtk",
+  "exec",
+  "nice",
+  "time",
+}
+
+
+def deny(reason: str) -> None:
+  print(
+    json.dumps(
+      {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": reason,
+        },
+      }
+    )
+  )
+
+
+def expand(value: str, env: dict[str, str], cwd: Path) -> str:
+  """Expand what can be known; unknown expansions become empty."""
+
+  def replace(match: re.Match[str]) -> str:
+    text = match.group(0)
+    if text in {"$(pwd)", "`pwd`", "$PWD", "${PWD}"}:
+      return str(cwd)
+    name = match.group(1) or match.group(4)
+    if not name:
+      return ""
+    operator = match.group(2) or ""
+    if env.get(name):
+      return env[name]
+    if operator.endswith("?"):
+      return GUARDED
+    if operator.endswith("-"):
+      return match.group(3) or ""
+    return ""
+
+  return EXPANSION_RE.sub(replace, value)
+
+
+def resolve(value: str, env: dict[str, str], cwd: Path) -> Path | None:
+  """Return the lexical path a target names, or None when it can't hurt."""
+  expanded = expand(value, env, cwd)
+  if not expanded or GUARDED in expanded:
+    return None
+  path = Path(expanded).expanduser()
+  if not path.is_absolute():
+    path = cwd / path
+  return Path(os.path.normpath(path))
+
+
+def check_target(value: str, env: dict[str, str], cwd: Path, verb: str) -> str | None:
+  path = resolve(value, env, cwd)
+  if path is None:
+    return None
+  name = path.name
+  parent = path.parent
+  if any(char in name for char in "*?[") and parent in PROTECTED_CONTENTS:
+    target = f"everything in {parent}"
+  elif path in PROTECTED:
+    target = str(path)
+  else:
+    return None
+  how = ""
+  if "$" in value or "`" in value:
+    how = (
+      " An expansion it reads as empty or unknown got it there: write"
+      " `${VAR:?}` so the shell stops when VAR is empty, and list the expanded"
+      " targets first."
+    )
+  tail = "" if verb == "trash" else ", and prefer `trash` so it can come back"
+  return (
+    f"Blocked: `{verb} {value}` would delete {target}.{how} Name the exact"
+    f" directory you mean{tail}."
+  )
+
+
+def logical_lines(command: str) -> str:
+  """Join lines into one command list, dropping here-document bodies."""
+  kept: list[str] = []
+  delimiter = ""
+  for line in command.replace("\\\n", " ").split("\n"):
+    if delimiter:
+      if line.strip() == delimiter:
+        delimiter = ""
+      continue
+    kept.append(line)
+    match = HEREDOC_RE.search(line)
+    if match:
+      delimiter = match.group(1)
+  return " ; ".join(kept)
+
+
+def split_commands(command: str) -> list[list[str]]:
+  lexer = shlex.shlex(logical_lines(command), posix=True, punctuation_chars=";&|")
+  lexer.whitespace_split = True
+  lexer.commenters = ""
+  commands: list[list[str]] = []
+  current: list[str] = []
+  for token in lexer:
+    if token in SEPARATORS or set(token) <= set(";&|"):
+      if current:
+        commands.append(current)
+        current = []
+    else:
+      current.append(token)
+  if current:
+    commands.append(current)
+  return commands
+
+
+def unwrap(words: list[str]) -> list[str]:
+  """Strip subshell parens, leading assignments and wrappers like `sudo`."""
+  words = [word for word in words if word not in {"{", "}", "(", ")"}]
+  if words and words[0].startswith("("):
+    words[0] = words[0].lstrip("(")
+    if words[-1].count(")") > words[-1].count("("):
+      words[-1] = words[-1][:-1]
+  words = [word for word in words if word]
+  if len(words) == 1 and ASSIGNMENT_RE.match(words[0]):
+    return words  # a plain assignment, tracked by track_state
+  while words and ASSIGNMENT_RE.match(words[0]):
+    words.pop(0)
+  while words and words[0] in WRAPPERS:
+    words.pop(0)
+    while words and (words[0].startswith("-") or ASSIGNMENT_RE.match(words[0])):
+      words.pop(0)
+  return words
+
+
+def delete_targets(words: list[str]) -> tuple[str, list[str]]:
+  """Return (verb, targets) for a recursive delete, else ("", [])."""
+  name = Path(words[0]).name
+  if name == "gio" and words[1:2] == ["trash"]:
+    name, words = "trash", words[1:]
+  if name == "find":
+    roots = [word for word in words[1:] if not word.startswith("-")][:1]
+    return ("find -delete" if "-delete" in words else ""), roots
+  if name not in {"rm", "trash"}:
+    return "", []
+  recursive = name == "trash"
+  targets: list[str] = []
+  options_done = False
+  for word in words[1:]:
+    if not options_done and word == "--":
+      options_done = True
+    elif not options_done and word.startswith("--"):
+      recursive = recursive or word == "--recursive"
+    elif not options_done and word.startswith("-") and word != "-":
+      recursive = recursive or "r" in word or "R" in word
+    else:
+      targets.append(word)
+  if not recursive:
+    return "", []
+  return ("rm -r" if name == "rm" else name), targets
+
+
+def track_state(words: list[str], env: dict[str, str], cwd: Path) -> Path | None:
+  """Apply assignments and `cd` to env; return the new cwd, or None if no-op."""
+  if len(words) == 1 and ASSIGNMENT_RE.match(words[0]):
+    words = ["export", *words]
+  if words[:1] in (["export"], ["local"], ["declare"]):
+    for word in words[1:]:
+      if ASSIGNMENT_RE.match(word):
+        name, value = word.split("=", 1)
+        env[name] = expand(value, env, cwd)
+    return cwd
+  if words[:1] in (["cd"], ["pushd"]):
+    target = words[1] if len(words) > 1 else "~"
+    # `cd ""` or `cd $UNSET` lands in the home, like the shell does.
+    return cwd if target == "-" else resolve(target, env, cwd) or HOME
+  return None
+
+
+def inspect(command: str, cwd: Path) -> str | None:
+  env = dict(os.environ)
+  try:
+    commands = split_commands(command)
+  except ValueError:
+    return None  # the shell will reject the same syntax
+  for raw in commands:
+    words = unwrap(raw)
+    if not words:
+      continue
+    new_cwd = track_state(words, env, cwd)
+    if new_cwd is not None:
+      cwd = new_cwd
+      continue
+    verb, targets = delete_targets(words)
+    for target in targets if verb else []:
+      reason = check_target(target, env, cwd, verb)
+      if reason:
+        return reason
+  return None
+
+
+def main() -> int:
+  try:
+    payload = cast("dict[str, Any]", json.load(sys.stdin))
+    tool_input = cast("dict[str, Any]", payload.get("tool_input") or {})
+  except (json.JSONDecodeError, OSError, AttributeError):
+    return 0
+  command: object = tool_input.get("command") or tool_input.get("cmd")
+  if isinstance(command, list):
+    command = shlex.join(str(part) for part in cast("list[object]", command))
+  if not isinstance(command, str) or not command:
+    return 0
+  reason = inspect(command, Path(str(payload.get("cwd") or Path.cwd())))
+  if reason:
+    deny(reason)
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())

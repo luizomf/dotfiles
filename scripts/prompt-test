@@ -1,0 +1,47 @@
+#!/usr/bin/env zsh
+# Comprehension test for instruction files (AGENTS.md, CLAUDE.md, skills):
+# a fresh Claude process with no tools, settings, CLAUDE.md or memory reads
+# the files and answers the questions. Wrong or hedged answers point at text
+# to fix. A subagent or a plain `claude -p` would mix in the instructions its
+# own session loaded, so the test runs clean.
+#
+# Usage: prompt-test [-m MODEL] FILE... < questions.txt
+#        prompt-test [-m MODEL] -q "question" [-q ...] FILE...
+
+model=haiku
+questions=()
+while (( $# )); do
+  case "$1" in
+    -m|--model) model="${2:?model missing}"; shift 2 ;;
+    -q|--question) questions+=("${2:?question missing}"); shift 2 ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --) shift; break ;;
+    -*) print -u2 -r -- "prompt-test: unknown option $1"; exit 2 ;;
+    *) break ;;
+  esac
+done
+(( $# )) || { print -u2 -r -- 'prompt-test: give at least one file'; exit 2; }
+if (( ! ${#questions} )); then
+  [[ -t 0 ]] && { print -u2 -r -- 'prompt-test: questions on stdin or -q'; exit 2; }
+  questions=("${(@f)$(cat)}")
+fi
+
+files=("${@:A}")
+# Run from / so no project CLAUDE.md or AGENTS.md is picked up by the cwd.
+cd / || exit 1
+{
+  print -r -- 'You are an agent starting work. These are the instruction files'
+  print -r -- 'you were given. Answer each question from them, briefly; say'
+  print -r -- '"not stated" where they do not say, and quote the line you used.'
+  for file in "${files[@]}"; do
+    print -r -- "<file path=\"$file\">"
+    cat -- "$file" || exit 1
+    print -r -- '</file>'
+  done
+  print -r -- 'Questions:'
+  integer n=0
+  for question in "${questions[@]}"; do
+    [[ -n "$question" ]] || continue
+    print -r -- "$(( ++n )). $question"
+  done
+} | claude -p --model "$model" --tools "" --setting-sources ""
