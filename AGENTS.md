@@ -1,64 +1,54 @@
 # Dotfiles
 
 > **Public repository.** Code, commits, issues and PRs here are public: keep
-> secrets, credentials, private IPs or paths, and personal context out of them.
+> secrets, credentials, private IPs or paths, host names, and personal context
+> out of them.
 
 Personal dotfiles, bootstrap automation, and standalone utilities for macOS,
-Ubuntu, and traditional Fedora/Asahi—not a unified application or framework.
-Preserve personal preferences and keep changes focused on the requested task.
+Ubuntu, and Fedora/Asahi: not a unified application or framework.
 
-## Working style
+## Layout
 
-- Keep going while the next step is clear and within scope. Ask when missing
-  information blocks progress or an action has destructive consequences the user
-  has not already authorized. No mandatory planning or orchestration flow.
-- Prefer code that is easy to understand and maintain. Add abstractions,
-  dependencies, or shared helpers only when they solve a concrete current need.
-- Do not grow this file with task history, obvious advice, or speculative rules.
-  Put lasting technical details in a script's header or `--help` first, and in
-  `docs/` only when the code cannot tell them.
+- `scripts/`: standalone commands, on PATH. A script's header or `--help` holds
+  its details.
+- `docs/`: only cross-repo contracts, safety boundaries, and gotchas the code
+  can't tell; `README.md` covers installation for humans. Fix affected docs when
+  behavior changes.
+- `config/paths.sh` owns shared host paths (`OM_PATHS_FILE` overrides it). Use
+  `$HOME` and those variables, not machine-specific absolute paths.
+- `scripts/agent_delete_guard`: the agent-harness PreToolUse hook that blocks
+  recursive deletes reaching `/` or a home directory. The user's harness
+  settings wire it in, so edits take effect immediately.
+- `.scratch/`: ignored scratch space.
 
-## Real safety boundaries
+## Live checkout
 
-- Tracked files and commits are public. Keep secrets, private host details,
-  credentials, sessions, logs, and machine-local state out of Git. Personal Pi
-  configuration lives outside this repository and is managed by `synchosts`.
-- Deployed configs are often symlinks into this checkout: edits can affect the
-  live environment immediately. Check affected consumers before changing paths,
-  arguments, defaults, or environment-variable contracts.
-- Never run `install.sh` as a check. Do not trigger sync, upload, SSH, queue,
-  remote changes, or live reloads merely to validate code; those effects need
-  task authorization. Prefer isolated checks.
-- Preserve unrelated work. Clean up only task-owned temporary artifacts,
-  processes, branches, and worktrees; preserve their useful work first.
+Deployed configs and scripts are symlinks into this checkout, and every host
+pulls `main`, so a saved edit is live at once. Check a change's consumers
+(callers, arguments, defaults, environment variables) before changing them.
 
-## Repository conventions
+Validate with tests and isolated checks. `install.sh`, host sync, uploads, SSH,
+queue jobs, and live reloads act on real machines: run them when the task needs
+that effect, not to test a change.
 
-- `README.md` covers installation and safety for humans. `docs/` is
-  agent-facing: only cross-repo contracts, safety boundaries, and non-obvious
-  gotchas. Describe current behavior; change history and test reports belong in
-  commits. Correct affected documentation when changing behavior.
-- `config/paths.sh` owns shared host paths. Preserve supported `OM_PATHS_FILE`
-  overrides, platform compatibility, interpreter contracts, executable bits, and
-  unattended execution requirements. Prefer `$HOME` and existing path variables
-  over machine-specific absolute paths.
-- Keep persistent scratch notes in `./.scratch/`, never in commits.
-- Create worktrees under `~/sannux-data/worktrees/<repo>/<worktree_name>`.
+Personal Pi configuration lives outside this repository.
 
-## Checks and delivery
+## Checks
 
-- Use focused syntax and behavior checks. For complex or risky behavior, use
-  test-first development and test observable outcomes. Simple wrappers and
-  static configuration do not need tests just for coverage.
-- Format changed files with existing settings: `pyproject.toml` for Python,
-  `.prettierrc.json` for Prettier, `.stylua.toml` for Lua. No unrelated cleanup.
-- For Python, run Ruff lint/format checks and Pyright on affected files with
-  `uv run --locked`; see [development tools](docs/development.md). Report
-  pre-existing diagnostics instead of hiding them. `.venv` is for development,
-  never a deployed runtime dependency. Register new extensionless Python
-  commands in both discovery lists in `pyproject.toml`.
-- For `scripts/bq` changes, run `python3 -m unittest tests/test_bq.py`.
-- Review the diff for correctness and public-data safety. Commit and push the
-  task's changes to the intended branch right away (`git pull --rebase` first)
-  unless asked otherwise, so nothing is left behind. Report checks run,
-  blockers, and any required restart or migration; do not silently apply it.
+- Tests: `scripts/run_tests PATH...` runs the tests covering those paths; plain
+  `scripts/run_tests` runs all of them (minutes).
+- The pre-commit hook (enabled by `scripts/setup_git_hooks`) runs
+  `scripts/check_staged`, then the tests for the staged files. It refuses a file
+  with both staged and unstaged edits.
+- Python: `uv run --locked ruff check --no-fix`, `ruff format --check`, and
+  `pyright` on the touched files ([development tools](docs/development.md)).
+  `.venv` is for development only, never a runtime dependency of installed
+  scripts. Register new extensionless Python commands in both discovery lists in
+  `pyproject.toml`.
+- Format with the existing settings: `pyproject.toml` (Python),
+  `.prettierrc.json`, `.stylua.toml`.
+
+## Delivery
+
+Commit to `main` and push. Stage your own files by name: `commit_dotfiles` runs
+`git add .` and is the owner's hand tool.

@@ -14,7 +14,7 @@ justfile="${sannux_dir}/justfile"
 
 # Sannux bind-mounts this host's paths, so a remote Docker endpoint (a `docker
 # context use` left on a VPS) would build the image there and then fail. Stop
-# instead and say how to get back; switching contexts is the user's call.
+# instead and say how to get back.
 endpoint="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
 if [[ -n "$endpoint" && "$endpoint" != unix://* ]]; then
   echo "sannux: Docker points at $endpoint, not this host." >&2

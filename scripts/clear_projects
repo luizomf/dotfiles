@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
-# DESTRUCTIVE CLEANUP: permanently delete disposable scratch/build artifacts so
+# Permanent cleanup: delete disposable scratch/build artifacts so
 # large leftovers do not consume disk space or get copied during host sync.
-# Scope: ONLY the contents of .scratch and release in immediate, non-hidden
+# Scope: only the contents of .scratch and release in immediate, non-hidden
 # projects under PROJECTS_DIR, plus $HOME/dotfiles. Preserve those directories
 # and other project files. Also prune unused local Docker build cache to 5 GB.
 # Their names are an explicit disposal policy:
@@ -11,12 +11,12 @@
 # There is no trash, confirmation, or undo. Inspect --dry-run before deletion.
 # Root validation, symlink checks, quoted arrays, and hidden/empty glob handling
 # are safety requirements, not optional cleanup. Do not broaden the targets or
-# replace the selection with loose rm globs. set -e and the ERR trap do NOT
+# replace the selection with loose rm globs. set -e and the ERR trap don't
 # protect against deleting a valid but unintended path.
 # Stop concurrent writers first; path checks do not prevent filesystem races
-# or protect mounted trees inside the targets. Never validate changes by running
-# cleanup against real projects: use tests/test_clear_projects.py and its
-# temporary fixtures. Keep the pre-commit regression gate intact.
+# or protect mounted trees inside the targets. Validate changes with
+# tests/test_clear_projects.py and its temporary fixtures (the pre-commit hook
+# runs it), not against real projects.
 
 set -Eeuo pipefail
 

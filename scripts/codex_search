@@ -49,7 +49,7 @@ Profiles:
 Permissions:
   default   Read-only Codex sandbox.
   --write   Use workspace-write; Codex may modify the cwd supplied with --cd/-C.
-  --yolo    Bypass approvals and sandboxing. EXTREMELY DANGEROUS.
+  --yolo    Bypass approvals and sandboxing: Codex can change anything the user can.
 
 The invocation ignores ~/.codex/config.toml while retaining Codex authentication,
 so a fresh logged-in machine gets the same model, reasoning, search, sandbox, and
