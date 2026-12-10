@@ -16,8 +16,10 @@
 #   docker tag sannux/<t>:rollback sannux/<t>:latest
 #
 # After a passing run, dangling images (the previous `:rollback`, untagged)
-# and build cache beyond a 5 GB budget are pruned, so daily rebuilds can't fill
-# the disk; tagged images stay. A prune error is printed, never an alert.
+# and all build cache are pruned, so daily rebuilds can't fill the disk; tagged
+# images stay, and the next rebuild just starts cold. More than 1 GB of build
+# cache left after the prune counts as a prune error. A prune error is printed,
+# never an alert.
 #
 # Any failure posts one high alert to the local inbox with the rollback command
 # and the log path; nothing is rolled back automatically. Success stays quiet.
@@ -91,10 +93,26 @@ pin_rollback() {
 }
 
 # Daily rebuilds leave the replaced image untagged and grow the build cache
-# (37 GB on one host before this existed).
+# (37 GB on one host before this existed). Prune all of it: a size budget
+# (--max-used-space) freed nothing with the containerd image store, because
+# it counts only "private" records and ~5 GB per rebuild is "shared".
 prune_docker() {
-  docker image prune --force &&
-    docker buildx prune --force --max-used-space 5GB --reserved-space 5GB
+  docker image prune --force && docker builder prune --all --force || return 1
+  local total
+  total="$(docker buildx du 2> /dev/null | awk '/^Total:/ { print $2 }')"
+  echo "Build cache left after prune: ${total:-unknown}"
+  cache_under_1gb "$total"
+}
+
+# cache_under_1gb <size>: true for a `docker buildx du` total such as 0B,
+# 96.85MB or 0.9GB; false for 1GB and up, or an unreadable size.
+cache_under_1gb() {
+  [[ "$1" =~ ^([0-9.]+)(B|kB|KB|MB|GB|TB)$ ]] || return 1
+  case "${BASH_REMATCH[2]}" in
+    GB) awk -v n="${BASH_REMATCH[1]}" 'BEGIN { exit !(n < 1) }' ;;
+    TB) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2> /dev/null; }
