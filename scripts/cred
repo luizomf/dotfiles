@@ -17,9 +17,13 @@
 #          without a password; a copy on another host is useless.
 #
 # Values go through pipes and builtins only: never argv, never a temp file in
-# plaintext. Trailing newlines are dropped.
+# plaintext, never xtrace. Trailing newlines are dropped. The refusal of names
+# secret-proxy manages guards against mistakes; it isn't a boundary: anything
+# running as this user can read the store directly.
 
+set +x # first: bash -x or SHELLOPTS=xtrace would print every value
 set -euo pipefail
+caller_umask=$(umask) # restored for the command cred run starts
 umask 077
 
 prog=cred
@@ -52,7 +56,7 @@ examples:
                                                              cred's full path)
 
 NAME: letters, digits, '.', '_', '-'; up to 64; starts with a letter, digit
-or '_'. Store: macOS login Keychain (account $USER, service NAME); Linux
+or '_'; not secret-proxy_* (that prefix is secret-proxy's own files). Store: macOS login Keychain (account $USER, service NAME); Linux
 systemd-creds files in ${CRED_DIR:-~/.config/cred}.
 
 Header API keys (Authorization, X-Api-Key) belong in secret-proxy, which
@@ -76,6 +80,9 @@ check_name() {
   if [[ ! "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$ ]]; then
     die 2 "invalid NAME (not shown): use letters, digits, '.', '_', '-', up to 64, starting with a letter, digit or '_'"
   fi
+  # secret-proxy's systemd-creds files embed the name secret-proxy_NAME: a
+  # copy of one in cred's folder must not decrypt through cred.
+  [[ "$name" != secret-proxy_* ]] || die 2 "names starting with secret-proxy_ belong to secret-proxy's store; pick another NAME"
   # A run of 20+ letters and digits mixing both looks like a key, not a name.
   local run
   for run in ${name//[._-]/ }; do
@@ -111,21 +118,60 @@ security_not_found=44 # errSecItemNotFound
 
 kc_locked_hint="can't read the login Keychain (locked? Over SSH it usually is): run this in the Mac's GUI session, or unlock it first with: security unlock-keychain"
 
-kc_get() { # value to stdout (callers capture it); 1 not stored, 3 store error
-  local status=0
-  "$security" find-generic-password -a "$USER" -s "$1" -w 2>/dev/null || status=$?
+# kc_security ARGS...: /usr/bin/security, killed after 15 s. A locked
+# Keychain may wait on an unlock dialog nobody sees; fail instead.
+kc_security() {
+  /usr/bin/perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' 15 "$security" "$@"
+}
+
+# The longest `security -i` line kc_set sends. security -i cuts its input
+# lines near 4 KB: the head is stored (overwriting the old value) and the
+# tail runs as another command.
+kc_line_max=3900
+
+kc_get() { # value to stdout (callers capture it); 1 not stored, 3 store error, 4 not text
+  local status=0 meta hex value
+  # -g shows the password on stderr, as a hex dump (0x...) when it holds
+  # bytes it won't print raw; for some of those (control bytes, non-ASCII)
+  # -w hands over that hex instead of the value. Both stay in memory.
+  meta=$(kc_security find-generic-password -a "$USER" -s "$1" -g 2>&1 >/dev/null) || status=$?
   case $status in
     0) ;;
     "$security_not_found") return 1 ;;
     *) return 3 ;;
   esac
+  value=$(kc_security find-generic-password -a "$USER" -s "$1" -w 2>/dev/null) || return 3
+  if [[ "$meta" == "password: 0x"* ]]; then
+    hex=${meta#password: 0x}
+    hex=${hex%% *}
+    shopt -s nocasematch
+    if [[ "$value" == "$hex" ]]; then
+      shopt -u nocasematch
+      return 4
+    fi
+    shopt -u nocasematch
+  fi
+  printf '%s' "$value"
+}
+
+# kc_check VALUE: refuse, before anything is written, what security -i can't
+# store as given. The message never includes the value.
+kc_check() {
+  local value=$1 LC_ALL=C # byte counts and ASCII classes
+  if [[ "$value" == *[![:print:]]* ]]; then
+    die 1 "the Keychain backend takes printable ASCII on one line (no newlines, tabs, control bytes or accents); base64-encode the value and decode it in the command. Nothing stored."
+  fi
+  local line=$((${#USER} + ${#value} + 64 + 50)) # names, quotes, escapes, command
+  local escapes=${value//[^\"]/}
+  line=$((line + ${#escapes}))
+  if ((line > kc_line_max)); then
+    die 1 "the value is too long for the Keychain backend (about $((kc_line_max - 120)) bytes at most; this one is ${#value}). Keep a large secret (a key file, a PEM) as a mode-600 file the program reads. Nothing stored."
+  fi
 }
 
 kc_set() {
   local name=$1 value=$2 got
-  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
-    die 1 "the Keychain backend takes one-line values; store a multi-line value (a PEM, a JSON key) base64-encoded, and decode it in the command"
-  fi
+  kc_check "$value"
   # NAME is already checked (no quotes or backslashes); escape the rest.
   local q_user=${USER//\\/\\\\} q_value=${value//\\/\\\\}
   q_user=${q_user//\"/\\\"}
@@ -133,15 +179,15 @@ kc_set() {
   # `security -i` reads the command from stdin, so the value never shows in a
   # process listing. Its output is dropped: on a parse error it echoes the line.
   printf 'add-generic-password -U -a "%s" -s "%s" -w "%s"\n' "$q_user" "$name" "$q_value" |
-    "$security" -i >/dev/null 2>&1 || true
+    kc_security -i >/dev/null 2>&1 || true
   # security -i exits 0 even when the command fails: read it back.
-  got=$(kc_get "$name") || die 1 "$kc_locked_hint"
-  [[ "$got" == "$value" ]] || die 1 "the Keychain item $name doesn't read back as stored; check it in Keychain Access (an item owned by another app may refuse updates: delete it there, then cred set $name again)"
+  got=$(kc_get "$name") || die 1 "can't read $name back after writing it ($kc_locked_hint); its old value may be gone: check with cred run, then cred set $name again"
+  [[ "$got" == "$value" ]] || die 1 "the Keychain item $name doesn't read back as written, and its old value is gone. Check it in Keychain Access (an item owned by another app may refuse updates: delete it there), then cred set $name again"
 }
 
 kc_rm() {
   local status=0
-  "$security" delete-generic-password -a "$USER" -s "$1" >/dev/null 2>&1 || status=$?
+  kc_security delete-generic-password -a "$USER" -s "$1" >/dev/null 2>&1 || status=$?
   case $status in
     0) ;;
     "$security_not_found") die 1 "$1 is not stored (cred list shows what is)" ;;
@@ -151,7 +197,7 @@ kc_rm() {
 
 kc_list() {
   # Attributes only: dump-keychain without -d prints no secret data.
-  "$security" dump-keychain 2>/dev/null | awk -v user="$USER" '
+  kc_security dump-keychain 2>/dev/null | awk -v user="$USER" '
     function flush() { if (cls == "genp" && acct == user && svce != "") print svce }
     /^keychain: / { flush(); cls = ""; acct = ""; svce = "" }
     /^class: / { cls = $2; gsub(/"/, "", cls) }
@@ -184,15 +230,19 @@ sd_set() {
   need_systemd_creds
   mkdir -p "$cred_dir"
   tmp=$(mktemp "$cred_dir/.tmp.XXXXXX")
-  # The temp file only ever holds ciphertext.
+  # The temp file only ever holds ciphertext. It replaces the old file only
+  # once it decrypts back to the value, so a failed set keeps the old one.
   if ! printf '%s' "$value" | "$systemd_creds" --user encrypt --name="$name" - "$tmp"; then
     rm -f "$tmp"
-    die 1 "systemd-creds couldn't encrypt $name (message above); nothing stored"
+    die 1 "systemd-creds couldn't encrypt $name (message above); nothing changed"
   fi
   chmod 600 "$tmp"
+  if ! got=$("$systemd_creds" --user decrypt --name="$name" "$tmp" -) || [[ "$got" != "$value" ]]; then
+    rm -f "$tmp"
+    die 1 "$name doesn't decrypt back to the value (message above, if any); nothing changed"
+  fi
+  sync "$tmp" # on disk before the rename makes it the only copy
   mv -f "$tmp" "$(sd_file "$name")"
-  got=$(sd_get "$name") || die 1 "$name was stored but doesn't decrypt (message above)"
-  [[ "$got" == "$value" ]] || die 1 "$name doesn't read back as stored"
 }
 
 sd_rm() {
@@ -223,6 +273,7 @@ get() {
   case $status in
     0) ;;
     1) die 1 "$1 is not stored. Store it with: cred set $1 (value on stdin or at the prompt)" ;;
+    4) die 1 "$1 holds bytes that aren't printable text, which the Keychain would hand over as hex; cred won't export that. Store it again, base64-encoded, with: cred set $1" ;;
     *) if is_macos; then die 1 "$kc_locked_hint"; else
       die 1 "can't decrypt $(sd_file "$1") (message above): it was made for another user or host, or renamed from another NAME; store it again with: cred set $1"
     fi ;;
@@ -241,7 +292,7 @@ cmd_set() {
     printf '\n' >&2
     [[ "$value" == "$again" ]] || die 1 "the two entries differ; nothing stored"
   else
-    value=$(cat)
+    value=$(</dev/stdin)
   fi
   [[ -n "$value" ]] || die 1 "empty value; nothing stored (pipe the value in, or type it at the prompt)"
   if is_macos; then kc_set "$name" "$value"; else sd_set "$name" "$value"; fi
@@ -287,6 +338,7 @@ cmd_run() {
   for i in "${!vars[@]}"; do
     export "${vars[$i]}=${values[$i]}"
   done
+  umask "$caller_umask"
   exec "$@"
 }
 

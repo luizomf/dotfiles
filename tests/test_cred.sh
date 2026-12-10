@@ -17,6 +17,9 @@ LOG="$TEMP/log"
 
 cleanup() {
   "$CRED" rm "$NAME" >/dev/null 2>&1 || true
+  if [[ "$(uname -s)" == Darwin ]]; then # a hex-only item made below
+    /usr/bin/security delete-generic-password -a "$USER" -s "$NAME-hex" >/dev/null 2>&1 || true
+  fi
   rm -rf "$TEMP"
 }
 trap cleanup EXIT
@@ -56,6 +59,54 @@ got=$("$CRED" run "SMOKE_V=$NAME" -- sh -c 'printf %s "$SMOKE_V" | { sha256sum 2
 [[ "$got" == "$want" ]] || fail "run should export the stored value"
 # ... and only the child: the caller's environment is unchanged.
 [[ -z "${SMOKE_V:-}" ]] || fail "run leaked into the caller"
+# stored_hash: the hash of what run exports for NAME now
+# shellcheck disable=SC2016 # expanded by the child shell
+stored_hash() { "$CRED" run "SMOKE_V=$NAME" -- sh -c 'printf %s "$SMOKE_V" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64' 2>>"$LOG" | logged; }
+
+# The child gets the caller's umask, not cred's 077.
+[[ "$(umask 022 && "$CRED" run "SMOKE_V=$NAME" -- sh -c umask 2>>"$LOG")" == *022 ]] || fail "run should restore the caller's umask"
+
+# xtrace never shows a value: bash -x, or SHELLOPTS=xtrace in the environment.
+bash -x "$CRED" run "SMOKE_V=$NAME" -- true >>"$LOG" 2>&1 || fail "run under bash -x"
+printf '%s' "$CANARY" | bash -x "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "set under bash -x"
+printf '%s' "$CANARY" | env SHELLOPTS=xtrace "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "set under SHELLOPTS=xtrace"
+env SHELLOPTS=xtrace "$CRED" run "SMOKE_V=$NAME" -- true >>"$LOG" 2>&1 || fail "run under SHELLOPTS=xtrace"
+[[ "$(stored_hash)" == "$want" ]] || fail "value changed under xtrace"
+
+# secret-proxy's own names are off limits.
+run_fails run "V=secret-proxy_$NAME" -- true
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  # Refused before writing: the old value stays, and no stray item appears
+  # (security -i cuts lines near 4 KB and runs the tail as a new command).
+  before=$("$CRED" list 2>>"$LOG" | logged)
+  long=$(printf "$CANARY%.0s" $(seq 1 140)) # 4200 bytes
+  printf '%s' "$long" | "$CRED" set "$NAME" >>"$LOG" 2>&1 && fail "a value too long for security -i should be refused"
+  printf '%s\tx' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1 && fail "a tab should be refused"
+  printf '%s\303\251' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1 && fail "non-ASCII should be refused"
+  [[ "$(stored_hash)" == "$want" ]] || fail "a refused set should keep the old value"
+  [[ "$("$CRED" list 2>>"$LOG" | logged)" == "$before" ]] || fail "a refused set should create no item"
+  # The longest value that fits is stored whole, quotes and backslashes too.
+  fits="${long:0:3700}\\\"end"
+  printf '%s' "$fits" | "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "a 3.7 KB value should fit"
+  [[ "$(stored_hash)" == "$(printf '%s' "$fits" | sha)" ]] || fail "a 3.7 KB value should read back whole"
+  printf '%s' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "set back"
+  # An item holding non-text bytes (made by another tool) isn't exported as hex.
+  /usr/bin/security add-generic-password -a "$USER" -s "$NAME-hex" -w $'not\001text' >/dev/null 2>&1
+  run_fails run "V=$NAME-hex" -- touch "$TEMP/started"
+  [[ ! -e "$TEMP/started" ]] || fail "run started the command on a hex read-back"
+else
+  # A long value is fine here.
+  long=$(printf "$CANARY%.0s" $(seq 1 400)) # 14400 bytes
+  printf '%s' "$long" | "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "a long value on Linux"
+  [[ "$(stored_hash)" == "$(printf '%s' "$long" | sha)" ]] || fail "a long value should read back whole"
+  printf '%s' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "set back"
+  # Each file is bound to its name: a copy under another name doesn't decrypt.
+  cp "$CRED_DIR/$NAME.cred" "$CRED_DIR/$NAME-copy.cred"
+  run_fails run "V=$NAME-copy" -- touch "$TEMP/started"
+  [[ ! -e "$TEMP/started" ]] || fail "a renamed file decrypted under the new name"
+  rm -f "$CRED_DIR/$NAME-copy.cred"
+fi
 
 # run fails closed: a missing name (alone or next to a good one) starts nothing
 run_fails run "SMOKE_V=$NAME-missing" -- touch "$TEMP/started"
