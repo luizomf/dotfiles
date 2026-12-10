@@ -82,15 +82,24 @@ check_model 'Antigravity ephemeral home / Gemini 4 Neon (High)' \
 
 if [[ "$refresh_ok" == true ]]; then
   daily_runner="$PROJECTS_DIR/daily-paper/runners/run-pi-ephemeral.sh"
-  daily_command=("$daily_runner")
   daily_paths="${OM_PATHS_FILE:-$HOME/.config/daily-paper/host.env}"
-  if [[ -n "${OM_PATHS_FILE:-}" || -f "$daily_paths" || "$(uname -s)" == Linux ]]; then
-    daily_command=(env "OM_PATHS_FILE=$daily_paths" "$daily_runner")
-  fi
-  if [[ -n "${LOCAL_MODEL:-}" ]]; then
+  if [[ -z "${LOCAL_MODEL:-}" ]]; then
+    :
+  elif [[ -n "${OM_PATHS_FILE:-}" || -f "$daily_paths" || "$(uname -s)" == Linux ]]; then
+    # host.env enables the claude-code sandbox, which the Pi runner rejects:
+    # source it through a wrapper that turns the sandbox off for this smoke.
+    printf '. %q || return $?\nexport DAILY_PAPER_SANDBOX=0\n' "$daily_paths" \
+      > "$workspace/daily-paths.sh"
     check_model "Daily Pi ephemeral home / Ollama / $LOCAL_MODEL" \
-      "${daily_command[@]}" --provider ollama --model "$LOCAL_MODEL" \
-      --thinking low --no-session -p
+      env "OM_PATHS_FILE=$workspace/daily-paths.sh" "$daily_runner" --provider ollama \
+      --model "$LOCAL_MODEL" --thinking low --no-session -p
+  else
+    # The Daily runner needs this host's Daily Paper runtime and blog
+    # dependencies; a --workspace launch still needs the latter, so skip here
+    # instead of failing on a host that never ran the Daily.
+    printf '\n========== Daily Pi ephemeral home / Ollama / %s ==========\n' "$LOCAL_MODEL"
+    printf 'Skipped: no Daily Paper host config at %s\n' "$daily_paths"
+    results+=("SKIP: Daily Pi ephemeral home / Ollama / $LOCAL_MODEL (no Daily Paper host config)")
   fi
 fi
 

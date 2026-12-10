@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,6 +63,45 @@ class TestModelsTests(unittest.TestCase):
       self.assertIn("PASS: Daily Pi ephemeral home /", result.stdout)
       self.assertIn("PASS: Claude host / opus", result.stdout)
       self.assertIn("Failures: 1", result.stdout)
+
+  @unittest.skipIf(sys.platform.startswith("linux"), "Linux hosts always use host.env")
+  def test_daily_smoke_is_skipped_without_host_config(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      home = root / "home"
+      home.mkdir()
+      scripts = root / "scripts"
+      scripts.mkdir()
+      (root / "config").mkdir()
+      projects = root / "projects"
+      daily = projects / "daily-paper/runners/run-pi-ephemeral.sh"
+      daily.parent.mkdir(parents=True)
+      launcher = scripts / "test_models"
+      shutil.copyfile(REPOSITORY / "scripts/test_models", launcher)
+      (root / "config/paths.sh").write_text(
+        f"export PROJECTS_DIR='{projects}'\nexport LOCAL_MODEL=fixture-local\n",
+        encoding="utf-8",
+      )
+      fake_agent = "#!/bin/sh\nprintf 'OK\\n'\n"
+      for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
+        executable = scripts / name
+        executable.write_text(fake_agent, encoding="utf-8")
+        executable.chmod(0o755)
+      daily.write_text("#!/bin/sh\nexit 66\n", encoding="utf-8")
+      daily.chmod(0o755)
+      env = {k: v for k, v in os.environ.items() if k != "OM_PATHS_FILE"}
+      # Safe: copied launcher, synthetic HOME (no host.env), all runners fake.
+      result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(launcher)],
+        env={**env, "HOME": str(home), "PATH": f"{scripts}{os.pathsep}{env['PATH']}"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+      )
+      self.assertEqual(result.returncode, 0, result.stdout)
+      self.assertIn("SKIP: Daily Pi ephemeral home /", result.stdout)
+      self.assertIn("Failures: 0", result.stdout)
 
 
 if __name__ == "__main__":
