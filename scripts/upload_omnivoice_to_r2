@@ -69,6 +69,16 @@ fi
 # shellcheck source=/dev/null
 source "$ENV_FILE"
 
+# Shells don't export the R2 keys (agents would see them); read them from
+# the macOS Keychain here when the environment doesn't provide them.
+if [[ "$(uname -s)" == Darwin ]]; then
+  [[ -n "${R2_ACCESS_KEY_ID:-}" ]] ||
+    R2_ACCESS_KEY_ID="$(security find-generic-password -a "$USER" -s omnivoice-r2-access-key-id -w 2>/dev/null || true)"
+  [[ -n "${R2_SECRET_ACCESS_KEY:-}" ]] ||
+    R2_SECRET_ACCESS_KEY="$(security find-generic-password -a "$USER" -s omnivoice-r2-secret-access-key -w 2>/dev/null || true)"
+  export R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+fi
+
 required_vars=(
   R2_ACCESS_KEY_ID
   R2_SECRET_ACCESS_KEY
