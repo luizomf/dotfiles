@@ -5,15 +5,16 @@
 Wired into Claude Code (and Codex, and Pi through an extension) as a Bash
 PreToolUse hook. It reads the hook JSON on stdin and, when the command would
 recursively delete (`rm -r`, `find -delete`, `trash`) a protected path, or a
-glob directly inside `/`, a home, its parent, a system directory or a mounted
-volume, prints a deny decision whose reason tells the agent what to do
+broad glob directly inside `/`, a home, its parent, a system directory or a
+mounted volume, prints a deny decision whose reason tells the agent what to do
 instead. An anti-accident guard, not a sandbox: it reads the command without
 running it, and lets through what it can't tie to a protected path.
 
 An expansion it can't resolve (an unset `$VAR`, a `$(...)`) is assumed empty,
 the case that turns `"$DIR"/*` into `/*`. `${VAR:?}`, a preceding
-`: "${VAR:?}"`, `[ -n "$VAR" ]` or `set -u` make the shell stop on an empty
-value, so those pass. Loop and `read` variables count as non-empty.
+`: "${VAR:?}"`, `[ -n "$VAR" ] &&`, `[ -z "$VAR" ] && exit` or `set -u` make
+the shell stop on an empty value, so those pass. Loop and `read` variables,
+`$(mktemp ...)` and function arguments count as non-empty.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import os
 import re
 import shlex
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -59,30 +61,39 @@ SYSTEM_DIRS = {
     "/var",
   )
 }
-# Protected themselves; globs inside them (`/tmp/x-*`) are ordinary cleanup.
-TEMP_DIRS = {Path(path) for path in ("/tmp", "/private/tmp", "/var/tmp")}  # noqa: S108
-MOUNT_ROOTS = {Path(path) for path in ("/Volumes", "/mnt", "/media", "/run/media")}
+# Protected themselves; what's inside them (`/tmp/x-*`) is ordinary cleanup.
+TEMP_DIRS = {
+  Path(path)
+  for path in ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # noqa: S108
+}
+MOUNT_ROOTS = {Path(path) for path in ("/Volumes", "/mnt", "/media")}
+USER_MOUNT_ROOT = Path("/run/media")  # /run/media/<user>/<disk>
 PROTECTED = (
   SYSTEM_DIRS | TEMP_DIRS | {p for home in HOMES for p in (home, *home.parents)}
 )
 GLOB_PROTECTED = PROTECTED - TEMP_DIRS
 SEPARATORS = {";", "&&", "||", "|", "&", ";;", "|&", ";&", ";;&"}
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-NAME = r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-]"
+NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(.*)$", re.DOTALL)
 EXPANSION_RE = re.compile(
-  r"\$\{(" + NAME + r")(:?[?=-])((?:[^{}]|\{[^{}]*\})*)\}"  # ${X:?} ${X:-d} ${X:=d}
-  r"|\$\{(" + NAME + r")\}"  # ${X}
-  r"|\$(" + NAME + r")"  # $X $1 $@
-  r"|\$\{[^}]*\}"  # any other ${...}
+  r"\$\{((?:[^{}]|\{[^{}]*\})*)\}"  # ${...}
+  r"|\$([A-Za-z_][A-Za-z0-9_]*|[0-9]|[@*#?$!-])"  # $X $1 $@
 )
-HEREDOC_RE = re.compile(r"<<(-?)\s*\\?(['\"]?)([^\s'\"<>;&|()]+)\2")
+HEREDOC_RE = re.compile(
+  r"<<(-?)[ \t]*\\?(?:'([^'\n]*)'|\"([^\"\n]*)\"|([^\s'\"<>;&|()0-9][^\s'\"<>;&|()]*))"
+)
+HEREDOC_TOKEN = "__agent_guard_heredoc_{}__"  # noqa: S105
+HEREDOC_TOKEN_RE = re.compile(r"__agent_guard_heredoc_(\d+)__")
 GUARDED = "\0guarded\0"  # a value the shell guarantees non-empty, or aborts on
 SUBST = "${__agent_guard_subst__}"  # stands in for $(...) and `...`
 MKTEMP = "${__agent_guard_mktemp__}"  # $(mktemp ...): a fresh path, or set -e stops
-DELETERS = {"rm", "trash", "find"}
-SHELLS = {"bash", "sh", "zsh", "dash"}
-SHELL_SCRIPT_ARG = 2  # `bash -c SCRIPT`: the script is argv[2]
-# Commands whose arguments are text or subcommands: `echo rm -rf ~`, `git rm -r`.
+ANSI = "__agent_guard_ansi__"  # stands in for $'...'
+FUNCTION_HEAD_RE = re.compile(r"[A-Za-z_][\w-]*\(\)")
+POSITIONAL = re.compile(r"[0-9]+|[@*#]")
+DELETERS = {"rm": "rm", "grm": "rm", "trash": "trash", "find": "find", "gfind": "find"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+# Commands run elsewhere, or whose arguments are text: not ours to judge.
+REMOTE_COMMANDS = {"ssh", "docker", "podman", "kubectl", "adb", "limactl", "orb", "lxc"}
 TEXT_COMMANDS = {
   "echo",
   "printf",
@@ -96,6 +107,30 @@ TEXT_COMMANDS = {
   "git",
   "gh",
   "alias",
+  "say",
+}
+# Wrappers that run the next word as the command, with their options that
+# take a value.
+WRAPPERS: dict[str, set[str]] = {
+  "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"},
+  "doas": {"-u", "-C"},
+  "env": {"-u", "-C", "-S", "--unset", "--chdir"},
+  "nice": {"-n"},
+  "ionice": {"-c", "-n"},
+  "timeout": {"-s", "-k", "--signal", "--kill-after"},
+  "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-i"},
+  "caffeinate": {"-t", "-w"},
+  "exec": {"-a"},
+  "command": set(),
+  "builtin": set(),
+  "noglob": set(),
+  "nohup": set(),
+  "time": set(),
+  "stdbuf": set(),
+  "rtk": set(),
+  "coproc": set(),
+  "watch": {"-n", "-d", "--interval"},
+  "parallel": {"-j", "-S", "--jobs"},
 }
 KEYWORDS = {
   "if",
@@ -108,27 +143,49 @@ KEYWORDS = {
   "!",
   "{",
   "}",
-  "(",
-  ")",
+  "fi",
+  "done",
 }
+ASSIGNERS = {"export", "local", "declare", "typeset", "readonly"}
 FIND_FILTERS = {
   "-name",
   "-iname",
   "-path",
   "-ipath",
   "-wholename",
+  "-iwholename",
   "-regex",
   "-iregex",
+  "-lname",
+  "-ilname",
   "-mtime",
   "-mmin",
   "-atime",
+  "-amin",
   "-ctime",
-  "-newer",
+  "-cmin",
   "-size",
   "-empty",
+  "-user",
+  "-group",
+  "-nouser",
+  "-nogroup",
+  "-perm",
+  "-inum",
+  "-samefile",
+  "-links",
 }
-DELETE_HINT_RE = re.compile(r"(?:^|[\s;&|(`$])(?:rm|trash|find)\b")
+FIND_PATTERN_FILTERS = {
+  "-name",
+  "-iname",
+  "-path",
+  "-ipath",
+  "-wholename",
+  "-iwholename",
+}
+DELETE_HINT_RE = re.compile(r"(?:^|[\s;&|(`$])(?:g?rm|trash|g?find)\b")
 RECURSIVE_HINT_RE = re.compile(r"\s-[a-zA-Z]*[rR]|--rec|-delete|trash")
+MIN_LITERAL = 3  # `*.log`, `build-*`: a glob with this much literal text filters
 
 
 class UnparsableError(Exception):
@@ -138,32 +195,48 @@ class UnparsableError(Exception):
 # --- reading the command text --------------------------------------------------
 
 
-def skip_heredocs(text: str, i: int, heredocs: list[tuple[str, bool]]) -> int:
-  for delimiter, strip_tabs in heredocs:
+@dataclass
+class Scan:
+  subs: list[str] = field(default_factory=lambda: [])  # noqa: PIE807
+  bodies: list[str] = field(default_factory=lambda: [])  # noqa: PIE807
+
+
+def read_heredocs(
+  text: str, i: int, pending: list[tuple[int, str, bool]], ctx: Scan
+) -> int:
+  for index, delimiter, strip_tabs in pending:
+    lines: list[str] = []
     while i < len(text):
       end = text.find("\n", i)
       line = text[i : end if end >= 0 else len(text)]
       i = end + 1 if end >= 0 else len(text)
       if (line.lstrip("\t") if strip_tabs else line) == delimiter:
         break
+      lines.append(line)
+    ctx.bodies[index] = "\n".join(lines)
   return i
 
 
+def literal_glob_text(pattern: str) -> int:
+  """Length of the longest literal run in a glob pattern."""
+  literal = re.sub(r"\[[^\]]*\]|[*?{},]", " ", pattern)
+  return max(map(len, literal.split()), default=0)
+
+
 def scan(  # noqa: C901, PLR0912, PLR0915
-  text: str, i: int = 0, subs: list[str] | None = None, *, until_paren: bool = False
+  text: str, i: int, ctx: Scan, *, until_paren: bool = False
 ) -> tuple[str, int]:
   """Return (text, end) ready for shlex.
 
-  Comments and here-document bodies go, `$(pwd)` becomes `$PWD`, any other
-  `$(...)` or backquote becomes a placeholder, and newlines outside quotes
-  become `;`. The text of each substitution goes to `subs`, to be judged on
-  its own. With `until_paren`, stop after the `)` that closes a `$(`.
+  Comments go; here-document bodies go to `ctx.bodies` (a token marks where);
+  `$(pwd)` becomes `$PWD` and any other `$(...)` or backquote a placeholder,
+  its text kept in `ctx.subs` to be judged on its own; newlines outside quotes
+  become `;`. With `until_paren`, stop after the `)` that closes a `$(`.
   """
-  subs = [] if subs is None else subs
   out: list[str] = []
   quote = ""
   arith = 0
-  heredocs: list[tuple[str, bool]] = []
+  pending: list[tuple[int, str, bool]] = []
   n = len(text)
   while i < n:
     char = text[i]
@@ -177,10 +250,17 @@ def scan(  # noqa: C901, PLR0912, PLR0915
         out.append(text[i : i + 2])
       i += 2
       continue
-    if text.startswith("$((", i):
+    if not quote and text.startswith("$'", i):  # ANSI-C quoting
+      end = i + 2
+      while end < n and text[end] != "'":
+        end += 2 if text[end] == "\\" else 1
+      out.append(ANSI)
+      i = end + 1
+      continue
+    if text.startswith("$((", i) or (not quote and text.startswith("((", i)):
       arith += 1
-      out.append("$((")
-      i += 3
+      out.append(text[i : i + (3 if char == "$" else 2)])
+      i += 3 if char == "$" else 2
       continue
     if arith and text.startswith("))", i):
       arith -= 1
@@ -194,8 +274,8 @@ def scan(  # noqa: C901, PLR0912, PLR0915
           raise UnparsableError
         inner, i = text[i + 1 : end], end + 1
       else:
-        inner, i = scan(text, i + 2, subs, until_paren=True)
-      subs.append(inner)
+        inner, i = scan(text, i + 2, ctx, until_paren=True)
+      ctx.subs.append(inner)
       if inner.strip() in {"pwd", "pwd -P", "pwd -L"}:
         out.append("$PWD")
       else:
@@ -216,20 +296,22 @@ def scan(  # noqa: C901, PLR0912, PLR0915
         i += 1
       continue
     elif text.startswith("<<<", i):  # a here-string, not a here-document
-      out.append("<<<")
+      out.append(" <<< ")
       i += 3
       continue
     elif char == "<" and not arith and text.startswith("<<", i):
       match = HEREDOC_RE.match(text, i)
       if match:
-        heredocs.append((match.group(3), match.group(1) == "-"))
-        out.append(" ")
+        delimiter = match.group(2) or match.group(3) or match.group(4) or ""
+        pending.append((len(ctx.bodies), delimiter, match.group(1) == "-"))
+        out.append(" " + HEREDOC_TOKEN.format(len(ctx.bodies)) + " ")
+        ctx.bodies.append("")
         i = match.end()
         continue
     elif char == "\n":
       out.append(" ; ")
-      i = skip_heredocs(text, i + 1, heredocs)
-      heredocs = []
+      i = read_heredocs(text, i + 1, pending, ctx)
+      pending = []
       continue
     out.append(char)
     i += 1
@@ -238,64 +320,103 @@ def scan(  # noqa: C901, PLR0912, PLR0915
   return "".join(out), i
 
 
-def split_commands(command: str, subs: list[str]) -> list[list[str]]:
-  text, _ = scan(command, 0, subs)
+def split_commands(command: str, ctx: Scan) -> list[tuple[list[str], str]]:
+  """Split into simple commands, each with the separator that follows it."""
+  text, _ = scan(command, 0, ctx)
   lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|")
   lexer.whitespace_split = True
   lexer.commenters = ""
-  commands: list[list[str]] = []
+  commands: list[tuple[list[str], str]] = []
   current: list[str] = []
   try:
     for token in lexer:
       if token in SEPARATORS or set(token) <= set(";&|"):
-        commands.append(current)
+        commands.append((current, token))
         current = []
       else:
         current.append(token)
   except ValueError as error:
     raise UnparsableError from error
-  commands.append(current)
-  return [words for words in commands if words]
+  commands.append((current, ";"))
+  return [(words, sep) for words, sep in commands if words]
+
+
+def braces(word: str) -> list[str]:
+  """Expand simple `{a,b}` lists, as the shell does before deleting."""
+  match = re.search(r"(?<!\$)\{([^{}]*,[^{}]*)\}", word)
+  if not match:
+    return [word]
+  head, tail = word[: match.start()], word[match.end() :]
+  return [out for alt in match.group(1).split(",") for out in braces(head + alt + tail)]
 
 
 # --- the shell state the hook can know -----------------------------------------
 
 
+@dataclass
 class Shell:
-  def __init__(self, cwd: Path | None) -> None:
-    self.env = dict(os.environ)
+  cwd: Path | None
+  env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
+  nounset: bool = False
+  functions: int = 0  # inside a function body: $1, $@ are the caller's
+  subshells: list[Path | None] = field(default_factory=lambda: [])  # noqa: PIE807
+  dirstack: list[Path | None] = field(default_factory=lambda: [])  # noqa: PIE807
+  chain_guards: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108 - this && chain
+  if_guards: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108 - this if body
+  empty: list[str] = field(default_factory=lambda: [])  # noqa: PIE807 - expansions read as empty
+  relative: bool = False
+
+  def __post_init__(self) -> None:
     self.env.pop("PWD", None)
-    self.start = cwd
-    self.cwd = cwd
-    self.nounset = False
-    self.saved: list[Path | None] = []
-    self.empty: list[str] = []  # expansions read as empty, for the message
+    self.start = self.cwd
+
+  def value(self, name: str) -> str:
+    if name in self.chain_guards or name in self.if_guards:
+      return GUARDED
+    if self.env.get(name):
+      return self.env[name]
+    if self.functions and POSITIONAL.fullmatch(name):
+      return GUARDED
+    if self.nounset and name not in self.env:
+      return GUARDED
+    self.empty.append(f"${name}")
+    return ""
+
+  def parameter(self, inner: str) -> str:  # noqa: PLR0911
+    if inner[:1] in {"#", "!"} and len(inner) > 1:
+      return GUARDED  # ${#x} is a number; ${!x} is indirect
+    match = NAME_RE.match(inner)
+    if not match:
+      return GUARDED
+    name, rest = match.groups()
+    operator = re.match(r":?[?=+-]", rest)
+    if not operator:  # ${X}, ${X%/}, ${X//a/b}, ${X:0:5}: empty stays empty
+      return self.value(name) if name != "PWD" else str(self.cwd or GUARDED)
+    op, word = operator.group(0), rest[operator.end() :]
+    current = self.env.get(name, "") if name not in self.chain_guards else GUARDED
+    if op.endswith("?"):
+      return current or GUARDED
+    if op.endswith("+"):
+      return self.expand(word) if current else ""
+    if current:
+      return current
+    default = self.expand(word)
+    if op.endswith("="):
+      self.env[name] = default
+    return default
 
   def expand(self, value: str) -> str:
-    def replace(match: re.Match[str]) -> str:  # noqa: PLR0911
-      text = match.group(0)
-      if text in {"$PWD", "${PWD}"}:
+    value = value.replace(MKTEMP, GUARDED).replace(ANSI, "x")
+    if SUBST in value:
+      self.empty.append("$(...)")
+      value = value.replace(SUBST, "")
+
+    def replace(match: re.Match[str]) -> str:
+      if match.group(0) in {"$PWD", "${PWD}"}:
         return str(self.cwd) if self.cwd else GUARDED
-      if text == MKTEMP:
-        return GUARDED
-      if text == SUBST:
-        self.empty.append("$(...)")
-        return ""
-      name = match.group(1) or match.group(4) or match.group(5)
-      if not name:
-        return GUARDED  # ${#x}, ${x%y}...: assume a value
-      operator = match.group(2) or ""
-      if self.env.get(name):
-        return self.env[name]
-      if operator.endswith("?") or (self.nounset and not operator):
-        return GUARDED
-      if operator.endswith(("-", "=")):
-        default = self.expand(match.group(3) or "")
-        if operator.endswith("="):
-          self.env[name] = default
-        return default
-      self.empty.append(f"${name}")
-      return ""
+      if match.group(2):
+        return self.value(match.group(2))
+      return self.parameter(match.group(1))
 
     return EXPANSION_RE.sub(replace, value)
 
@@ -308,7 +429,8 @@ class Shell:
       path = Path(expanded).expanduser()
     except RuntimeError:  # ~nosuchuser
       return None
-    if not path.is_absolute():
+    self.relative = not path.is_absolute()
+    if self.relative:
       if self.cwd is None:
         return None
       path = self.cwd / path
@@ -326,31 +448,50 @@ def is_in(path: Path, paths: set[Path]) -> bool:
   return path in paths
 
 
-def check_target(word: str, shell: Shell, verb: str) -> str | None:
-  shell.empty = []
-  path = shell.resolve(word)
-  if path is None:
-    return None
+def is_mount(path: Path) -> bool:
+  return path.parent in MOUNT_ROOTS or path.parent.parent == USER_MOUNT_ROOT
+
+
+def danger(path: Path, verb: str) -> str | None:
+  """Describe what deleting the path would take, or None if it's fine."""
   parts = path.parts
-  glob_at = next(
-    (n for n, part in enumerate(parts) if any(c in part for c in "*?[")), None
-  )
-  if glob_at is not None:
-    base = Path(*parts[:glob_at])
-    if not (is_in(base, GLOB_PROTECTED) or base.parent in MOUNT_ROOTS):
-      return None
-    # `*.log` or `build-*` is a filter, let it pass; `*`, `.[!.]*` or `D*`
-    # match (nearly) everything.
-    literal = re.sub(r"\[[^\]]*\]|[*?{},]", " ", parts[glob_at])
-    if max(map(len, literal.split()), default=0) >= 3:  # noqa: PLR2004
-      return None
-    target = f"everything in {base}"
-  elif is_in(path, PROTECTED) or path.parent in MOUNT_ROOTS:
-    target = str(path)
-  else:
+  glob_at = next((n for n, p in enumerate(parts) if any(c in p for c in "*?[")), None)
+  if glob_at is None:
+    if verb == "find -delete" and is_in(path, TEMP_DIRS):
+      return None  # find empties /tmp's files; /tmp itself stays
+    if is_in(path, PROTECTED) or is_mount(path):
+      return str(path)
     return None
+  base = Path(*parts[:glob_at])
+  if not (is_in(base, GLOB_PROTECTED) or is_mount(base)):
+    return None
+  # `*.log`, `*/node_modules`: a filter, let it pass.
+  if any(literal_glob_text(part) >= MIN_LITERAL for part in parts[glob_at:]):
+    return None
+  pattern = parts[glob_at]
+  return (
+    f"everything in {base}" if pattern in {"*", ".*"} else f"a broad glob in {base}"
+  )
+
+
+def check_target(word: str, shell: Shell, verb: str) -> str | None:
+  for candidate in braces(word):
+    shell.empty = []
+    path = shell.resolve(candidate)
+    if path is None and verb == "find -delete" and not shell.expand(candidate):
+      path = shell.resolve(".")  # GNU find with an empty root searches `.`
+    target = danger(path, verb) if path else None
+    if target:
+      return message(word, shell, verb, target)
+  return None
+
+
+def message(word: str, shell: Shell, verb: str, target: str) -> str:
+  shown = (
+    word.replace(SUBST, "$(...)").replace(MKTEMP, "$(mktemp)").replace(ANSI, "$'...'")
+  )
   where = ""
-  if shell.cwd != shell.start and not Path(word).expanduser().is_absolute():
+  if shell.relative and shell.cwd != shell.start:
     where = f" (in {shell.cwd}, after a `cd`)"
   how = ""
   if shell.empty:
@@ -362,50 +503,47 @@ def check_target(word: str, shell: Shell, verb: str) -> str | None:
     )
   tail = "" if verb == "trash" else ", and prefer `trash` so it can come back"
   return (
-    f"Blocked: `{verb} {word}`{where} would delete {target}.{how} Name the"
-    f" exact directory you mean{tail}. If {target} really is the target, that's"
+    f"Blocked: `{verb} {shown}`{where} would delete {target}.{how} Name the"
+    f" exact directory you mean{tail}. If {target} really is the target, it's"
     " for the user to run themselves."
   )
 
 
-def find_deletes(words: list[str]) -> tuple[bool, list[str]]:
+def find_call(words: list[str]) -> tuple[str, list[str]]:
+  globals_ = {"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x", "--"}
+  args = [w for w in words[1:] if w not in globals_]
   roots: list[str] = []
-  for word in words[1:]:
-    if word in {"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x", "--"}:
-      continue
+  for word in args:
     if word.startswith(("-", "(", "!")):
       break
     roots.append(word)
-  rest = words[words.index(roots[-1]) + 1 :] if roots else words[1:]
+  rest = args[len(roots) :]
   deletes = "-delete" in rest or any(
-    word in {"-exec", "-execdir"}
+    word in {"-exec", "-execdir", "-ok"}
     and n + 1 < len(rest)
-    and Path(rest[n + 1]).name in {"rm", "trash"}
+    and Path(rest[n + 1]).name in {"rm", "trash", "grm"}
     for n, word in enumerate(rest)
   )
-  narrowed = any(word in FIND_FILTERS for word in rest)
-  return deletes and not narrowed, roots or ["."]
+  narrowed = False
+  for n, word in enumerate(rest):
+    negated = n > 0 and rest[n - 1] in {"!", "-not"}
+    arg = rest[n + 1] if n + 1 < len(rest) else ""
+    if negated:
+      continue
+    if word in FIND_PATTERN_FILTERS:
+      narrowed = narrowed or literal_glob_text(arg) > 0
+    elif word in FIND_FILTERS or word.startswith("-newer"):
+      narrowed = True
+    elif word in {"-type", "-xtype"}:
+      narrowed = narrowed or arg not in {"f", "d"}
+  return ("find -delete" if deletes and not narrowed else ""), roots or ["."]
 
 
-def delete_call(words: list[str]) -> tuple[str, list[str]]:  # noqa: C901
-  """Return (verb, targets) when the words run a recursive delete."""
-  if Path(words[0]).name in TEXT_COMMANDS:
-    return "", []
-  if Path(words[0]).name == "gio" and words[1:2] == ["trash"]:
-    return "trash", words[2:]
-  # Wrappers (`sudo -u root`, `timeout 5`, `rtk proxy`, `xargs`) come first.
-  start = next((n for n, word in enumerate(words) if Path(word).name in DELETERS), None)
-  if start is None:
-    return "", []
-  words = words[start:]
-  name = Path(words[0]).name
-  if name == "find":
-    deletes, roots = find_deletes(words)
-    return ("find -delete" if deletes else ""), roots
+def rm_call(name: str, words: list[str]) -> tuple[str, list[str]]:
   recursive = name == "trash"
   targets: list[str] = []
   options_done = False
-  for word in words[1:]:
+  for word in words:
     if not options_done and word == "--":
       options_done = True
     elif not options_done and word.startswith("--"):
@@ -418,45 +556,67 @@ def delete_call(words: list[str]) -> tuple[str, list[str]]:  # noqa: C901
       targets.append(re.split(r"\d*[<>&]", word, maxsplit=1)[0])
   if not recursive:
     return "", []
-  return ("rm -r" if name == "rm" else name), [target for target in targets if target]
+  return ("rm -r" if name == "rm" else name), [t for t in targets if t]
 
 
-def track_tests(words: list[str], shell: Shell) -> None:
-  """`: "${X:?}"` and `[ -n "$X" ]` before a delete: X is non-empty after them."""
-  first = words[0]
-  if first != ":" and not any(word in {"-n", "-d", "-e"} for word in words):
-    return
-  for word in words[1:]:
-    if first == ":" and "?" not in word:
-      continue
-    for match in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", word):
-      shell.env[match.group(1)] = GUARDED
-
-
-def track_cd(words: list[str], shell: Shell) -> None:
-  args = [word for word in words[1:] if not word.startswith("-") or word == "-"]
-  target = args[0] if args else "~"
-  if target == "-":
-    shell.cwd = None
-    return
-  shell.empty = []
-  new = shell.resolve(target)
-  if new is None and shell.empty and "$(...)" not in shell.empty:
-    new = HOME  # `cd $UNSET` goes home (bash and zsh)
-  shell.cwd = new
-
-
-def track(words: list[str], shell: Shell) -> bool:  # noqa: C901
-  """Apply what a command does to the shell state; True if nothing else to do."""
-  if words[0] in {"builtin", "command"} and len(words) > 1:
+def unwrap(words: list[str]) -> list[str]:
+  """Skip leading assignments and wrappers to the word that is the command."""
+  while words and ASSIGNMENT_RE.match(words[0]):
     words = words[1:]
+  while words and (Path(words[0]).name in WRAPPERS or ASSIGNMENT_RE.match(words[0])):
+    if ASSIGNMENT_RE.match(words[0]):
+      words = words[1:]
+      continue
+    name, words = Path(words[0]).name, words[1:]
+    takes_value = WRAPPERS[name]
+    while words and (
+      words[0].startswith("-") or (name == "env" and ASSIGNMENT_RE.match(words[0]))
+    ):
+      option, words = words[0], words[1:]
+      if option in takes_value and words:
+        words = words[1:]
+    if name == "timeout" and words:
+      words = words[1:]  # the duration
+    if name == "rtk" and words[:1] == ["proxy"]:
+      words = words[1:]
+  return words
+
+
+def shell_script(words: list[str], ctx: Scan) -> str | None:
+  """The script a shell would run: `bash -c S`, `bash <<EOF`, `bash <<< S`."""
+  for n, word in enumerate(words[1:], 1):
+    if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", word) and n + 1 < len(words):
+      return words[n + 1]
+    if word == "<<<" and n + 1 < len(words):
+      return words[n + 1]
+    token = HEREDOC_TOKEN_RE.fullmatch(word)
+    if token:
+      return ctx.bodies[int(token.group(1))]
+  return None
+
+
+def track_test(
+  words: list[str], shell: Shell, following: str, next_words: list[str]
+) -> None:
+  """`[ -n "$X" ] && rm ...`, `[ -z "$X" ] && exit`: X is non-empty after."""
+  names = {
+    m.group(1) for w in words for m in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", w)
+  }
+  negated = "!" in words or "-z" in words
+  exits = bool(next_words) and next_words[0] in {"exit", "return"}
+  if (negated and following == "&&" and exits) or (
+    not negated and following == "||" and exits
+  ):
+    for name in names:
+      shell.env[name] = GUARDED
+  elif (not negated and following == "&&") or (negated and following == "||"):
+    shell.chain_guards |= names
+
+
+def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
+  """Apply what a command does to the shell state; True if nothing else to do."""
   first = words[0]
-  if all(ASSIGNMENT_RE.match(word) for word in words) or first in {
-    "export",
-    "local",
-    "declare",
-    "typeset",
-  }:
+  if all(ASSIGNMENT_RE.match(w) for w in words) or first in ASSIGNERS:
     for word in words:
       if ASSIGNMENT_RE.match(word):
         name, value = word.split("=", 1)
@@ -470,66 +630,152 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901
         shell.env[word] = GUARDED
   elif first == "set":
     shell.nounset = shell.nounset or any(
-      re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", word) or word == "nounset"
-      for word in words[1:]
+      re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", w) or w == "nounset" for w in words[1:]
     )
-  elif first in {":", "[", "[[", "test"}:
-    track_tests(words, shell)
+  elif first == ":":
+    for word in words[1:]:
+      shell.expand(word)  # ${X:=d} assigns
+      for match in re.finditer(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?\?", word):
+        shell.env[match.group(1)] = GUARDED
   elif first in {"cd", "pushd"}:
-    track_cd(words, shell)
+    args = [w for w in words[1:] if not w.startswith("-") or w == "-"]
+    target = args[0] if args else "~"
+    if first == "pushd":
+      shell.dirstack.append(shell.cwd)
+    shell.empty = []
+    new = None if target == "-" else shell.resolve(target)
+    if new is None and shell.empty and "$(...)" not in shell.empty:
+      new = HOME  # `cd $UNSET` goes home (bash and zsh)
+    shell.cwd = new
+  elif first == "popd":
+    shell.cwd = shell.dirstack.pop() if shell.dirstack else None
   else:
     return False
   return True
 
 
-def clean_words(raw: list[str], shell: Shell) -> tuple[list[str], int]:
-  """Drop keywords, subshell parens, function heads and case labels.
-
-  Returns the words and how many subshells close at the end.
-  """
-  words = [word for word in raw if word not in KEYWORDS]
-  if raw[0].startswith("(") and not raw[0].startswith("$("):
-    shell.saved.append(shell.cwd)  # `(cd x && ...)` keeps its cd inside
-    words = [words[0].lstrip("("), *words[1:]] if words else words
-  closes = 0
-  if words:
-    last = words[-1]
-    while last.endswith(")") and last.count(")") > last.count("("):
-      last, closes = last[:-1], closes + 1
-    words[-1] = last
-  words = [w for w in words if w and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\(\)", w)]
-  while len(words) > 1 and words[0].endswith(")") and "(" not in words[0]:
-    words = words[1:]  # a case label: `x) rm -rf ~`
-  return words, closes
+@dataclass
+class Segment:
+  words: list[str]
+  opens: bool
+  closes: int
+  starts_if: bool
+  ends_if: bool
 
 
-def inspect(command: str, cwd: Path | None) -> str | None:
+def segment(raw: list[str], shell: Shell) -> Segment:
+  """Drop keywords, subshell parens, function heads and case labels."""
+  opens = raw[0] == "(" or (
+    raw[0].startswith("(") and not raw[0].startswith(("$(", "(("))
+  )
+  closes = sum(1 for w in raw if w == ")")
+  words = list(raw)
+  if opens and words[0] != "(":
+    words[0] = words[0].lstrip("(")
+  last = words[-1]
+  while last.endswith(")") and last != ")" and last.count(")") > last.count("("):
+    last, closes = last[:-1], closes + 1
+  words[-1] = last
+  for n, word in enumerate(raw):
+    if (
+      word == "()"
+      or FUNCTION_HEAD_RE.fullmatch(word)
+      or (n == 0 and word == "function")
+    ):
+      shell.functions += 1
+    elif word == "}" and shell.functions:
+      shell.functions -= 1
+  words = [w for w in words if w and w != ")"]
+  while words:
+    if words[0] == "case":  # `case $x in a) rm ...`: skip to the label
+      words = words[words.index("in") + 1 :] if "in" in words else []
+    elif len(words) > 1 and (words[0] == "function" or words[1] == "()"):
+      words = words[2:]
+    elif (
+      words[0] in KEYWORDS
+      or words[0] in {"(", "()"}
+      or FUNCTION_HEAD_RE.fullmatch(words[0])
+      or (
+        len(words) > 1
+        and words[0].endswith(")")
+        and words[0].count("(") < words[0].count(")") + 1
+        and not words[0].startswith("$")
+      )  # `x) rm`, `(x) rm`
+    ):
+      words = words[1:]
+    else:
+      break
+  return Segment(
+    words,
+    opens,
+    closes,
+    starts_if=raw[0] in {"if", "elif"},
+    ends_if=any(w in {"fi", "else", "elif"} for w in raw),
+  )
+
+
+def judge_words(words: list[str], shell: Shell, ctx: Scan) -> str | None:  # noqa: C901, PLR0911
+  if not all(ASSIGNMENT_RE.match(w) for w in words):
+    words = unwrap(words)
+  if not words or track(words, shell):
+    return None
+  name = Path(words[0]).name
+  if name in REMOTE_COMMANDS or name in TEXT_COMMANDS:
+    return None
+  if name in SHELLS:
+    script = shell_script(words, ctx)
+    return inspect(script, shell.cwd) if script else None
+  if name == "eval":
+    return inspect(" ".join(words[1:]), shell.cwd)
+  if name == "trap" and len(words) > 1:
+    return inspect(words[1], shell.cwd)
+  if name == "gio" and words[1:2] == ["trash"]:
+    verb, targets = "trash", words[2:]
+  elif name in DELETERS:
+    kind = DELETERS[name]
+    verb, targets = find_call(words) if kind == "find" else rm_call(kind, words[1:])
+  else:
+    return None
+  for target in targets if verb else []:
+    reason = check_target(target, shell, verb)
+    if reason:
+      return reason
+  return None
+
+
+def inspect(command: str, cwd: Path | None) -> str | None:  # noqa: C901
   shell = Shell(cwd)
-  subs: list[str] = []
-  commands = split_commands(command, subs)
-  for sub in subs:  # `x=$(rm -rf "$D"/*)` still runs the delete
+  ctx = Scan()
+  commands = split_commands(command, ctx)
+  for sub in ctx.subs:  # `x=$(rm -rf "$D"/*)` still runs the delete
     reason = inspect(sub, cwd)
     if reason:
       return reason
-  for raw in commands:
-    words, closes = clean_words(raw, shell)
-    reason = None
-    if (
-      words
-      and Path(words[0]).name in SHELLS
-      and len(words) > SHELL_SCRIPT_ARG
-      and re.fullmatch(r"-[a-z]*c", words[1])
-    ):
-      reason = inspect(words[2], shell.cwd)
-    elif words and not track(words, shell):
-      verb, targets = delete_call(words)
-      for target in targets if verb else []:
-        reason = reason or check_target(target, shell, verb)
-    if reason:
-      return reason
-    for _ in range(closes):
-      if shell.saved:
-        shell.cwd = shell.saved.pop()
+  for n, (raw, sep) in enumerate(commands):
+    part = segment(raw, shell)
+    if part.opens:
+      shell.subshells.append(shell.cwd)
+    words = part.words
+    is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
+    if is_test:
+      following = commands[n + 1][0] if n + 1 < len(commands) else []
+      following = [w for w in following if w not in {"{", "("}]
+      track_test(words, shell, sep, unwrap(following))
+      if part.starts_if and "!" not in words and "-z" not in words:
+        shell.if_guards |= {
+          m.group(1) for w in words for m in re.finditer(r"\$\{?([A-Za-z_]\w*)", w)
+        }
+    elif words:
+      reason = judge_words(words, shell, ctx)
+      if reason:
+        return reason
+    for _ in range(part.closes):
+      if shell.subshells:
+        shell.cwd = shell.subshells.pop()
+    if sep != "&&" and not (is_test and sep == "||"):
+      shell.chain_guards = set()
+    if part.ends_if:
+      shell.if_guards = set()
   return None
 
 
@@ -571,17 +817,12 @@ def main() -> int:
   tool_input: object = data.get("tool_input")
   if not isinstance(tool_input, dict):
     return 0
-  command: object = cast("dict[str, Any]", tool_input).get("command") or cast(
-    "dict[str, Any]", tool_input
-  ).get("cmd")
+  fields = cast("dict[str, Any]", tool_input)
+  command: object = fields.get("command") or fields.get("cmd")
   if isinstance(command, list):
     argv = [str(part) for part in cast("list[object]", command)]
-    shell_script = (
-      len(argv) > SHELL_SCRIPT_ARG
-      and Path(argv[0]).name in SHELLS
-      and re.fullmatch(r"-[a-z]*c", argv[1])
-    )
-    command = argv[2] if shell_script else shlex.join(argv)
+    is_script = len(argv) > 2 and Path(argv[0]).name in SHELLS and argv[1].endswith("c")  # noqa: PLR2004
+    command = argv[2] if is_script else shlex.join(argv)
   if not isinstance(command, str) or not command:
     return 0
   reason = judge(command, Path(str(data.get("cwd") or Path.cwd())))
