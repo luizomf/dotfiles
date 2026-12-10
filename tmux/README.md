@@ -311,7 +311,14 @@ uv run -q --with pyobjc-framework-ApplicationServices --with pyobjc-framework-Qu
   python -c "from ApplicationServices import *; from Quartz import *;
 print(AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True}),
       CGRequestListenEventAccess())"             # Accessibility, Input Monitoring
+osascript -e 'tell application "System Events" to get name'  # Automation
+screencapture -x /tmp/tcc-test.png && rm /tmp/tcc-test.png    # Screen Recording
 ```
+
+App Management (updating or deleting other apps, as `brew upgrade --cask` does)
+has no harmless trigger: it prompts the first time something in tmux touches an
+app bundle. Approve it then; it shows up under Privacy & Security > App
+Management.
 
 Accessibility shows up as "tmux" under Privacy & Security > Accessibility;
 keyboard tools such as pynput need it ("This process is not trusted!" means it's
