@@ -393,15 +393,22 @@ class Shell:
   if_guards: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108 - this if body
   empty: list[str] = field(default_factory=lambda: [])  # noqa: PIE807 - expansions read as empty
   relative: bool = False
+  exported: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
 
   def __post_init__(self) -> None:
     self.env.pop("PWD", None)
     self.start = self.cwd
 
-  def known(self) -> dict[str, str]:
-    """The environment a nested script sees, guards included."""
+  def known(self, *, child: bool = False) -> dict[str, str]:
+    """The environment a nested script sees, guards included.
+
+    A child shell (`bash -c`) sees only exported names; `eval` and `trap` run
+    in this shell and see everything.
+    """
     env = dict(self.env)
     env.update(dict.fromkeys(self.chain_guards | self.if_guards, GUARDED))
+    if child:
+      env = {k: v for k, v in env.items() if k in os.environ or k in self.exported}
     return env
 
   def value(self, name: str) -> str:
@@ -657,17 +664,28 @@ def tested_names(words: list[str]) -> set[str]:
 def exits_ahead(
   commands: list[tuple[list[str], str]], start: int, end_word: str
 ) -> bool:
-  """Whether the `{ ...; }` group or `then ... fi` body from `start` exits."""
+  """Whether the `{ ...; }` group or `then ... fi` body from `start` always exits.
+
+  Only an `exit` at the body's own level counts: not one after `&&`/`||`, nor
+  one inside a nested `if`, loop or `case`.
+  """
   depth = 0
-  for raw, _ in commands[start:]:
+  previous = ";"
+  for raw, sep in commands[start:]:
     words = [w for w in raw if w not in {"{", "then", "("}]
-    if words[:1] and words[0] in {"exit", "return"}:
+    unconditional = depth == 0 and previous not in {"&&", "||"}
+    if unconditional and words[:1] and words[0] in {"exit", "return"}:
       return True
-    depth += sum(1 for w in raw if w == "if") if end_word == "fi" else 0
-    closes = sum(1 for w in raw if w in {end_word, "else", "elif"})
-    if closes > depth:
-      return False
-    depth -= closes
+    for word in raw:
+      if word in {"if", "while", "until", "for", "case"}:
+        depth += 1
+      elif word in {"fi", "done", "esac"} and depth:
+        depth -= 1
+      elif depth == 0 and word in (
+        {end_word, "else", "elif"} if end_word == "fi" else {"}"}
+      ):
+        return False
+    previous = sep
   return False
 
 
@@ -692,6 +710,8 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
       if ASSIGNMENT_RE.match(word):
         name, value = word.split("=", 1)
         shell.env[name] = shell.expand(value)
+      if first == "export" and word != first:
+        shell.exported.add(word.split("=", 1)[0])
     return True
   if first in {"for", "select"} and len(words) > 1:
     shell.env[words[1]] = GUARDED
@@ -795,7 +815,7 @@ def judge_words(words: list[str], shell: Shell, ctx: Scan) -> str | None:  # noq
     return None
   if name in SHELLS:
     script = shell_script(words, ctx)
-    return inspect(script, shell.cwd, shell.known()) if script else None
+    return inspect(script, shell.cwd, shell.known(child=True)) if script else None
   if name == "eval":
     return inspect(" ".join(words[1:]), shell.cwd, shell.known())
   if name == "trap" and len(words) > 1:

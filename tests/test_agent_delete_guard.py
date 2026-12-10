@@ -107,6 +107,22 @@ class DeleteGuardTests(unittest.TestCase):
       ("sudo --user root rm -rf ~", REPOSITORY),
       ("flock /tmp/l rm -rf ~", REPOSITORY),
       ("npx rimraf ~", REPOSITORY),
+      ("DIR=build; bash -c 'rm -rf \"$DIR\"/*'", REPOSITORY),
+      (
+        '[ -z "$UNSET_DIR" ] && { [ -f x ] && exit 1; }; rm -rf "$UNSET_DIR"/*',
+        REPOSITORY,
+      ),
+      (
+        'if [ -z "$UNSET_DIR" ]; then [ -f x ] && exit 1; fi; rm -rf "$UNSET_DIR"/*',
+        REPOSITORY,
+      ),
+      (
+        (
+          'if [ -z "$UNSET_DIR" ]; then\n  if [ -f x ]; then exit 1; fi\nfi\n'
+          'rm -rf "$UNSET_DIR"/*'
+        ),
+        REPOSITORY,
+      ),
     ):
       with self.subTest(command=command):
         self.assertIn("Blocked:", decide(command, cwd))
@@ -187,7 +203,6 @@ class DeleteGuardTests(unittest.TestCase):
       ),
       '[ -n "$UNSET_DIR" ] || { echo "no DIR"; exit 1; }\nrm -rf "$UNSET_DIR"/*',
       "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"/*' EXIT",
-      'DIR=build; bash -c "rm -rf $DIR/*"',
       "export DIR=build; bash -c 'rm -rf \"$DIR\"/*'",
       "rm -rf ./~",
       'if [ "$UNSET_DIR" != "" ]; then rm -rf "$UNSET_DIR"/*; fi',
