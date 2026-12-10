@@ -90,7 +90,14 @@ MKTEMP = "${__agent_guard_mktemp__}"  # $(mktemp ...): a fresh path, or set -e s
 ANSI = "__agent_guard_ansi__"  # stands in for $'...'
 FUNCTION_HEAD_RE = re.compile(r"[A-Za-z_][\w-]*\(\)")
 POSITIONAL = re.compile(r"[0-9]+|[@*#]")
-DELETERS = {"rm": "rm", "grm": "rm", "trash": "trash", "find": "find", "gfind": "find"}
+DELETERS = {
+  "rm": "rm",
+  "grm": "rm",
+  "trash": "trash",
+  "rimraf": "rimraf",
+  "find": "find",
+  "gfind": "find",
+}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 # Commands run elsewhere, or whose arguments are text: not ours to judge.
 REMOTE_COMMANDS = {"ssh", "docker", "podman", "kubectl", "adb", "limactl", "orb", "lxc"}
@@ -112,13 +119,26 @@ TEXT_COMMANDS = {
 # Wrappers that run the next word as the command, with their options that
 # take a value.
 WRAPPERS: dict[str, set[str]] = {
-  "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"},
+  "sudo": {
+    "-u",
+    "-g",
+    "-h",
+    "-p",
+    "-C",
+    "-D",
+    "-r",
+    "-t",
+    "-U",
+    "-T",
+    "--user",
+    "--group",
+  },
   "doas": {"-u", "-C"},
   "env": {"-u", "-C", "-S", "--unset", "--chdir"},
   "nice": {"-n"},
   "ionice": {"-c", "-n"},
   "timeout": {"-s", "-k", "--signal", "--kill-after"},
-  "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-i"},
+  "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-i", "--max-args"},
   "caffeinate": {"-t", "-w"},
   "exec": {"-a"},
   "command": set(),
@@ -129,6 +149,12 @@ WRAPPERS: dict[str, set[str]] = {
   "stdbuf": set(),
   "rtk": set(),
   "coproc": set(),
+  "setsid": set(),
+  "chronic": set(),
+  "unbuffer": set(),
+  "arch": set(),
+  "npx": set(),
+  "flock": {"-w", "-E", "--timeout"},
   "watch": {"-n", "-d", "--interval"},
   "parallel": {"-j", "-S", "--jobs"},
 }
@@ -183,6 +209,8 @@ FIND_PATTERN_FILTERS = {
   "-wholename",
   "-iwholename",
 }
+REDIRECT_RE = re.compile(r"^\d*(?:>>?|<<<|<|>&|&>>?)(.*)$")
+UNARY_TESTS = {"-n", "-z", "-d", "-e", "-f", "-L", "-h", "-s", "-r", "-w", "-x", "-a"}
 DELETE_HINT_RE = re.compile(r"(?:^|[\s;&|(`$])(?:g?rm|trash|g?find)\b")
 RECURSIVE_HINT_RE = re.compile(r"\s-[a-zA-Z]*[rR]|--rec|-delete|trash")
 MIN_LITERAL = 3  # `*.log`, `build-*`: a glob with this much literal text filters
@@ -370,6 +398,12 @@ class Shell:
     self.env.pop("PWD", None)
     self.start = self.cwd
 
+  def known(self) -> dict[str, str]:
+    """The environment a nested script sees, guards included."""
+    env = dict(self.env)
+    env.update(dict.fromkeys(self.chain_guards | self.if_guards, GUARDED))
+    return env
+
   def value(self, name: str) -> str:
     if name in self.chain_guards or name in self.if_guards:
       return GUARDED
@@ -426,7 +460,7 @@ class Shell:
     if not expanded or GUARDED in expanded:
       return None
     try:
-      path = Path(expanded).expanduser()
+      path = Path(os.path.expanduser(expanded))  # noqa: PTH111 - `./~` stays literal
     except RuntimeError:  # ~nosuchuser
       return None
     self.relative = not path.is_absolute()
@@ -540,9 +574,9 @@ def find_call(words: list[str]) -> tuple[str, list[str]]:
 
 
 def rm_call(name: str, words: list[str]) -> tuple[str, list[str]]:
-  recursive = name == "trash"
+  recursive = name in {"trash", "rimraf"}
   targets: list[str] = []
-  options_done = False
+  options_done = skip = False
   for word in words:
     if not options_done and word == "--":
       options_done = True
@@ -550,8 +584,10 @@ def rm_call(name: str, words: list[str]) -> tuple[str, list[str]]:
       recursive = recursive or (len(word) > 3 and "--recursive".startswith(word))  # noqa: PLR2004
     elif not options_done and word.startswith("-") and word != "-":
       recursive = recursive or "r" in word or "R" in word
-    elif re.match(r"^\d*[<>]", word):
-      break  # a redirection: `rm -rf x 2>/dev/null`
+    elif skip:
+      skip = False
+    elif redirect := REDIRECT_RE.match(word):  # `rm -rf x 2>/dev/null`, `2> f`
+      skip = not redirect.group(1)
     else:
       targets.append(re.split(r"\d*[<>&]", word, maxsplit=1)[0])
   if not recursive:
@@ -561,8 +597,9 @@ def rm_call(name: str, words: list[str]) -> tuple[str, list[str]]:
 
 def unwrap(words: list[str]) -> list[str]:
   """Skip leading assignments and wrappers to the word that is the command."""
-  while words and ASSIGNMENT_RE.match(words[0]):
-    words = words[1:]
+  while words and (ASSIGNMENT_RE.match(words[0]) or REDIRECT_RE.match(words[0])):
+    redirect = REDIRECT_RE.match(words[0])
+    words = words[2:] if redirect and not redirect.group(1) else words[1:]
   while words and (Path(words[0]).name in WRAPPERS or ASSIGNMENT_RE.match(words[0])):
     if ASSIGNMENT_RE.match(words[0]):
       words = words[1:]
@@ -575,8 +612,8 @@ def unwrap(words: list[str]) -> list[str]:
       option, words = words[0], words[1:]
       if option in takes_value and words:
         words = words[1:]
-    if name == "timeout" and words:
-      words = words[1:]  # the duration
+    if name in {"timeout", "flock"} and words:
+      words = words[1:]  # the duration, the lock file
     if name == "rtk" and words[:1] == ["proxy"]:
       words = words[1:]
   return words
@@ -595,15 +632,49 @@ def shell_script(words: list[str], ctx: Scan) -> str | None:
   return None
 
 
-def track_test(
-  words: list[str], shell: Shell, following: str, next_words: list[str]
-) -> None:
-  """`[ -n "$X" ] && rm ...`, `[ -z "$X" ] && exit`: X is non-empty after."""
-  names = {
-    m.group(1) for w in words for m in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", w)
+def var_names(word: str) -> set[str]:
+  return {m.group(1) for m in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", word)}
+
+
+def tested_names(words: list[str]) -> set[str]:
+  """Names a test proves non-empty (or, negated, empty): `-n "$X"`, `"$X"`.
+
+  Comparisons (`"$X" != /`) prove nothing: an empty X passes them.
+  """
+  body = [w for w in words[1:] if w not in {"]", "]]", "!"}]
+  if len(body) == 1:
+    return var_names(body[0])
+  if len(body) == 2 and "!=" in body:  # noqa: PLR2004 - `[ "$X" != "" ]`, the "" dropped
+    return var_names("".join(body))
+  return {
+    name
+    for n, word in enumerate(body[:-1])
+    if word in UNARY_TESTS
+    for name in var_names(body[n + 1])
   }
+
+
+def exits_ahead(
+  commands: list[tuple[list[str], str]], start: int, end_word: str
+) -> bool:
+  """Whether the `{ ...; }` group or `then ... fi` body from `start` exits."""
+  depth = 0
+  for raw, _ in commands[start:]:
+    words = [w for w in raw if w not in {"{", "then", "("}]
+    if words[:1] and words[0] in {"exit", "return"}:
+      return True
+    depth += sum(1 for w in raw if w == "if") if end_word == "fi" else 0
+    closes = sum(1 for w in raw if w in {end_word, "else", "elif"})
+    if closes > depth:
+      return False
+    depth -= closes
+  return False
+
+
+def track_test(shell: Shell, words: list[str], following: str, *, exits: bool) -> None:
+  """`[ -n "$X" ] && rm ...`, `[ -z "$X" ] && exit`: X is non-empty after."""
+  names = tested_names(words)
   negated = "!" in words or "-z" in words
-  exits = bool(next_words) and next_words[0] in {"exit", "return"}
   if (negated and following == "&&" and exits) or (
     not negated and following == "||" and exits
   ):
@@ -622,7 +693,7 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
         name, value = word.split("=", 1)
         shell.env[name] = shell.expand(value)
     return True
-  if first == "for" and len(words) > 1:
+  if first in {"for", "select"} and len(words) > 1:
     shell.env[words[1]] = GUARDED
   elif first == "read":
     for word in words[1:]:
@@ -724,11 +795,12 @@ def judge_words(words: list[str], shell: Shell, ctx: Scan) -> str | None:  # noq
     return None
   if name in SHELLS:
     script = shell_script(words, ctx)
-    return inspect(script, shell.cwd) if script else None
+    return inspect(script, shell.cwd, shell.known()) if script else None
   if name == "eval":
-    return inspect(" ".join(words[1:]), shell.cwd)
+    return inspect(" ".join(words[1:]), shell.cwd, shell.known())
   if name == "trap" and len(words) > 1:
-    return inspect(words[1], shell.cwd)
+    script = words[2] if words[1] == "--" and len(words) > 2 else words[1]  # noqa: PLR2004
+    return inspect(script, shell.cwd, shell.known())
   if name == "gio" and words[1:2] == ["trash"]:
     verb, targets = "trash", words[2:]
   elif name in DELETERS:
@@ -743,12 +815,14 @@ def judge_words(words: list[str], shell: Shell, ctx: Scan) -> str | None:  # noq
   return None
 
 
-def inspect(command: str, cwd: Path | None) -> str | None:  # noqa: C901
-  shell = Shell(cwd)
+def inspect(  # noqa: C901, PLR0912
+  command: str, cwd: Path | None, env: dict[str, str] | None = None
+) -> str | None:
+  shell = Shell(cwd) if env is None else Shell(cwd, dict(env))
   ctx = Scan()
   commands = split_commands(command, ctx)
   for sub in ctx.subs:  # `x=$(rm -rf "$D"/*)` still runs the delete
-    reason = inspect(sub, cwd)
+    reason = inspect(sub, cwd, env)
     if reason:
       return reason
   for n, (raw, sep) in enumerate(commands):
@@ -759,12 +833,16 @@ def inspect(command: str, cwd: Path | None) -> str | None:  # noqa: C901
     is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
     if is_test:
       following = commands[n + 1][0] if n + 1 < len(commands) else []
-      following = [w for w in following if w not in {"{", "("}]
-      track_test(words, shell, sep, unwrap(following))
-      if part.starts_if and "!" not in words and "-z" not in words:
-        shell.if_guards |= {
-          m.group(1) for w in words for m in re.finditer(r"\$\{?([A-Za-z_]\w*)", w)
-        }
+      exits = following[:1] in (["exit"], ["return"]) or (
+        following[:1] == ["{"] and exits_ahead(commands, n + 1, "}")
+      )
+      negated = "!" in words or "-z" in words
+      if part.starts_if and negated and exits_ahead(commands, n + 1, "fi"):
+        for name in tested_names(words):
+          shell.env[name] = GUARDED
+      track_test(shell, words, sep, exits=exits)
+      if part.starts_if and not negated:
+        shell.if_guards |= tested_names(words)
     elif words:
       reason = judge_words(words, shell, ctx)
       if reason:

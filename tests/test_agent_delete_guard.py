@@ -99,6 +99,14 @@ class DeleteGuardTests(unittest.TestCase):
       ("function foo { rm -rf ~; }", REPOSITORY),
       ("case $x in (a) rm -rf ~ ;; esac", REPOSITORY),
       ("coproc rm -rf ~", REPOSITORY),
+      ('[ "$UNSET_DIR" != "/" ] && rm -rf "$UNSET_DIR"/*', REPOSITORY),
+      ('[ "$A" = "$B" ] && rm -rf "$A"/*', REPOSITORY),
+      ("rm -rf 2>/dev/null ~", REPOSITORY),
+      ("2>/dev/null rm -rf ~", REPOSITORY),
+      ("trap -- 'rm -rf ~' EXIT", REPOSITORY),
+      ("sudo --user root rm -rf ~", REPOSITORY),
+      ("flock /tmp/l rm -rf ~", REPOSITORY),
+      ("npx rimraf ~", REPOSITORY),
     ):
       with self.subTest(command=command):
         self.assertIn("Blocked:", decide(command, cwd))
@@ -169,6 +177,21 @@ class DeleteGuardTests(unittest.TestCase):
       'readonly DIR=build; rm -rf "$DIR"/*',
       "echo $'it\\'s'; rm -rf build",
       "cat <<'EOF 2'\nrm -rf /\nEOF 2",
+      (
+        'if [ -z "$UNSET_DIR" ]; then\n  echo "DIR required" >&2\n  exit 1\nfi\n'
+        'rm -rf "$UNSET_DIR"/*'
+      ),
+      (
+        '[ -z "$UNSET_DIR" ] && { echo "DIR required" >&2; exit 1; }\n'
+        'rm -rf "$UNSET_DIR"/*'
+      ),
+      '[ -n "$UNSET_DIR" ] || { echo "no DIR"; exit 1; }\nrm -rf "$UNSET_DIR"/*',
+      "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"/*' EXIT",
+      'DIR=build; bash -c "rm -rf $DIR/*"',
+      "export DIR=build; bash -c 'rm -rf \"$DIR\"/*'",
+      "rm -rf ./~",
+      'if [ "$UNSET_DIR" != "" ]; then rm -rf "$UNSET_DIR"/*; fi',
+      'select d in a b; do rm -rf "$d"/*; break; done',
     ):
       with self.subTest(command=command):
         self.assertEqual(decide(command), "")
