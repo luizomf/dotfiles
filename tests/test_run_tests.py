@@ -81,6 +81,15 @@ class RunTestsTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     self.assertTrue((self.root / "ran-foo").exists())
 
+  def test_top_level_files_select_tests_by_name_only(self) -> None:
+    self.write("tests/test_install_platform.py", PASSING_PY.format(name="install"))
+    self.write("tests/test_sync.py", '# ROOT / "install.sh"\n' + FAILING_PY)
+
+    result = self.run_tests("install.sh")
+
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertTrue((self.root / "ran-install").exists())
+
   def test_each_kind_of_failure_fails_the_run(self) -> None:
     self.write("tests/test_py.py", "# scripts/tool\n" + FAILING_PY)
     self.write("tests/test_sh.sh", "# scripts/tool\nexit 3\n")

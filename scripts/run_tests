@@ -8,8 +8,10 @@
 #
 # A test covers a path when it is that test or names the path in its text, as
 # "scripts/foo" or split like "scripts" / "foo". Paths under nvim/ select the
-# Neovim tests. Python tests run with python3 -m unittest, shell tests with
-# bash, Lua tests with headless nvim (skipped when nvim is missing).
+# Neovim tests. A top-level file (install.sh) selects tests/test_install*: its
+# bare name also shows up in unrelated fixtures. Python tests run with
+# python3 -m unittest, shell tests with bash, Lua tests with headless nvim
+# (skipped when nvim is missing).
 # tests/test_cred.sh writes to the host's real secret store, so it runs only in
 # a full run or when named.
 
@@ -48,6 +50,13 @@ covering_tests() {
       done
       return 0
       ;;
+    */*) ;;
+    *)
+      for test_file in "tests/test_${path%%.*}"[._]*; do
+        [[ -f "$test_file" ]] && printf '%s\n' "$test_file"
+      done
+      return 0
+      ;;
   esac
   pattern="$(path_pattern "$path")"
   while IFS= read -r test_file; do
@@ -59,6 +68,11 @@ covering_tests() {
     fi
   done < <(all_tests)
 }
+
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
+  sed -n '3,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+  exit 0
+fi
 
 selected=()
 if (($# == 0)); then
