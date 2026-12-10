@@ -103,6 +103,15 @@ updating the script: a running worker keeps its old functions. Do not use
 `pkill -f keepwarm`. The log is `~/dotfiles/scripts/keepwarm.log` on that
 machine.
 
+Failures go to the log at once, and to the local inbox only after a hold-down: a
+target posts a high alert when a ping still fails 90 minutes after its first
+failure (`KEEPWARM_HOLD_SEC`, default 5400). Rounds are hourly, so in practice
+that is the third failed round, about 2 hours in. Each ping calls the real
+agent, so one failed call is often transient. A failure that heals inside the
+hold posts nothing. The next good ping closes a posted alert with a low note.
+State per target in `~/.cache/keepwarm/`: `since-<target>` (first failure) and
+`failing-<target>` (posted alert id).
+
 ## Capabilities and limits
 
 Ollama's advertised capabilities (`/api/show`) and native context are not the

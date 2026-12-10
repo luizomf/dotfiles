@@ -23,6 +23,11 @@ INITIAL_DELAY=10     # Seconds before the first ping
 # Local inbox (best effort): failures are posted as alerts, in addition to the
 # log. Set KEEPWARM_INBOX to another URL, or to "" or "none" to disable.
 INBOX_URL="${KEEPWARM_INBOX-http://127.0.0.1:3788}"
+# Hold down before the high alert: most failures heal by the next hourly round
+# (61 alerts in a week, 2026-12, each gone within ~1 h). Post only when a ping
+# still fails this long after the target's first failure; rounds are hourly, so
+# in practice that's the third failed round, ~2 h in. Healed blips post nothing.
+HOLD_SEC="${KEEPWARM_HOLD_SEC:-5400}"
 
 hosts=(m132 m4128 fedoraair)
 daily_driver=m132
@@ -67,17 +72,28 @@ maybe_sleep() {
 
 inbox_enabled() { [[ -n "$INBOX_URL" && "$INBOX_URL" != none ]]; }
 
-# Alert once per failing target (dedupe_key makes repeats count up); when the
-# target works again, note the recovery and close the alert.
+# Alert per failing target once it has failed for HOLD_SEC (dedupe_key makes
+# repeats count up); when the target works again, close the alert with a note.
+# State: since-<target> holds the first failure's epoch, failing-<target> the
+# posted alert's id.
 inbox_ping_failed() {
-  local label="$1" rc="$2" err="$3" marker response id
+  local label="$1" rc="$2" err="$3" marker since first response id
   inbox_enabled || return 0
   mkdir -p "$state_dir"
   marker="$state_dir/failing-${label//\//_}"
+  since="$state_dir/since-${label//\//_}"
+  if ! read -r first 2>/dev/null < "$since"; then
+    date +%s > "$since"
+    log "inbox: $label failed, holding the alert for $((HOLD_SEC / 60)) min"
+    return 0
+  fi
+  if [[ ! -f "$marker" ]] && (( $(date +%s) - first < HOLD_SEC )); then
+    return 0
+  fi
   # shellcheck disable=SC2016 # Python source, not shell.
   response="$(python3 -c '
 import json, os, re, socket, sys
-label, rc, err, host = sys.argv[1:5]
+label, rc, err, host, mins = sys.argv[1:6]
 # Mask obvious secrets: this inbox has no auth.
 err = re.sub(
     r"(?i)(\bbearer\s+|\b\w*(?:token|password|passwd|secret|api[_-]?key)[\"\x27]?\s*[=:]\s*[\"\x27]?)"
@@ -87,11 +103,12 @@ print(json.dumps({
     "author": "keepwarm-" + host, "host": host, "project": "keepwarm",
     "category": "alert", "priority": "high", "tags": ["keepwarm", "login"],
     "title": "keepwarm: ping falhou em " + label,
-    "body": "O ping horario falhou (rc=%s). Pode ser login expirado ou "
-            "host fora do ar.\n\n```\n%s\n```" % (rc, err[:500]),
+    "body": "O ping horario falha ha %s min (rc=%s). Pode ser login expirado "
+            "ou host fora do ar.\n\n```\n%s\n```" % (mins, rc, err[:500]),
     "context": {"target": label, "rc": int(rc)},
     "dedupe_key": "keepwarm-" + label,
-}))' "$label" "$rc" "$err" "$(hostname -s | tr '[:upper:]' '[:lower:]')" |
+}))' "$label" "$rc" "$err" "$(hostname -s | tr '[:upper:]' '[:lower:]')" \
+    "$(( ($(date +%s) - first) / 60 ))" |
     curl -fsS --max-time 5 --noproxy '*' -H 'Content-Type: application/json' \
       --data-binary @- "${INBOX_URL%/}/api/messages" 2>&1)" \
     || { log "inbox: alert for $label failed"; return 0; }
@@ -104,6 +121,7 @@ inbox_ping_ok() {
   local label="$1" marker id
   inbox_enabled || return 0
   marker="$state_dir/failing-${label//\//_}"
+  rm -f "$state_dir/since-${label//\//_}"
   [[ -f "$marker" ]] || return 0
   read -r id < "$marker"
   rm -f "$marker"

@@ -8,10 +8,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
 from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -65,6 +67,7 @@ class KeepwarmTests(unittest.TestCase):
                 **os.environ,
                 "HOME": str(home),
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "KEEPWARM_INBOX": "none",
                 "FAIL_HOST": failed_host,
               },
               stdin=subprocess.DEVNULL,
@@ -110,6 +113,82 @@ class KeepwarmTests(unittest.TestCase):
             "5 successful, 3 failed" if failed_host else "8 successful, 0 failed",
             stdout,
           )
+
+  def test_inbox_alert_waits_for_the_hold_down(self):
+    posts: list[str] = []
+
+    class Inbox(BaseHTTPRequestHandler):
+      def record(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        posts.append(
+          f"{self.command} done"
+          if "done" in body
+          else f"{self.command} {body['category']}:{body['priority']}"
+        )
+        self.send_response(201)
+        self.end_headers()
+        self.wfile.write(b'{"id": 7}')
+
+      do_POST = do_PATCH = record  # noqa: N815 (http.server handler names)
+
+      def log_message(self, format: str, *args: object) -> None:  # noqa: A002, ARG002 (silences the fake)
+        return None
+
+    server = HTTPServer(("127.0.0.1", 0), Inbox)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    self.addCleanup(server.shutdown)
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      home = root / "home"
+      (home / "dotfiles/scripts").mkdir(parents=True)
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      ssh = bin_dir / "ssh"
+      ssh.write_text(
+        "#!/bin/sh\ncat >/dev/null\n"
+        'case "$*" in *" $FAIL_HOST "*) echo "login expired" >&2; exit 1;; esac\n'
+        "echo Oi\n",
+        encoding="utf-8",
+      )
+      ssh.chmod(0o755)
+      state = home / ".cache/keepwarm"
+
+      def once(fail_host: str) -> list[str]:
+        posts.clear()
+        # Safe: fixture-only ssh on PATH; the inbox is the local fake.
+        subprocess.run(  # noqa: S603
+          ["/bin/bash", str(REPOSITORY / "scripts/keepwarm"), "--once"],
+          env={
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "FAIL_HOST": fail_host or "no-such-host",
+            "KEEPWARM_INBOX": f"http://127.0.0.1:{server.server_port}",
+          },
+          stdin=subprocess.DEVNULL,
+          capture_output=True,
+          timeout=20,
+          check=False,
+        )
+        return sorted(posts)
+
+      def age_holds(minutes: int) -> None:
+        for since in state.glob("since-*"):
+          since.write_text(f"{int(time.time()) - minutes * 60}\n")
+
+      # m4128 has three targets: host Claude, Sannux Claude, Sannux agy.
+      self.assertEqual(once("m4128"), [], "a first failure only starts the hold")
+      self.assertEqual(len(list(state.glob("since-m4128_*"))), 3)
+      self.assertEqual(once(""), [], "a blip healed inside the hold posts nothing")
+      self.assertEqual(list(state.glob("since-*")), [])
+
+      once("m4128")
+      age_holds(60)
+      self.assertEqual(once("m4128"), [], "the next hourly round is still held")
+      age_holds(91)
+      self.assertEqual(once("m4128"), ["POST alert:high"] * 3)
+      self.assertEqual(once(""), ["PATCH done"] * 3 + ["POST note:low"] * 3)
+      self.assertEqual(list(state.glob("*-m4128_*")), [])
 
   def prepare_replacement_fixture(self, root: Path) -> tuple[Path, Path]:
     bin_dir = root / "bin"
@@ -182,6 +261,7 @@ class KeepwarmTests(unittest.TestCase):
             **os.environ,
             "HOME": str(home),
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "KEEPWARM_INBOX": "none",
           },
           stdin=subprocess.DEVNULL,
           stdout=subprocess.DEVNULL,
@@ -204,6 +284,7 @@ class KeepwarmTests(unittest.TestCase):
             **os.environ,
             "HOME": str(home),
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "KEEPWARM_INBOX": "none",
           },
           stdin=subprocess.PIPE,
           stdout=subprocess.DEVNULL,
@@ -257,6 +338,7 @@ class KeepwarmTests(unittest.TestCase):
                 **os.environ,
                 "HOME": str(home),
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "KEEPWARM_INBOX": "none",
               },
               stdin=subprocess.DEVNULL,
               stdout=subprocess.DEVNULL,
@@ -317,6 +399,7 @@ class KeepwarmTests(unittest.TestCase):
               **os.environ,
               "HOME": str(home),
               "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+              "KEEPWARM_INBOX": "none",
               "FIXTURE_WORKER": worker,
             },
             stdin=subprocess.DEVNULL,
