@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+#
+# Smoke test for scripts/cred against the real store of this host: the login
+# Keychain on macOS (one throwaway item, removed at exit), systemd-creds in a
+# temp CRED_DIR on Linux. Skips (exit 0) when the store isn't usable here,
+# e.g. a locked Keychain over SSH. A random canary value must never appear in
+# any output.
+
+set -euo pipefail
+
+ROOT=$(cd "${BASH_SOURCE[0]%/*}/.." && pwd)
+CRED="$ROOT/scripts/cred"
+TEMP=$(mktemp -d)
+NAME="cred-smoke-$$-$RANDOM"
+CANARY="canary$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n')"
+LOG="$TEMP/log"
+
+cleanup() {
+  "$CRED" rm "$NAME" >/dev/null 2>&1 || true
+  rm -rf "$TEMP"
+}
+trap cleanup EXIT
+
+if [[ "$(uname -s)" == Linux ]]; then
+  export CRED_DIR="$TEMP/store"
+  if ! printf x | /usr/bin/systemd-creds --user encrypt --name=probe - "$TEMP/probe" >/dev/null 2>&1; then
+    echo "skip: systemd-creds --user doesn't work here"
+    exit 0
+  fi
+fi
+
+sha() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+# run_ok/run_fails CMD...: run cred, logging all output.
+run_ok() { "$CRED" "$@" >>"$LOG" 2>&1 || fail "cred $1 should succeed"; }
+run_fails() { if "$CRED" "$@" >>"$LOG" 2>&1; then fail "cred $1 should fail"; fi; }
+
+# set, from stdin
+if ! printf '%s\n' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1; then
+  if [[ "$(uname -s)" == Darwin ]]; then
+    echo "skip: can't write the login Keychain here (locked? run from the GUI session)"
+    exit 0
+  fi
+  fail "cred set"
+fi
+grep -qx "$NAME" < <("$CRED" list 2>>"$LOG") || fail "list should show $NAME"
+
+# run: the child gets the value (compared by hash, inside the child)
+want=$(printf '%s' "$CANARY" | sha)
+# shellcheck disable=SC2016 # expanded by the child shell
+got=$("$CRED" run "SMOKE_V=$NAME" -- sh -c 'printf %s "$SMOKE_V" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64' 2>>"$LOG")
+[[ "$got" == "$want" ]] || fail "run should export the stored value"
+# ... and only the child: the caller's environment is unchanged.
+[[ -z "${SMOKE_V:-}" ]] || fail "run leaked into the caller"
+
+# run fails closed: a missing name (alone or next to a good one) starts nothing
+run_fails run "SMOKE_V=$NAME-missing" -- touch "$TEMP/started"
+run_fails run "SMOKE_V=$NAME,OTHER=$NAME-missing" -- touch "$TEMP/started"
+[[ ! -e "$TEMP/started" ]] || fail "run started the command despite a missing secret"
+run_fails run "SMOKE_V=$NAME" # no -- COMMAND
+run_fails run "bad-var=$NAME" -- true
+
+# refusals never echo a value given in the wrong place
+run_fails set "$NAME" "$CANARY"
+run_fails set "$CANARY$CANARY"   # key-shaped NAME
+run_fails run "V=$CANARY$CANARY" -- true
+run_fails get "$NAME"
+printf '' | "$CRED" set "$NAME-empty" >>"$LOG" 2>&1 && fail "empty value should be refused"
+
+if [[ "$(uname -s)" == Linux ]]; then
+  file="$CRED_DIR/$NAME.cred"
+  [[ "$(stat -c %a "$file")" == 600 ]] || fail "store file should be mode 600"
+  grep -q "^LoadCredentialEncrypted=$NAME:$file\$" < <("$CRED" unit "$NAME") || fail "unit line"
+  # The unit line works in a real transient user service.
+  if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+    # shellcheck disable=SC2016 # expanded by the service's shell
+    got=$(systemd-run --user --quiet --wait --pipe -p "LoadCredentialEncrypted=$NAME:$file" \
+      sh -c 'sha256sum <"$CREDENTIALS_DIRECTORY/'"$NAME"'" | cut -c1-64' 2>>"$LOG")
+    [[ "$got" == "$want" ]] || fail "LoadCredentialEncrypted should yield the stored value"
+  fi
+fi
+
+run_ok rm "$NAME"
+run_fails rm "$NAME"
+if grep -qx "$NAME" < <("$CRED" list 2>>"$LOG"); then fail "rm should remove $NAME"; fi
+
+if grep -qF "$CANARY" "$LOG"; then fail "the value appeared in cred's output"; fi
+echo "ok: cred smoke ($(uname -s))"

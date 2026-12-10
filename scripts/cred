@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+#
+# cred — keep a secret in the OS store and hand it only to the command that
+# needs it. For secrets an HTTPS header proxy can't carry: SMTP passwords,
+# signing keys (S3/R2 SigV4), passwords a service checks itself, tokens a
+# daemon reads from a file. No command prints a value, and none takes one as
+# an argument.
+#
+# Stores:
+#   macOS  the login Keychain, generic password, account $USER, service NAME
+#          (the same items `security find-generic-password -a "$USER" -s NAME`
+#          reads), through /usr/bin/security.
+#   Linux  one file per secret, $CRED_DIR/NAME.cred (default
+#          ${XDG_CONFIG_HOME:-~/.config}/cred), encrypted by systemd-creds
+#          (systemd 256+) with the host key for this user, under the
+#          credential name NAME. Only this user on this host can decrypt it,
+#          without a password; a copy on another host is useless.
+#
+# Values go through pipes and builtins only: never argv, never a temp file in
+# plaintext. Trailing newlines are dropped.
+
+set -euo pipefail
+umask 077
+
+prog=cred
+
+usage() {
+  cat <<'EOF'
+cred: keep a secret in the OS store; hand it only to the command that needs it.
+
+usage:
+  cred set NAME              store NAME; the value comes from stdin, or a
+                             no-echo prompt on a terminal. Replaces NAME.
+  cred run SPEC[,SPEC...] -- COMMAND [ARGS...]
+                             run COMMAND with each secret exported into its
+                             environment only. SPEC is VAR (stored as VAR) or
+                             VAR=NAME (stored as NAME, exported as VAR).
+                             Fails, without starting COMMAND, if any is
+                             missing or empty.
+  cred list                  stored names, one per line
+  cred rm NAME               delete NAME
+  cred unit NAME...          (Linux) systemd unit lines that load NAME into a
+                             user service: LoadCredentialEncrypted=NAME:FILE;
+                             the service reads it from $CREDENTIALS_DIRECTORY/NAME
+                             (%d/NAME in unit lines)
+
+examples:
+  printf '%s' "$value" | cred set SMTP_PASSWORD
+  cred run SMTP_PASSWORD -- ./send-report
+  cred run AWS_SECRET_ACCESS_KEY=r2-secret,AWS_ACCESS_KEY_ID=r2-key-id -- rclone ls r2:
+  ExecStart=/path/to/cred run DB_PASSWORD -- /usr/bin/myservice   (a unit needs
+                                                             cred's full path)
+
+NAME: letters, digits, '.', '_', '-'; up to 64; starts with a letter, digit
+or '_'. Store: macOS login Keychain (account $USER, service NAME); Linux
+systemd-creds files in ${CRED_DIR:-~/.config/cred}.
+
+Header API keys (Authorization, X-Api-Key) belong in secret-proxy, which
+keeps them out of every process; cred refuses names secret-proxy manages.
+EOF
+}
+
+die() { # die STATUS MESSAGE...: print to stderr and exit
+  local status=$1
+  shift
+  printf '%s: %s\n' "$prog" "$*" >&2
+  exit "$status"
+}
+
+is_macos() { [[ "$(uname -s)" == Darwin ]]; }
+
+# check_name NAME: a store name, not a value. Never echoes a rejected name:
+# a pasted value may land here.
+check_name() {
+  local name=$1
+  if [[ ! "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$ ]]; then
+    die 2 "invalid NAME (not shown): use letters, digits, '.', '_', '-', up to 64, starting with a letter, digit or '_'"
+  fi
+  # A run of 20+ letters and digits mixing both looks like a key, not a name.
+  local run
+  for run in ${name//[._-]/ }; do
+    if ((${#run} >= 20)) && [[ "$run" =~ [0-9] && "$run" =~ [A-Za-z] ]]; then
+      die 2 "that NAME looks like a secret value (not shown). A value never goes in arguments: pipe it, as in printf '%s' \"\$value\" | cred set NAME"
+    fi
+  done
+}
+
+proxy_config() {
+  if is_macos; then
+    printf '%s\n' "$HOME/Library/Application Support/secret-proxy/config.json"
+  else
+    printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/secret-proxy/config.json"
+  fi
+}
+
+# refuse_proxy_name NAME: secret-proxy keys reach tools as placeholders and
+# get swapped on the wire; exporting the real one would undo that.
+refuse_proxy_name() {
+  local name=$1 config
+  config=$(proxy_config)
+  [[ -r "$config" ]] || return 0
+  if grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"${name//./\\.}\"" "$config"; then
+    die 1 "$name is a secret-proxy key: tools get its placeholder and the proxy swaps the real value into the request header. Use the placeholder (secret-proxy check $name; secret-proxy set $name to change it). cred is for what the proxy can't carry."
+  fi
+}
+
+# ---- macOS: login Keychain -------------------------------------------------
+
+security=/usr/bin/security
+security_not_found=44 # errSecItemNotFound
+
+kc_locked_hint="can't read the login Keychain (locked? Over SSH it usually is): run this in the Mac's GUI session, or unlock it first with: security unlock-keychain"
+
+kc_get() { # value to stdout (callers capture it); 1 not stored, 3 store error
+  local status=0
+  "$security" find-generic-password -a "$USER" -s "$1" -w 2>/dev/null || status=$?
+  case $status in
+    0) ;;
+    "$security_not_found") return 1 ;;
+    *) return 3 ;;
+  esac
+}
+
+kc_set() {
+  local name=$1 value=$2 got
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+    die 1 "the Keychain backend takes one-line values; store a multi-line value (a PEM, a JSON key) base64-encoded, and decode it in the command"
+  fi
+  # NAME is already checked (no quotes or backslashes); escape the rest.
+  local q_user=${USER//\\/\\\\} q_value=${value//\\/\\\\}
+  q_user=${q_user//\"/\\\"}
+  q_value=${q_value//\"/\\\"}
+  # `security -i` reads the command from stdin, so the value never shows in a
+  # process listing. Its output is dropped: on a parse error it echoes the line.
+  printf 'add-generic-password -U -a "%s" -s "%s" -w "%s"\n' "$q_user" "$name" "$q_value" |
+    "$security" -i >/dev/null 2>&1 || true
+  # security -i exits 0 even when the command fails: read it back.
+  got=$(kc_get "$name") || die 1 "$kc_locked_hint"
+  [[ "$got" == "$value" ]] || die 1 "the Keychain item $name doesn't read back as stored; check it in Keychain Access (an item owned by another app may refuse updates: delete it there, then cred set $name again)"
+}
+
+kc_rm() {
+  local status=0
+  "$security" delete-generic-password -a "$USER" -s "$1" >/dev/null 2>&1 || status=$?
+  case $status in
+    0) ;;
+    "$security_not_found") die 1 "$1 is not stored (cred list shows what is)" ;;
+    *) die 1 "$kc_locked_hint" ;;
+  esac
+}
+
+kc_list() {
+  # Attributes only: dump-keychain without -d prints no secret data.
+  "$security" dump-keychain 2>/dev/null | awk -v user="$USER" '
+    function flush() { if (cls == "genp" && acct == user && svce != "") print svce }
+    /^keychain: / { flush(); cls = ""; acct = ""; svce = "" }
+    /^class: / { cls = $2; gsub(/"/, "", cls) }
+    /"acct"<blob>="/ { acct = $0; sub(/.*"acct"<blob>="/, "", acct); sub(/"$/, "", acct) }
+    /"svce"<blob>="/ { svce = $0; sub(/.*"svce"<blob>="/, "", svce); sub(/"$/, "", svce) }
+    END { flush() }
+  ' | sort -u
+}
+
+# ---- Linux: systemd-creds --------------------------------------------------
+
+systemd_creds=/usr/bin/systemd-creds
+cred_dir=${CRED_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/cred}
+
+need_systemd_creds() {
+  [[ -x "$systemd_creds" ]] || die 1 "$systemd_creds not found: the Linux store needs systemd 256+ (systemd-creds --user)"
+}
+
+sd_file() { printf '%s/%s.cred\n' "$cred_dir" "$1"; }
+
+sd_get() { # value to stdout; 1 not stored, 3 decrypt error (stderr says why)
+  local file
+  file=$(sd_file "$1")
+  [[ -e "$file" ]] || return 1
+  "$systemd_creds" --user decrypt --name="$1" "$file" - || return 3
+}
+
+sd_set() {
+  local name=$1 value=$2 tmp got
+  need_systemd_creds
+  mkdir -p "$cred_dir"
+  tmp=$(mktemp "$cred_dir/.tmp.XXXXXX")
+  # The temp file only ever holds ciphertext.
+  if ! printf '%s' "$value" | "$systemd_creds" --user encrypt --name="$name" - "$tmp"; then
+    rm -f "$tmp"
+    die 1 "systemd-creds couldn't encrypt $name (message above); nothing stored"
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$(sd_file "$name")"
+  got=$(sd_get "$name") || die 1 "$name was stored but doesn't decrypt (message above)"
+  [[ "$got" == "$value" ]] || die 1 "$name doesn't read back as stored"
+}
+
+sd_rm() {
+  local file
+  file=$(sd_file "$1")
+  [[ -e "$file" ]] || die 1 "$1 is not stored (cred list shows what is)"
+  rm -f "$file" # ciphertext, bound to this host and user: nothing to keep
+}
+
+sd_list() {
+  local file name
+  for file in "$cred_dir"/*.cred; do
+    [[ -e "$file" ]] || continue
+    name=${file##*/}
+    printf '%s\n' "${name%.cred}"
+  done
+}
+
+# ---- commands --------------------------------------------------------------
+
+# get NAME: value to stdout, for capture by run only.
+get() {
+  local status=0
+  if is_macos; then kc_get "$1" || status=$?; else
+    need_systemd_creds
+    sd_get "$1" || status=$?
+  fi
+  case $status in
+    0) ;;
+    1) die 1 "$1 is not stored. Store it with: cred set $1 (value on stdin or at the prompt)" ;;
+    *) if is_macos; then die 1 "$kc_locked_hint"; else
+      die 1 "can't decrypt $(sd_file "$1") (message above): it was made for another user or host, or renamed from another NAME; store it again with: cred set $1"
+    fi ;;
+  esac
+}
+
+cmd_set() {
+  (($# == 1)) || die 2 "usage: cred set NAME. The value comes from stdin or the prompt, never an argument (arguments land in shell history and ps)."
+  local name=$1 value again
+  check_name "$name"
+  refuse_proxy_name "$name"
+  if [[ -t 0 ]]; then
+    IFS= read -r -s -p "Value for $name (not shown): " value
+    printf '\n' >&2
+    IFS= read -r -s -p "Again: " again
+    printf '\n' >&2
+    [[ "$value" == "$again" ]] || die 1 "the two entries differ; nothing stored"
+  else
+    value=$(cat)
+  fi
+  [[ -n "$value" ]] || die 1 "empty value; nothing stored (pipe the value in, or type it at the prompt)"
+  if is_macos; then kc_set "$name" "$value"; else sd_set "$name" "$value"; fi
+  printf '%s: stored %s\n' "$prog" "$name" >&2
+}
+
+cmd_run() {
+  local -a specs=()
+  while (($#)) && [[ "$1" != -- ]]; do
+    specs+=("$1")
+    shift
+  done
+  if ((${#specs[@]} == 0)) || (($# < 2)); then
+    die 2 "usage: cred run VAR[=NAME][,VAR[=NAME]...] -- COMMAND [ARGS...] (the -- and a command are required)"
+  fi
+  shift # the --
+  local -a vars=() names=() list
+  local spec item var name
+  for spec in "${specs[@]}"; do
+    IFS=, read -r -a list <<<"$spec" # names only, no value here
+    ((${#list[@]})) || continue
+    for item in "${list[@]}"; do
+      [[ -n "$item" ]] || continue
+      var=${item%%=*}
+      name=${item#*=}
+      [[ "$var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die 2 "invalid variable in SPEC (not shown): use VAR or VAR=NAME, where VAR is a shell variable name, as in cred run SMTP_PASS=smtp-password -- cmd"
+      check_name "$name"
+      refuse_proxy_name "$name"
+      vars+=("$var")
+      names+=("$name")
+    done
+  done
+  ((${#vars[@]})) || die 2 "no secret named; usage: cred run VAR[=NAME] -- COMMAND"
+  # Read every value before starting anything: one missing secret means the
+  # command doesn't run, rather than running on a fallback.
+  local -a values=()
+  local i value
+  for i in "${!vars[@]}"; do
+    value=$(get "${names[$i]}") || exit 1
+    [[ -n "$value" ]] || die 1 "${names[$i]} is empty; store it again with: cred set ${names[$i]}"
+    values+=("$value")
+  done
+  for i in "${!vars[@]}"; do
+    export "${vars[$i]}=${values[$i]}"
+  done
+  exec "$@"
+}
+
+cmd_list() {
+  (($# == 0)) || die 2 "usage: cred list"
+  if is_macos; then kc_list; else sd_list; fi
+}
+
+cmd_rm() {
+  (($# == 1)) || die 2 "usage: cred rm NAME"
+  check_name "$1"
+  if is_macos; then kc_rm "$1"; else sd_rm "$1"; fi
+  printf '%s: removed %s\n' "$prog" "$1" >&2
+}
+
+cmd_unit() {
+  (($#)) || die 2 "usage: cred unit NAME..."
+  is_macos && die 1 "cred unit is for systemd (Linux). On macOS a LaunchAgent runs: cred run VAR=NAME -- COMMAND (from the GUI session, where the Keychain is unlocked)"
+  local name file
+  for name in "$@"; do
+    check_name "$name"
+    file=$(sd_file "$name")
+    [[ -e "$file" ]] || die 1 "$name is not stored. Store it with: cred set $name"
+    printf 'LoadCredentialEncrypted=%s:%s\n' "$name" "$file"
+  done
+  # shellcheck disable=SC2016 # a literal for the reader, not an expansion
+  printf '# the service reads each from $CREDENTIALS_DIRECTORY/NAME (%%d/NAME in unit lines)\n'
+}
+
+main() {
+  (($#)) || {
+    usage >&2
+    exit 2
+  }
+  local cmd=$1
+  shift
+  case $cmd in
+    set) cmd_set "$@" ;;
+    run) cmd_run "$@" ;;
+    list | ls) cmd_list "$@" ;;
+    rm | remove | delete) cmd_rm "$@" ;;
+    unit) cmd_unit "$@" ;;
+    -h | --help | help) usage ;;
+    get | show | print | cat)
+      die 2 "cred never prints a value. Hand it to the command that needs it: cred run VAR=NAME -- COMMAND. To compare, hash inside the command: cred run V=NAME -- sh -c 'printf %s \"\$V\" | sha256sum | cut -c1-8'"
+      ;;
+    *) die 2 "unknown command (not shown); see: cred --help" ;;
+  esac
+}
+
+main "$@"
