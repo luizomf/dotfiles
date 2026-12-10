@@ -152,10 +152,25 @@ class CleanupTests(unittest.TestCase):
       cleanup.clean(self.home, apply=True)
     self.assertTrue(self.run_dir.exists())
 
-  def test_apply_requires_operator_confirmation(self):
+  def test_cli_previews_by_default_and_deletes_only_with_apply(self):
+    for argv, expected in (
+      ([], False),
+      (["--apply"], True),
+      (["--apply", "--idle-confirmed"], True),
+    ):
+      with (
+        self.subTest(argv=argv),
+        patch.object(sys, "argv", ["clear_sannux_transients", *argv]),
+        patch.object(cleanup, "clean", return_value=([], [])) as clean,
+        patch("builtins.print"),
+      ):
+        cleanup.main()
+        clean.assert_called_once_with(Path.home(), expected)
+
+  def test_cli_rejects_unknown_flags(self):
     # Safe: invoke the fixed repository script with a fixture-only HOME.
     result = subprocess.run(  # noqa: S603
-      [sys.executable, str(ROOT / "scripts/clear_sannux_transients"), "--apply"],
+      [sys.executable, str(ROOT / "scripts/clear_sannux_transients"), "--force"],
       env={**os.environ, "HOME": str(self.home)},
       capture_output=True,
       check=False,

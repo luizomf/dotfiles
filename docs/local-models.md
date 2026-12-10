@@ -43,9 +43,6 @@ overrides before editing.
 | `~/.ollama/config.json` → `integrations`                                    | Model selections for `ollama launch` integrations                                   | Separate from catalog generation and shell defaults                                                                    |
 | `$PROJECTS_DIR/sannux/templates/pi/.env` → `AGENT_HOME_PATH`                | Actual persistent Pi home                                                           | Default: `~/sannux-data/agent-homes/pi`; inspect the configured override without dumping secrets                       |
 | `$AGENT_HOME_PATH/.pi/agent/models.json` and `settings.json`                | Sannux Pi catalog and defaults                                                      | `sannux_ephemeral pi` copies the persistent home into a private per-run home; editing host Pi alone does not update it |
-| `$PROJECTS_DIR/sannux/templates/codex-ollama/.env`                          | Codex home and `CODEX_MODEL_CATALOG_HOST_PATH`                                      | Compose mounts the host catalog at `CODEX_MODEL_CATALOG_PATH`, normally `/opt/sannux/model_catalog.json`               |
-| Codex-Ollama persistent home → `.codex/config.toml`                         | Container Codex root/profile model selections                                       | Default home: `~/sannux-data/agent-homes/codex-ollama`; ephemeral launches copy this config                            |
-| `$PROJECTS_DIR/sannux/templates/claude-ollama/.env` → `ANTHROPIC_MODEL`     | Claude/Ollama selection                                                             | Separate explicit template selection; do not assume it follows `LOCAL_MODEL`                                           |
 | Active Omnews SQLite `app_settings.runtime_config` → `ai.external_runners`  | Executable, literal model argv, timeout, tool-access declaration                    | Edit through Settings; summarization, curation, and briefing each select literal runner chains                         |
 | `~/.config/omnews/config.toml`                                              | Legacy Omnews import                                                                | Not the current Settings authority; editing it does not update the active database                                     |
 | Daily Paper `runners/run-pi-ephemeral.sh`                                   | Daily mounts/environment, then `sannux_ephemeral pi`                                | Forwards argv; uses the same persistent Pi catalog, not an independent image-baked catalog                             |
@@ -54,8 +51,9 @@ overrides before editing.
 `models.json` is not baked into the Pi image: new ephemeral runs copy the
 persistent home, so a catalog update needs no image rebuild or resource refresh.
 [`sannux_ephemeral --refresh-pi-resources`](../scripts/sannux_ephemeral)
-refreshes extensions, skills, and helpers; it does not touch credentials or
-model catalogs.
+refreshes extensions, skills, helpers, and the home's `AGENTS.md` (a copy of the
+host's global agent instructions); it does not touch credentials or model
+catalogs.
 
 ### Independent Sannux logins
 

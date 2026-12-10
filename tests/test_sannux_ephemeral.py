@@ -65,6 +65,8 @@ class SannuxEphemeralTests(unittest.TestCase):
                         auth = home / ".codex/auth.json"
                         snapshot = auth.read_text() if auth.exists() else None
                         Path(os.environ["AUTH_SNAPSHOT"]).write_text(json.dumps(snapshot))
+                        files = [str(p.relative_to(home)) for p in home.rglob("*")]
+                        Path(os.environ["HOME_LISTING"]).write_text(json.dumps(files))
                 """
       ),
       encoding="utf-8",
@@ -79,6 +81,7 @@ class SannuxEphemeralTests(unittest.TestCase):
       "CURDIR": str(self.workspace),
       "DOCKER_LOG": str(self.docker_log),
       "AUTH_SNAPSHOT": str(self.root / "auth-snapshot.json"),
+      "HOME_LISTING": str(self.root / "home-listing.json"),
       "PATH": f"{self.fake_bin}{os.pathsep}{os.environ['PATH']}",
     }
 
@@ -148,6 +151,37 @@ class SannuxEphemeralTests(unittest.TestCase):
         else:
           self.assertFalse(nested_auth.exists())
 
+  def test_claude_code_and_agy_runs_copy_their_whole_persistent_home(self) -> None:
+    for template in ("claude-code", "agy"):
+      with self.subTest(template=template):
+        home = self.root / "agent-homes" / template
+        (home / ".claude").mkdir(parents=True)
+        (home / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+        (home / ".claude.json").write_text("{}", encoding="utf-8")
+        template_dir = self.sannux / "templates" / template
+        template_dir.mkdir()
+        (template_dir / ".env").write_text(
+          f"AGENT_HOME_PATH={home}\n", encoding="utf-8"
+        )
+
+        result = self.run_script(template, "-p", "hello")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listing = json.loads(
+          (self.root / "home-listing.json").read_text(encoding="utf-8")
+        )
+        self.assertIn(".claude.json", listing)
+        self.assertIn(".claude/settings.json", listing)
+        invocation = self.docker_invocations()[-1]
+        self.assertEqual(invocation[invocation.index("agent") + 1 :], ["-p", "hello"])
+        run_home = next(
+          Path(argument.removesuffix(":/home/agent"))
+          for argument in invocation
+          if argument.endswith(":/home/agent")
+        )
+        self.assertEqual(run_home.parent, Path(f"{home}.ephemeral-runs"))
+        self.assertFalse(run_home.exists())
+
   def test_shell_mode_keeps_ephemeral_mounts_and_replaces_only_entrypoint(
     self,
   ) -> None:
@@ -167,6 +201,32 @@ class SannuxEphemeralTests(unittest.TestCase):
     run_home = Path(home_mount.removesuffix(":/home/agent"))
     self.assertEqual(run_home.parent, Path(f"{self.pi_home}.ephemeral-runs"))
     self.assertFalse(run_home.exists())
+
+  def link_global_agents(self, host_agent: Path) -> None:
+    host_agent.mkdir(parents=True, exist_ok=True)
+    global_agents = self.root / "global-AGENTS.md"
+    global_agents.write_text("# Global instructions\n", encoding="utf-8")
+    (host_agent / "AGENTS.md").symlink_to(global_agents)
+
+  @unittest.skipUnless(shutil.which("rsync"), "rsync is required")
+  def test_refresh_replaces_the_home_agents_file_with_the_global_one(self) -> None:
+    host_agent = self.home / ".pi" / "agent"
+    for resource in ("extensions", "skills"):
+      (host_agent / resource).mkdir(parents=True)
+    stale = self.pi_home / ".pi" / "agent" / "AGENTS.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("# Stale copy\n", encoding="utf-8")
+
+    result = self.run_script("--refresh-pi-resources")
+    self.assertNotEqual(result.returncode, 0)
+    self.assertIn("AGENTS.md", result.stderr)
+    self.assertEqual(stale.read_text(encoding="utf-8"), "# Stale copy\n")
+
+    self.link_global_agents(host_agent)
+    result = self.run_script("--refresh-pi-resources")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertFalse(stale.is_symlink())
+    self.assertEqual(stale.read_text(encoding="utf-8"), "# Global instructions\n")
 
   @unittest.skipUnless(shutil.which("rsync"), "rsync is required")
   def test_refresh_resolves_links_and_excludes_all_host_node_modules(self) -> None:
@@ -193,6 +253,7 @@ class SannuxEphemeralTests(unittest.TestCase):
     )
     (skills / ".omskills-managed-links").write_text("managed\n", encoding="utf-8")
 
+    self.link_global_agents(host_agent)
     linked_source = self.root / "linked-extension.ts"
     linked_source.write_text("export const linked = true;\n", encoding="utf-8")
     (extensions / "linked.ts").symlink_to(linked_source)

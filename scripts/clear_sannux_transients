@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Luiz Otávio Miranda
-"""Remove disposable Sannux ephemeral-run homes during explicit idle maintenance.
+"""Remove disposable Sannux ephemeral-run homes left behind by finished runs.
 
-Without flags it only previews. Deleting needs `--apply --idle-confirmed`, after
-confirming nothing uses these homes. It refuses to run while matching processes
-or containers are active, and skips persistent homes, unexpected entries, and
-symlinked, foreign, mounted, or changed trees. Test: tests/test_idle_cleanup.py
+Without flags it only previews; `--apply` deletes. It refuses to run while a
+launcher, process or container references the agent homes, and skips persistent
+homes, unexpected entries, and symlinked, foreign, mounted, or changed trees.
+The checks are not a lock: a launcher started mid-cleanup can still race it.
+Test: tests/test_idle_cleanup.py
 """
 
 import argparse
@@ -169,17 +170,10 @@ def clean(
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--apply", action="store_true")
-  parser.add_argument(
-    "--idle-confirmed",
-    action="store_true",
-    help="Operator confirms all work and publication continuations are idle",
-  )
+  parser.add_argument("--apply", action="store_true", help="delete; default previews")
+  # Older sweep copies still pass this; it no longer changes anything.
+  parser.add_argument("--idle-confirmed", action="store_true", help=argparse.SUPPRESS)
   args = parser.parse_args()
-  if args.apply and not args.idle_confirmed:
-    parser.error(
-      "--apply requires --idle-confirmed; this command never stops consumers"
-    )
   try:
     entries, preserved = clean(Path.home(), args.apply)
   except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
