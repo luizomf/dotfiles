@@ -46,9 +46,41 @@ class DeleteGuardTests(unittest.TestCase):
       ("trash ~/*", REPOSITORY),
       ("find ~ -delete", REPOSITORY),
       ("rm -rf `pwd`", HOME),
+      ("rm -rf ~ # don't", REPOSITORY),
+      ('# TODO: user\'s dir\nrm -rf "$UNSET_DIR"/*', REPOSITORY),
+      ("(cd x && rm -rf /)", REPOSITORY),
+      ("(echo a; rm -rf ~)", REPOSITORY),
+      ("rm -rf ~>/dev/null", REPOSITORY),
+      ('tr a-z A-Z <<< "hello"\nrm -rf ~', REPOSITORY),
+      ("echo $((1 << n))\nrm -rf ~", REPOSITORY),
+      ("cat <<'END-OF-FILE' > x\nbody\nEND-OF-FILE\nrm -rf ~", REPOSITORY),
+      ("if [ -d x ]; then rm -rf ~; fi", REPOSITORY),
+      ('for d in a b; do rm -rf "$UNSET_DIR"/*; done', REPOSITORY),
+      ("rtk proxy rm -rf /", REPOSITORY),
+      ("sudo -u root rm -rf /usr", REPOSITORY),
+      ("timeout 5 rm -rf ~", REPOSITORY),
+      ('rm -rf "$UNSET_DIR/$UNSET_DIR"/*', REPOSITORY),
+      ("rm -rf //", REPOSITORY),
+      ("bash -lc 'rm -rf ~'", REPOSITORY),
+      ("find ~ -exec rm -rf {} +", REPOSITORY),
+      ("rm -rf ~/*/*", REPOSITORY),
+      ("rm --rec ~", REPOSITORY),
+      ("rm -rf /etc/*", REPOSITORY),
+      ("rm -rf /Volumes/NAS/*", REPOSITORY),
+      ('rm -rf "${UNSET_DIR:-$UNSET_DIR}"/*', REPOSITORY),
+      ("rm -rf $1/*", REPOSITORY),
+      ('x=$(rm -rf "$UNSET_DIR"/*)', REPOSITORY),
+      ("find ~ -type f -delete", REPOSITORY),
+      ("builtin cd ~ && rm -rf *", REPOSITORY),
+      ("rm -rf ~/.[!.]* ~/*", REPOSITORY),
+      ("rm -rf ~/D*", REPOSITORY),
     ):
       with self.subTest(command=command):
         self.assertIn("Blocked:", decide(command, cwd))
+
+  def test_unreadable_deletes_are_blocked(self):
+    self.assertIn("couldn't read", decide("rm -rf 'unterminated"))
+    self.assertEqual(decide("echo 'unterminated"), "")
 
   def test_teaches_the_guarded_form(self):
     reason = decide('rm -rf "$UNSET_DIR"/*')
@@ -71,6 +103,25 @@ class DeleteGuardTests(unittest.TestCase):
       "rm file.txt",
       'cat > run.sh <<EOF\nrm -rf "$D"/*\nEOF',
       "echo 'rm -rf /' > notes.txt",
+      'cd "${UNSET_DIR:?}" && rm -rf *',
+      'cd "$(mktemp -d)" && rm -rf *',
+      'for d in dist build; do\n  rm -rf "$d"/*\ndone',
+      "find ~ -name .DS_Store -delete",
+      "rm -rf build # clean /",
+      "(cd ~ && ls); rm -rf build/*",
+      "result=$( cd / && ls ); rm -rf build/*",
+      'A=1 B=build; rm -rf "$B"/*',
+      'rm -rf "${UNSET_DIR:=build}"/*',
+      ': "${UNSET_DIR:?}"; rm -rf "$UNSET_DIR"/*',
+      '[ -n "$UNSET_DIR" ] && rm -rf "$UNSET_DIR"/*',
+      'set -u; rm -rf "$UNSET_DIR"/*',
+      "rm -rf /tmp/x-*",
+      'cat > run.sh <<\\EOF\nrm -rf "$D"/*\nEOF',
+      "git commit -m \"$(cat <<'EOF'\nIt's done; rm -rf ~ is bad\nEOF\n)\"",
+      "echo rm -rf ~",
+      'tmp=$(mktemp -d); rm -rf "$tmp"/*',
+      'ROOT=$(git rev-parse --show-toplevel); rm -rf "$ROOT"/*.log',
+      "rm -rf ~/*.tmp",
     ):
       with self.subTest(command=command):
         self.assertEqual(decide(command), "")
@@ -79,7 +130,7 @@ class DeleteGuardTests(unittest.TestCase):
     # Safe: runs the guard itself, which only reads the payload.
     result = subprocess.run(  # noqa: S603
       [sys.executable, str(GUARD)],
-      input='{"tool_input": {"file_path": "x"}}',
+      input='{"tool_input": "rm -rf /"}',
       capture_output=True,
       text=True,
       check=True,

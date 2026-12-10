@@ -2,16 +2,18 @@
 # Copyright (c) 2026 Otávio Miranda
 """PreToolUse hook: stop a recursive delete that would hit / or a home.
 
-Wired into Claude Code (and Codex) as a Bash PreToolUse hook. It reads the
-hook JSON on stdin and, when the command would recursively delete (`rm -r`,
-`find -delete`, `trash`) a protected path or the contents of `/`, the home or
-its parent, prints a deny decision whose reason tells the agent what to do
+Wired into Claude Code (and Codex, and Pi through an extension) as a Bash
+PreToolUse hook. It reads the hook JSON on stdin and, when the command would
+recursively delete (`rm -r`, `find -delete`, `trash`) a protected path, or a
+glob directly inside `/`, a home, its parent, a system directory or a mounted
+volume, prints a deny decision whose reason tells the agent what to do
 instead. An anti-accident guard, not a sandbox: it reads the command without
-running it.
+running it, and lets through what it can't tie to a protected path.
 
 An expansion it can't resolve (an unset `$VAR`, a `$(...)`) is assumed empty,
-the case that turns `"$DIR"/*` into `/*`. `${VAR:?}` makes the shell abort on
-an empty value, so it passes.
+the case that turns `"$DIR"/*` into `/*`. `${VAR:?}`, a preceding
+`: "${VAR:?}"`, `[ -n "$VAR" ]` or `set -u` make the shell stop on an empty
+value, so those pass. Loop and `read` variables count as non-empty.
 """
 
 from __future__ import annotations
@@ -24,56 +26,524 @@ import sys
 from pathlib import Path
 from typing import Any, cast
 
-HOME = Path.home().resolve()
-SYSTEM_DIRS = (
-  "/",
-  "/Applications",
-  "/Library",
-  "/System",
-  "/Users",
-  "/Volumes",
-  "/bin",
-  "/boot",
-  "/dev",
-  "/etc",
-  "/home",
-  "/lib",
-  "/mnt",
-  "/opt",
-  "/private",
-  "/root",
-  "/sbin",
-  "/srv",
-  "/tmp",  # noqa: S108 - a path to protect, not a temp file
-  "/usr",
-  "/var",
-)
-PROTECTED = {Path(path) for path in SYSTEM_DIRS} | {HOME, *HOME.parents}
-PROTECTED_CONTENTS = {Path("/"), HOME, HOME.parent}
-SEPARATORS = {";", "&&", "||", "|", "&"}
-ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# ${NAME:?...}, ${NAME?...}, ${NAME:-default}, ${NAME}, $NAME, $(...), `...`
-EXPANSION_RE = re.compile(
-  r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?-])?([^}]*)\}"
-  r"|\$([A-Za-z_][A-Za-z0-9_]*)"
-  r"|\$\{[^}]*\}"
-  r"|\$\([^)]*\)"
-  r"|`[^`]*`"
-)
-HEREDOC_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
-GUARDED = "\0guarded\0"
-WRAPPERS = {
-  "sudo",
-  "doas",
-  "env",
-  "command",
-  "builtin",
-  "noglob",
-  "rtk",
-  "exec",
-  "nice",
-  "time",
+HOMES = {Path.home(), Path.home().resolve()}
+HOME = Path.home()
+MAC = sys.platform == "darwin"
+SYSTEM_DIRS = {
+  Path(path)
+  for path in (
+    "/",
+    "/Applications",
+    "/Library",
+    "/System",
+    "/Users",
+    "/Volumes",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib64",
+    "/media",
+    "/mnt",
+    "/opt",
+    "/private",
+    "/private/etc",
+    "/private/var",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/usr",
+    "/var",
+  )
 }
+# Protected themselves; globs inside them (`/tmp/x-*`) are ordinary cleanup.
+TEMP_DIRS = {Path(path) for path in ("/tmp", "/private/tmp", "/var/tmp")}  # noqa: S108
+MOUNT_ROOTS = {Path(path) for path in ("/Volumes", "/mnt", "/media", "/run/media")}
+PROTECTED = (
+  SYSTEM_DIRS | TEMP_DIRS | {p for home in HOMES for p in (home, *home.parents)}
+)
+GLOB_PROTECTED = PROTECTED - TEMP_DIRS
+SEPARATORS = {";", "&&", "||", "|", "&", ";;", "|&", ";&", ";;&"}
+ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+NAME = r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-]"
+EXPANSION_RE = re.compile(
+  r"\$\{(" + NAME + r")(:?[?=-])((?:[^{}]|\{[^{}]*\})*)\}"  # ${X:?} ${X:-d} ${X:=d}
+  r"|\$\{(" + NAME + r")\}"  # ${X}
+  r"|\$(" + NAME + r")"  # $X $1 $@
+  r"|\$\{[^}]*\}"  # any other ${...}
+)
+HEREDOC_RE = re.compile(r"<<(-?)\s*\\?(['\"]?)([^\s'\"<>;&|()]+)\2")
+GUARDED = "\0guarded\0"  # a value the shell guarantees non-empty, or aborts on
+SUBST = "${__agent_guard_subst__}"  # stands in for $(...) and `...`
+MKTEMP = "${__agent_guard_mktemp__}"  # $(mktemp ...): a fresh path, or set -e stops
+DELETERS = {"rm", "trash", "find"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+SHELL_SCRIPT_ARG = 2  # `bash -c SCRIPT`: the script is argv[2]
+# Commands whose arguments are text or subcommands: `echo rm -rf ~`, `git rm -r`.
+TEXT_COMMANDS = {
+  "echo",
+  "printf",
+  "print",
+  "grep",
+  "egrep",
+  "rg",
+  "man",
+  "which",
+  "type",
+  "git",
+  "gh",
+  "alias",
+}
+KEYWORDS = {
+  "if",
+  "then",
+  "else",
+  "elif",
+  "do",
+  "while",
+  "until",
+  "!",
+  "{",
+  "}",
+  "(",
+  ")",
+}
+FIND_FILTERS = {
+  "-name",
+  "-iname",
+  "-path",
+  "-ipath",
+  "-wholename",
+  "-regex",
+  "-iregex",
+  "-mtime",
+  "-mmin",
+  "-atime",
+  "-ctime",
+  "-newer",
+  "-size",
+  "-empty",
+}
+DELETE_HINT_RE = re.compile(r"(?:^|[\s;&|(`$])(?:rm|trash|find)\b")
+RECURSIVE_HINT_RE = re.compile(r"\s-[a-zA-Z]*[rR]|--rec|-delete|trash")
+
+
+class UnparsableError(Exception):
+  pass
+
+
+# --- reading the command text --------------------------------------------------
+
+
+def skip_heredocs(text: str, i: int, heredocs: list[tuple[str, bool]]) -> int:
+  for delimiter, strip_tabs in heredocs:
+    while i < len(text):
+      end = text.find("\n", i)
+      line = text[i : end if end >= 0 else len(text)]
+      i = end + 1 if end >= 0 else len(text)
+      if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+        break
+  return i
+
+
+def scan(  # noqa: C901, PLR0912, PLR0915
+  text: str, i: int = 0, subs: list[str] | None = None, *, until_paren: bool = False
+) -> tuple[str, int]:
+  """Return (text, end) ready for shlex.
+
+  Comments and here-document bodies go, `$(pwd)` becomes `$PWD`, any other
+  `$(...)` or backquote becomes a placeholder, and newlines outside quotes
+  become `;`. The text of each substitution goes to `subs`, to be judged on
+  its own. With `until_paren`, stop after the `)` that closes a `$(`.
+  """
+  subs = [] if subs is None else subs
+  out: list[str] = []
+  quote = ""
+  arith = 0
+  heredocs: list[tuple[str, bool]] = []
+  n = len(text)
+  while i < n:
+    char = text[i]
+    if quote == "'":
+      out.append(char)
+      quote = "" if char == "'" else quote
+      i += 1
+      continue
+    if char == "\\" and i + 1 < n:
+      if text[i + 1] != "\n":  # a backslash-newline joins lines
+        out.append(text[i : i + 2])
+      i += 2
+      continue
+    if text.startswith("$((", i):
+      arith += 1
+      out.append("$((")
+      i += 3
+      continue
+    if arith and text.startswith("))", i):
+      arith -= 1
+      out.append("))")
+      i += 2
+      continue
+    if text.startswith("$(", i) or char == "`":
+      if char == "`":
+        end = text.find("`", i + 1)
+        if end < 0:
+          raise UnparsableError
+        inner, i = text[i + 1 : end], end + 1
+      else:
+        inner, i = scan(text, i + 2, subs, until_paren=True)
+      subs.append(inner)
+      if inner.strip() in {"pwd", "pwd -P", "pwd -L"}:
+        out.append("$PWD")
+      else:
+        out.append(MKTEMP if inner.split()[:1] == ["mktemp"] else SUBST)
+      continue
+    if quote == '"':
+      out.append(char)
+      quote = "" if char == '"' else quote
+      i += 1
+      continue
+    # Unquoted from here on.
+    if char in "'\"":
+      quote = char
+    elif until_paren and char == ")" and not arith:
+      return "".join(out), i + 1
+    elif char == "#" and not arith and (not out or out[-1][-1:] in " \t\n;&|("):
+      while i < n and text[i] != "\n":
+        i += 1
+      continue
+    elif text.startswith("<<<", i):  # a here-string, not a here-document
+      out.append("<<<")
+      i += 3
+      continue
+    elif char == "<" and not arith and text.startswith("<<", i):
+      match = HEREDOC_RE.match(text, i)
+      if match:
+        heredocs.append((match.group(3), match.group(1) == "-"))
+        out.append(" ")
+        i = match.end()
+        continue
+    elif char == "\n":
+      out.append(" ; ")
+      i = skip_heredocs(text, i + 1, heredocs)
+      heredocs = []
+      continue
+    out.append(char)
+    i += 1
+  if quote or until_paren:
+    raise UnparsableError
+  return "".join(out), i
+
+
+def split_commands(command: str, subs: list[str]) -> list[list[str]]:
+  text, _ = scan(command, 0, subs)
+  lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|")
+  lexer.whitespace_split = True
+  lexer.commenters = ""
+  commands: list[list[str]] = []
+  current: list[str] = []
+  try:
+    for token in lexer:
+      if token in SEPARATORS or set(token) <= set(";&|"):
+        commands.append(current)
+        current = []
+      else:
+        current.append(token)
+  except ValueError as error:
+    raise UnparsableError from error
+  commands.append(current)
+  return [words for words in commands if words]
+
+
+# --- the shell state the hook can know -----------------------------------------
+
+
+class Shell:
+  def __init__(self, cwd: Path | None) -> None:
+    self.env = dict(os.environ)
+    self.env.pop("PWD", None)
+    self.start = cwd
+    self.cwd = cwd
+    self.nounset = False
+    self.saved: list[Path | None] = []
+    self.empty: list[str] = []  # expansions read as empty, for the message
+
+  def expand(self, value: str) -> str:
+    def replace(match: re.Match[str]) -> str:  # noqa: PLR0911
+      text = match.group(0)
+      if text in {"$PWD", "${PWD}"}:
+        return str(self.cwd) if self.cwd else GUARDED
+      if text == MKTEMP:
+        return GUARDED
+      if text == SUBST:
+        self.empty.append("$(...)")
+        return ""
+      name = match.group(1) or match.group(4) or match.group(5)
+      if not name:
+        return GUARDED  # ${#x}, ${x%y}...: assume a value
+      operator = match.group(2) or ""
+      if self.env.get(name):
+        return self.env[name]
+      if operator.endswith("?") or (self.nounset and not operator):
+        return GUARDED
+      if operator.endswith(("-", "=")):
+        default = self.expand(match.group(3) or "")
+        if operator.endswith("="):
+          self.env[name] = default
+        return default
+      self.empty.append(f"${name}")
+      return ""
+
+    return EXPANSION_RE.sub(replace, value)
+
+  def resolve(self, value: str) -> Path | None:
+    """Return the lexical path a word names, or None when it can't be known."""
+    expanded = self.expand(value)
+    if not expanded or GUARDED in expanded:
+      return None
+    try:
+      path = Path(expanded).expanduser()
+    except RuntimeError:  # ~nosuchuser
+      return None
+    if not path.is_absolute():
+      if self.cwd is None:
+        return None
+      path = self.cwd / path
+    text = re.sub(r"^/+", "/", os.path.normpath(path))
+    text = re.sub(r"^/System/Volumes/Data(?=/|$)", "", text) or "/"
+    return Path(text)
+
+
+# --- judging one command -------------------------------------------------------
+
+
+def is_in(path: Path, paths: set[Path]) -> bool:
+  if MAC:  # APFS is case-insensitive: /users/x is /Users/x
+    return str(path).lower() in {str(p).lower() for p in paths}
+  return path in paths
+
+
+def check_target(word: str, shell: Shell, verb: str) -> str | None:
+  shell.empty = []
+  path = shell.resolve(word)
+  if path is None:
+    return None
+  parts = path.parts
+  glob_at = next(
+    (n for n, part in enumerate(parts) if any(c in part for c in "*?[")), None
+  )
+  if glob_at is not None:
+    base = Path(*parts[:glob_at])
+    if not (is_in(base, GLOB_PROTECTED) or base.parent in MOUNT_ROOTS):
+      return None
+    # `*.log` or `build-*` is a filter, let it pass; `*`, `.[!.]*` or `D*`
+    # match (nearly) everything.
+    literal = re.sub(r"\[[^\]]*\]|[*?{},]", " ", parts[glob_at])
+    if max(map(len, literal.split()), default=0) >= 3:  # noqa: PLR2004
+      return None
+    target = f"everything in {base}"
+  elif is_in(path, PROTECTED) or path.parent in MOUNT_ROOTS:
+    target = str(path)
+  else:
+    return None
+  where = ""
+  if shell.cwd != shell.start and not Path(word).expanduser().is_absolute():
+    where = f" (in {shell.cwd}, after a `cd`)"
+  how = ""
+  if shell.empty:
+    names = ", ".join(dict.fromkeys(shell.empty))
+    how = (
+      f" {names} is empty or unknown here, so the path collapses: write"
+      " `${VAR:?}` so the shell stops when VAR is empty, and list the expanded"
+      " targets first."
+    )
+  tail = "" if verb == "trash" else ", and prefer `trash` so it can come back"
+  return (
+    f"Blocked: `{verb} {word}`{where} would delete {target}.{how} Name the"
+    f" exact directory you mean{tail}. If {target} really is the target, that's"
+    " for the user to run themselves."
+  )
+
+
+def find_deletes(words: list[str]) -> tuple[bool, list[str]]:
+  roots: list[str] = []
+  for word in words[1:]:
+    if word in {"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x", "--"}:
+      continue
+    if word.startswith(("-", "(", "!")):
+      break
+    roots.append(word)
+  rest = words[words.index(roots[-1]) + 1 :] if roots else words[1:]
+  deletes = "-delete" in rest or any(
+    word in {"-exec", "-execdir"}
+    and n + 1 < len(rest)
+    and Path(rest[n + 1]).name in {"rm", "trash"}
+    for n, word in enumerate(rest)
+  )
+  narrowed = any(word in FIND_FILTERS for word in rest)
+  return deletes and not narrowed, roots or ["."]
+
+
+def delete_call(words: list[str]) -> tuple[str, list[str]]:  # noqa: C901
+  """Return (verb, targets) when the words run a recursive delete."""
+  if Path(words[0]).name in TEXT_COMMANDS:
+    return "", []
+  if Path(words[0]).name == "gio" and words[1:2] == ["trash"]:
+    return "trash", words[2:]
+  # Wrappers (`sudo -u root`, `timeout 5`, `rtk proxy`, `xargs`) come first.
+  start = next((n for n, word in enumerate(words) if Path(word).name in DELETERS), None)
+  if start is None:
+    return "", []
+  words = words[start:]
+  name = Path(words[0]).name
+  if name == "find":
+    deletes, roots = find_deletes(words)
+    return ("find -delete" if deletes else ""), roots
+  recursive = name == "trash"
+  targets: list[str] = []
+  options_done = False
+  for word in words[1:]:
+    if not options_done and word == "--":
+      options_done = True
+    elif not options_done and word.startswith("--"):
+      recursive = recursive or (len(word) > 3 and "--recursive".startswith(word))  # noqa: PLR2004
+    elif not options_done and word.startswith("-") and word != "-":
+      recursive = recursive or "r" in word or "R" in word
+    elif re.match(r"^\d*[<>]", word):
+      break  # a redirection: `rm -rf x 2>/dev/null`
+    else:
+      targets.append(re.split(r"\d*[<>&]", word, maxsplit=1)[0])
+  if not recursive:
+    return "", []
+  return ("rm -r" if name == "rm" else name), [target for target in targets if target]
+
+
+def track_tests(words: list[str], shell: Shell) -> None:
+  """`: "${X:?}"` and `[ -n "$X" ]` before a delete: X is non-empty after them."""
+  first = words[0]
+  if first != ":" and not any(word in {"-n", "-d", "-e"} for word in words):
+    return
+  for word in words[1:]:
+    if first == ":" and "?" not in word:
+      continue
+    for match in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", word):
+      shell.env[match.group(1)] = GUARDED
+
+
+def track_cd(words: list[str], shell: Shell) -> None:
+  args = [word for word in words[1:] if not word.startswith("-") or word == "-"]
+  target = args[0] if args else "~"
+  if target == "-":
+    shell.cwd = None
+    return
+  shell.empty = []
+  new = shell.resolve(target)
+  if new is None and shell.empty and "$(...)" not in shell.empty:
+    new = HOME  # `cd $UNSET` goes home (bash and zsh)
+  shell.cwd = new
+
+
+def track(words: list[str], shell: Shell) -> bool:  # noqa: C901
+  """Apply what a command does to the shell state; True if nothing else to do."""
+  if words[0] in {"builtin", "command"} and len(words) > 1:
+    words = words[1:]
+  first = words[0]
+  if all(ASSIGNMENT_RE.match(word) for word in words) or first in {
+    "export",
+    "local",
+    "declare",
+    "typeset",
+  }:
+    for word in words:
+      if ASSIGNMENT_RE.match(word):
+        name, value = word.split("=", 1)
+        shell.env[name] = shell.expand(value)
+    return True
+  if first == "for" and len(words) > 1:
+    shell.env[words[1]] = GUARDED
+  elif first == "read":
+    for word in words[1:]:
+      if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
+        shell.env[word] = GUARDED
+  elif first == "set":
+    shell.nounset = shell.nounset or any(
+      re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", word) or word == "nounset"
+      for word in words[1:]
+    )
+  elif first in {":", "[", "[[", "test"}:
+    track_tests(words, shell)
+  elif first in {"cd", "pushd"}:
+    track_cd(words, shell)
+  else:
+    return False
+  return True
+
+
+def clean_words(raw: list[str], shell: Shell) -> tuple[list[str], int]:
+  """Drop keywords, subshell parens, function heads and case labels.
+
+  Returns the words and how many subshells close at the end.
+  """
+  words = [word for word in raw if word not in KEYWORDS]
+  if raw[0].startswith("(") and not raw[0].startswith("$("):
+    shell.saved.append(shell.cwd)  # `(cd x && ...)` keeps its cd inside
+    words = [words[0].lstrip("("), *words[1:]] if words else words
+  closes = 0
+  if words:
+    last = words[-1]
+    while last.endswith(")") and last.count(")") > last.count("("):
+      last, closes = last[:-1], closes + 1
+    words[-1] = last
+  words = [w for w in words if w and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\(\)", w)]
+  while len(words) > 1 and words[0].endswith(")") and "(" not in words[0]:
+    words = words[1:]  # a case label: `x) rm -rf ~`
+  return words, closes
+
+
+def inspect(command: str, cwd: Path | None) -> str | None:
+  shell = Shell(cwd)
+  subs: list[str] = []
+  commands = split_commands(command, subs)
+  for sub in subs:  # `x=$(rm -rf "$D"/*)` still runs the delete
+    reason = inspect(sub, cwd)
+    if reason:
+      return reason
+  for raw in commands:
+    words, closes = clean_words(raw, shell)
+    reason = None
+    if (
+      words
+      and Path(words[0]).name in SHELLS
+      and len(words) > SHELL_SCRIPT_ARG
+      and re.fullmatch(r"-[a-z]*c", words[1])
+    ):
+      reason = inspect(words[2], shell.cwd)
+    elif words and not track(words, shell):
+      verb, targets = delete_call(words)
+      for target in targets if verb else []:
+        reason = reason or check_target(target, shell, verb)
+    if reason:
+      return reason
+    for _ in range(closes):
+      if shell.saved:
+        shell.cwd = shell.saved.pop()
+  return None
+
+
+def judge(command: str, cwd: Path) -> str | None:
+  try:
+    return inspect(command, cwd)
+  except Exception:  # noqa: BLE001 - an unreadable delete is denied, anything else passes
+    if DELETE_HINT_RE.search(command) and RECURSIVE_HINT_RE.search(command):
+      return (
+        "Blocked: this command has a recursive delete the guard couldn't read"
+        " safely. Split it into simpler commands, with the delete on its own"
+        " line and its targets spelled out."
+      )
+    return None
 
 
 def deny(reason: str) -> None:
@@ -90,196 +560,31 @@ def deny(reason: str) -> None:
   )
 
 
-def expand(value: str, env: dict[str, str], cwd: Path) -> str:
-  """Expand what can be known; unknown expansions become empty."""
-
-  def replace(match: re.Match[str]) -> str:
-    text = match.group(0)
-    if text in {"$(pwd)", "`pwd`", "$PWD", "${PWD}"}:
-      return str(cwd)
-    name = match.group(1) or match.group(4)
-    if not name:
-      return ""
-    operator = match.group(2) or ""
-    if env.get(name):
-      return env[name]
-    if operator.endswith("?"):
-      return GUARDED
-    if operator.endswith("-"):
-      return match.group(3) or ""
-    return ""
-
-  return EXPANSION_RE.sub(replace, value)
-
-
-def resolve(value: str, env: dict[str, str], cwd: Path) -> Path | None:
-  """Return the lexical path a target names, or None when it can't hurt."""
-  expanded = expand(value, env, cwd)
-  if not expanded or GUARDED in expanded:
-    return None
-  path = Path(expanded).expanduser()
-  if not path.is_absolute():
-    path = cwd / path
-  return Path(os.path.normpath(path))
-
-
-def check_target(value: str, env: dict[str, str], cwd: Path, verb: str) -> str | None:
-  path = resolve(value, env, cwd)
-  if path is None:
-    return None
-  name = path.name
-  parent = path.parent
-  if any(char in name for char in "*?[") and parent in PROTECTED_CONTENTS:
-    target = f"everything in {parent}"
-  elif path in PROTECTED:
-    target = str(path)
-  else:
-    return None
-  how = ""
-  if "$" in value or "`" in value:
-    how = (
-      " An expansion it reads as empty or unknown got it there: write"
-      " `${VAR:?}` so the shell stops when VAR is empty, and list the expanded"
-      " targets first."
-    )
-  tail = "" if verb == "trash" else ", and prefer `trash` so it can come back"
-  return (
-    f"Blocked: `{verb} {value}` would delete {target}.{how} Name the exact"
-    f" directory you mean{tail}."
-  )
-
-
-def logical_lines(command: str) -> str:
-  """Join lines into one command list, dropping here-document bodies."""
-  kept: list[str] = []
-  delimiter = ""
-  for line in command.replace("\\\n", " ").split("\n"):
-    if delimiter:
-      if line.strip() == delimiter:
-        delimiter = ""
-      continue
-    kept.append(line)
-    match = HEREDOC_RE.search(line)
-    if match:
-      delimiter = match.group(1)
-  return " ; ".join(kept)
-
-
-def split_commands(command: str) -> list[list[str]]:
-  lexer = shlex.shlex(logical_lines(command), posix=True, punctuation_chars=";&|")
-  lexer.whitespace_split = True
-  lexer.commenters = ""
-  commands: list[list[str]] = []
-  current: list[str] = []
-  for token in lexer:
-    if token in SEPARATORS or set(token) <= set(";&|"):
-      if current:
-        commands.append(current)
-        current = []
-    else:
-      current.append(token)
-  if current:
-    commands.append(current)
-  return commands
-
-
-def unwrap(words: list[str]) -> list[str]:
-  """Strip subshell parens, leading assignments and wrappers like `sudo`."""
-  words = [word for word in words if word not in {"{", "}", "(", ")"}]
-  if words and words[0].startswith("("):
-    words[0] = words[0].lstrip("(")
-    if words[-1].count(")") > words[-1].count("("):
-      words[-1] = words[-1][:-1]
-  words = [word for word in words if word]
-  if len(words) == 1 and ASSIGNMENT_RE.match(words[0]):
-    return words  # a plain assignment, tracked by track_state
-  while words and ASSIGNMENT_RE.match(words[0]):
-    words.pop(0)
-  while words and words[0] in WRAPPERS:
-    words.pop(0)
-    while words and (words[0].startswith("-") or ASSIGNMENT_RE.match(words[0])):
-      words.pop(0)
-  return words
-
-
-def delete_targets(words: list[str]) -> tuple[str, list[str]]:
-  """Return (verb, targets) for a recursive delete, else ("", [])."""
-  name = Path(words[0]).name
-  if name == "gio" and words[1:2] == ["trash"]:
-    name, words = "trash", words[1:]
-  if name == "find":
-    roots = [word for word in words[1:] if not word.startswith("-")][:1]
-    return ("find -delete" if "-delete" in words else ""), roots
-  if name not in {"rm", "trash"}:
-    return "", []
-  recursive = name == "trash"
-  targets: list[str] = []
-  options_done = False
-  for word in words[1:]:
-    if not options_done and word == "--":
-      options_done = True
-    elif not options_done and word.startswith("--"):
-      recursive = recursive or word == "--recursive"
-    elif not options_done and word.startswith("-") and word != "-":
-      recursive = recursive or "r" in word or "R" in word
-    else:
-      targets.append(word)
-  if not recursive:
-    return "", []
-  return ("rm -r" if name == "rm" else name), targets
-
-
-def track_state(words: list[str], env: dict[str, str], cwd: Path) -> Path | None:
-  """Apply assignments and `cd` to env; return the new cwd, or None if no-op."""
-  if len(words) == 1 and ASSIGNMENT_RE.match(words[0]):
-    words = ["export", *words]
-  if words[:1] in (["export"], ["local"], ["declare"]):
-    for word in words[1:]:
-      if ASSIGNMENT_RE.match(word):
-        name, value = word.split("=", 1)
-        env[name] = expand(value, env, cwd)
-    return cwd
-  if words[:1] in (["cd"], ["pushd"]):
-    target = words[1] if len(words) > 1 else "~"
-    # `cd ""` or `cd $UNSET` lands in the home, like the shell does.
-    return cwd if target == "-" else resolve(target, env, cwd) or HOME
-  return None
-
-
-def inspect(command: str, cwd: Path) -> str | None:
-  env = dict(os.environ)
-  try:
-    commands = split_commands(command)
-  except ValueError:
-    return None  # the shell will reject the same syntax
-  for raw in commands:
-    words = unwrap(raw)
-    if not words:
-      continue
-    new_cwd = track_state(words, env, cwd)
-    if new_cwd is not None:
-      cwd = new_cwd
-      continue
-    verb, targets = delete_targets(words)
-    for target in targets if verb else []:
-      reason = check_target(target, env, cwd, verb)
-      if reason:
-        return reason
-  return None
-
-
 def main() -> int:
   try:
-    payload = cast("dict[str, Any]", json.load(sys.stdin))
-    tool_input = cast("dict[str, Any]", payload.get("tool_input") or {})
-  except (json.JSONDecodeError, OSError, AttributeError):
+    payload: object = json.load(sys.stdin)
+  except (json.JSONDecodeError, OSError, UnicodeDecodeError):
     return 0
-  command: object = tool_input.get("command") or tool_input.get("cmd")
+  if not isinstance(payload, dict):
+    return 0
+  data = cast("dict[str, Any]", payload)
+  tool_input: object = data.get("tool_input")
+  if not isinstance(tool_input, dict):
+    return 0
+  command: object = cast("dict[str, Any]", tool_input).get("command") or cast(
+    "dict[str, Any]", tool_input
+  ).get("cmd")
   if isinstance(command, list):
-    command = shlex.join(str(part) for part in cast("list[object]", command))
+    argv = [str(part) for part in cast("list[object]", command)]
+    shell_script = (
+      len(argv) > SHELL_SCRIPT_ARG
+      and Path(argv[0]).name in SHELLS
+      and re.fullmatch(r"-[a-z]*c", argv[1])
+    )
+    command = argv[2] if shell_script else shlex.join(argv)
   if not isinstance(command, str) or not command:
     return 0
-  reason = inspect(command, Path(str(payload.get("cwd") or Path.cwd())))
+  reason = judge(command, Path(str(data.get("cwd") or Path.cwd())))
   if reason:
     deny(reason)
   return 0
