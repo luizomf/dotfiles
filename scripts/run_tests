@@ -85,6 +85,12 @@ else
 fi
 ((${#selected[@]})) || exit 0
 
+# A hook inherits GIT_DIR, GIT_INDEX_FILE and friends; a test driving its own
+# fixture repository would otherwise write into this commit's index.
+while IFS= read -r git_variable; do
+  unset "$git_variable"
+done < <(git rev-parse --local-env-vars)
+
 python_modules=()
 failed=()
 for test_file in "${selected[@]}"; do

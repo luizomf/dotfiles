@@ -1,5 +1,8 @@
 # Copyright (c) 2026 Otávio Miranda
 
+from __future__ import annotations
+
+import os
 import shutil
 import subprocess
 import tempfile
@@ -7,6 +10,14 @@ import unittest
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+# Under the pre-commit hook these point at the real repository's index.
+GIT_LOCAL_VARIABLES = subprocess.run(
+  ["git", "rev-parse", "--local-env-vars"],  # noqa: S607
+  capture_output=True,
+  text=True,
+  check=True,
+).stdout.split()
+CLEAN_ENV = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_VARIABLES}
 
 PASSING_PY = """import unittest
 class Passing(unittest.TestCase):
@@ -33,16 +44,24 @@ class RunTestsTests(unittest.TestCase):
 
   def git(self, *args: str) -> None:
     # Safe: fixed git executable and test-supplied literals.
-    subprocess.run(["git", *args], cwd=self.root, check=True)  # noqa: S603, S607
+    subprocess.run(  # noqa: S603
+      ["git", *args],  # noqa: S607
+      cwd=self.root,
+      env=CLEAN_ENV,
+      check=True,
+    )
 
   def write(self, relative: str, text: str) -> None:
     (self.root / relative).write_text(text)
 
-  def run_tests(self, *args: str) -> subprocess.CompletedProcess[str]:
+  def run_tests(
+    self, *args: str, env: dict[str, str] | None = None
+  ) -> subprocess.CompletedProcess[str]:
     # Safe: the copied repository script with test-supplied literals.
     return subprocess.run(  # noqa: S603
       [str(self.root / "scripts/run_tests"), *args],
       cwd=self.root,
+      env=env or CLEAN_ENV,
       capture_output=True,
       text=True,
       check=False,
@@ -87,6 +106,31 @@ class RunTestsTests(unittest.TestCase):
     result = self.run_tests("--staged")
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("python regression", result.stderr)
+
+  def test_fixture_repositories_cannot_write_the_hook_index(self) -> None:
+    self.write(
+      "tests/test_git.sh",
+      "git init -q fixture && cd fixture && touch leaked && git add leaked\n",
+    )
+    git_dir = self.root / ".git"
+    hook_env = {
+      **CLEAN_ENV,
+      "GIT_DIR": str(git_dir),
+      "GIT_INDEX_FILE": str(git_dir / "index"),
+    }
+
+    result = self.run_tests("tests/test_git.sh", env=hook_env)
+
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    listed = subprocess.run(
+      ["git", "ls-files"],  # noqa: S607
+      cwd=self.root,
+      env=CLEAN_ENV,
+      capture_output=True,
+      text=True,
+      check=True,
+    )
+    self.assertNotIn("leaked", listed.stdout)
 
   def test_secret_store_smoke_runs_only_in_full_runs(self) -> None:
     self.write("tests/test_cred.sh", "# scripts/cred\ntouch ran-cred\n")
