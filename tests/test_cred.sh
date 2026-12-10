@@ -30,6 +30,7 @@ if [[ "$(uname -s)" == Linux ]]; then
 fi
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
+logged() { tee -a "$LOG"; } # stdout goes to the canary check too
 fail() {
   echo "FAIL: $*" >&2
   exit 1
@@ -46,12 +47,12 @@ if ! printf '%s\n' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1; then
   fi
   fail "cred set"
 fi
-grep -qx "$NAME" < <("$CRED" list 2>>"$LOG") || fail "list should show $NAME"
+grep -qx "$NAME" < <("$CRED" list 2>>"$LOG" | logged) || fail "list should show $NAME"
 
 # run: the child gets the value (compared by hash, inside the child)
 want=$(printf '%s' "$CANARY" | sha)
 # shellcheck disable=SC2016 # expanded by the child shell
-got=$("$CRED" run "SMOKE_V=$NAME" -- sh -c 'printf %s "$SMOKE_V" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64' 2>>"$LOG")
+got=$("$CRED" run "SMOKE_V=$NAME" -- sh -c 'printf %s "$SMOKE_V" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64' 2>>"$LOG" | logged)
 [[ "$got" == "$want" ]] || fail "run should export the stored value"
 # ... and only the child: the caller's environment is unchanged.
 [[ -z "${SMOKE_V:-}" ]] || fail "run leaked into the caller"
@@ -73,7 +74,7 @@ printf '' | "$CRED" set "$NAME-empty" >>"$LOG" 2>&1 && fail "empty value should 
 if [[ "$(uname -s)" == Linux ]]; then
   file="$CRED_DIR/$NAME.cred"
   [[ "$(stat -c %a "$file")" == 600 ]] || fail "store file should be mode 600"
-  grep -q "^LoadCredentialEncrypted=$NAME:$file\$" < <("$CRED" unit "$NAME") || fail "unit line"
+  grep -q "^LoadCredentialEncrypted=$NAME:$file\$" < <("$CRED" unit "$NAME" 2>>"$LOG" | logged) || fail "unit line"
   # The unit line works in a real transient user service.
   if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
     # shellcheck disable=SC2016 # expanded by the service's shell
@@ -83,9 +84,40 @@ if [[ "$(uname -s)" == Linux ]]; then
   fi
 fi
 
+# The no-echo prompt on a terminal: typed twice, stored, never echoed.
+if CANARY=$CANARY python3 -I - "$CRED" "$NAME" >>"$LOG" 2>&1 <<'PY'
+import os, pty, sys
+cred, name = sys.argv[1:]
+value = os.environ.pop("CANARY") + "-typed"
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(cred, [cred, "set", name])
+out = b""
+for prompt in (b"(not shown): ", b"Again: "):  # answer each prompt once it shows
+    while prompt not in out:
+        out += os.read(fd, 1024)
+    os.write(fd, value.encode() + b"\n")
+while True:
+    try:
+        chunk = os.read(fd, 1024)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+_, status = os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors="replace"))
+sys.exit(os.waitstatus_to_exitcode(status))
+PY
+then :; else fail "set from the terminal prompt"; fi
+want=$(printf '%s' "$CANARY-typed" | sha)
+# shellcheck disable=SC2016 # expanded by the child shell
+got=$("$CRED" run "SMOKE_V=$NAME" -- sh -c 'printf %s "$SMOKE_V" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64' 2>>"$LOG" | logged)
+[[ "$got" == "$want" ]] || fail "the typed value should be stored"
+
 run_ok rm "$NAME"
 run_fails rm "$NAME"
-if grep -qx "$NAME" < <("$CRED" list 2>>"$LOG"); then fail "rm should remove $NAME"; fi
+if grep -qx "$NAME" < <("$CRED" list 2>>"$LOG" | logged); then fail "rm should remove $NAME"; fi
 
 if grep -qF "$CANARY" "$LOG"; then fail "the value appeared in cred's output"; fi
 echo "ok: cred smoke ($(uname -s))"

@@ -100,7 +100,7 @@ refuse_proxy_name() {
   config=$(proxy_config)
   [[ -r "$config" ]] || return 0
   if grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"${name//./\\.}\"" "$config"; then
-    die 1 "$name is a secret-proxy key: tools get its placeholder and the proxy swaps the real value into the request header. Use the placeholder (secret-proxy check $name; secret-proxy set $name to change it). cred is for what the proxy can't carry."
+    die 1 "$name is a secret-proxy key: tools get its placeholder and the proxy swaps the real value into the request header. Use the placeholder (secret-proxy check $name; secret-proxy set $name to change it, secret-proxy remove $name to drop it). cred is for what the proxy can't carry."
   fi
 }
 
@@ -298,6 +298,7 @@ cmd_list() {
 cmd_rm() {
   (($# == 1)) || die 2 "usage: cred rm NAME"
   check_name "$1"
+  refuse_proxy_name "$1"
   if is_macos; then kc_rm "$1"; else sd_rm "$1"; fi
   printf '%s: removed %s\n' "$prog" "$1" >&2
 }
