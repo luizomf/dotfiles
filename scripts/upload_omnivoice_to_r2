@@ -73,8 +73,8 @@ source "$ENV_FILE"
 # Keychain wins over the environment: an old shell may still carry a rotated
 # key, and a stale env value fails with SignatureDoesNotMatch.
 if [[ "$(uname -s)" == Darwin ]]; then
-  kc_id="$(security find-generic-password -a "$USER" -s omnivoice-r2-access-key-id -w 2>/dev/null || true)"
-  kc_secret="$(security find-generic-password -a "$USER" -s omnivoice-r2-secret-access-key -w 2>/dev/null || true)"
+  kc_id="$(security find-generic-password -a "${USER:-$(id -un)}" -s omnivoice-r2-access-key-id -w 2>/dev/null || true)"
+  kc_secret="$(security find-generic-password -a "${USER:-$(id -un)}" -s omnivoice-r2-secret-access-key -w 2>/dev/null || true)"
   [[ -n "$kc_id" ]] && R2_ACCESS_KEY_ID="$kc_id"
   [[ -n "$kc_secret" ]] && R2_SECRET_ACCESS_KEY="$kc_secret"
   unset kc_id kc_secret
