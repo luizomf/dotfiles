@@ -23,12 +23,19 @@
 #
 # Any failure posts one high alert to the local inbox with the rollback command
 # and the log path; nothing is rolled back automatically. Success stays quiet.
+# One exception: when the only failure is Omnews being down (a dependency
+# outside the images), the alert says so, gives the start hint, and offers no
+# rollback. It is detected twice: a cheap probe before the expensive smoke is
+# queued, and the smoke report afterwards (`probe.omnews` the only FAIL).
 # Logs: ${XDG_STATE_HOME:-~/.local/state}/sannux-update/logs/
 #
 # Environment:
 #   SANNUX_UPDATE_INBOX         Inbox URL (default $INBOX_URL, else http://fedoraair:3788);
 #                               "none" skips posting.
 #   SANNUX_UPDATE_SMOKE_RUNNER  Replace the smoke runner, e.g. /usr/bin/false to test the alert path.
+#   SANNUX_UPDATE_OMNEWS_URL    Omnews URL for the pre-smoke probe (no probe when unset).
+#   SANNUX_UPDATE_OMNEWS_START  Text telling how to start Omnews, shown in its alert.
+# Both Omnews settings may also live in the Daily Paper host.env.
 
 set -uo pipefail
 
@@ -64,6 +71,18 @@ exec > >(tee -a "$log") 2>&1
 
 failures=()
 details=""
+omnews_marker="$work/omnews-down" # smoke runs in a pipeline subshell; a file crosses it
+omnews_exit=69
+
+# Take the Omnews settings from the environment, else from the Daily Paper host.env.
+omnews_url="${SANNUX_UPDATE_OMNEWS_URL:-}"
+omnews_start="${SANNUX_UPDATE_OMNEWS_START:-}"
+if [[ -z "$omnews_url" && -f "$daily_env" ]]; then
+  # shellcheck disable=SC1090
+  omnews_url="$(. "$daily_env" > /dev/null 2>&1; printf '%s' "${SANNUX_UPDATE_OMNEWS_URL:-}")"
+  # shellcheck disable=SC1090
+  omnews_start="${omnews_start:-$(. "$daily_env" > /dev/null 2>&1; printf '%s' "${SANNUX_UPDATE_OMNEWS_START:-}")}"
+fi
 
 # Run one step, keep its output for the alert, and record a failure.
 step() {
@@ -125,10 +144,39 @@ attempt = (job.get("attempts") or [{}])[-1]
 print(job["job"]["state"], (attempt.get("outcome") or {}).get("exitCode"))'
 }
 
+# Omnews answers when the probe gets any HTTP status below 500; Caddy answers
+# 502 while the app behind it is stopped, and curl prints 000 when nothing is
+# listening. Only reachability matters here, so the local CA is not checked.
+omnews_status() {
+  curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 15 "$omnews_url" || true
+}
+
+omnews_down() {
+  printf 'Omnews is down (%s); %s\n' "$1" "${omnews_start:-start it}"
+  : > "$omnews_marker"
+  return "$omnews_exit"
+}
+
+# True when the smoke report names probe.omnews as its only FAIL: the images
+# are fine and Omnews, outside them, is not.
+only_omnews_failed() {
+  local report="$1"
+  [[ -f "$report" ]] || return 1
+  [[ "$(grep -c '^probe\.[a-z]*: FAIL' "$report")" -eq 1 ]] &&
+    grep -q '^probe\.omnews: FAIL' "$report"
+}
+
 # Submit the smoke through the Queue (bash: host-paths.sh is bash-only), wait
 # for the Job to end, and pass only on a succeeded Job with the PASS line.
 smoke() {
-  local accepted job state exit_code out="$work/smoke.out"
+  local accepted job state exit_code out="$work/smoke.out" status report
+  if [[ -n "$omnews_url" ]]; then
+    status="$(omnews_status)"
+    if [[ ! "$status" =~ ^[1-4][0-9][0-9]$ ]]; then
+      omnews_down "HTTP ${status:-000} at $omnews_url"
+      return
+    fi
+  fi
   accepted="$(
     export OM_PATHS_FILE="$daily_env"
     # shellcheck disable=SC1091
@@ -149,7 +197,13 @@ smoke() {
   if [[ "${exit_code:-}" == 75 ]]; then
     echo "Site precondition failed (exit 75): the site checkout must be clean and equal origin/main; not an image problem."
   fi
-  [[ "${state:-}" == succeeded ]] && grep -q '^PASS: Daily Paper smoke test' "$out"
+  [[ "${state:-}" == succeeded ]] && grep -q '^PASS: Daily Paper smoke test' "$out" && return 0
+  report="$(sed -n 's/^FAIL: Daily Paper smoke test; report=//p' "$out" | tail -n 1)"
+  if only_omnews_failed "$report"; then
+    omnews_down "smoke probe.omnews failed; report $report"
+    return
+  fi
+  return 1
 }
 
 rollback_command() {
@@ -195,6 +249,8 @@ else
 fi
 
 rollback="$(rollback_command)"
+omnews_only=false
+[[ ${#failures[@]} -eq 1 && -e "$omnews_marker" ]] && omnews_only=true
 if [[ ${#failures[@]} -eq 0 ]]; then
   for t in "${templates[@]}"; do rm -f "$state_dir/pinned/$t"; done
   printf '\n========== Docker prune ==========\n'
@@ -206,7 +262,9 @@ fi
 
 printf '\nsannux_update on %s FAILED:\n' "$host"
 printf '  %s\n' "${failures[@]}"
-if [[ -n "$rollback" ]]; then
+if [[ "$omnews_only" == true ]]; then
+  rollback_text="The images are fine: no rollback. Omnews, which they don't contain, is down. ${omnews_start:-Start it}, then run \`sannux_update --checks-only\`."
+elif [[ -n "$rollback" ]]; then
   rollback_text="Roll back to the images from before the last update (nothing was rolled back automatically):
 
 \`\`\`sh
@@ -226,6 +284,8 @@ $rollback_text
 
 Log: \`less $log\`
 $details"
-post_alert "sannux_update failed on $host: ${failures[0]}" "$body"
+title="sannux_update failed on $host: ${failures[0]}"
+[[ "$omnews_only" == false ]] || title="sannux_update on $host: Omnews is down, images are fine (no rollback)"
+post_alert "$title" "$body"
 printf '%s\n' "$rollback_text"
 exit 1
