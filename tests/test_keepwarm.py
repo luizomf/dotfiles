@@ -326,6 +326,8 @@ class KeepwarmTests(unittest.TestCase):
       state = home / ".cache/keepwarm/current"
       state.parent.mkdir(parents=True)
       state.write_text("stale-or-malformed-token\n")
+      held = state.parent / "since-m4128_claude-host"
+      held.write_text("1\n")
       bin_dir, launcher = self.prepare_replacement_fixture(root)
       processes: list[subprocess.Popen[bytes]] = []
       try:
@@ -362,6 +364,7 @@ class KeepwarmTests(unittest.TestCase):
           self.assertLess(time.monotonic(), deadline, "winning worker stopped")
           time.sleep(0.02)
         self.assertNotEqual(state.read_text(), "stale-or-malformed-token\n")
+        self.assertFalse(held.exists(), "a new worker restarts every hold")
       finally:
         for process in processes:
           with suppress(ProcessLookupError):

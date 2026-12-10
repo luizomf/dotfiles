@@ -256,6 +256,9 @@ if ! printf '%s\n' "$worker_token" > "$worker_token" || ! mv -f "$worker_token" 
   rm -f "$worker_token"
   exit 1
 fi
+# A new worker starts every hold afresh: after a reboot, hosts still waking
+# up shouldn't inherit a hold from before it. Posted alerts stay open.
+rm -f "$state_dir"/since-*
 log "keepwarm started (hosts=${hosts[*]}, interval=$INTERVAL, initial_run=$INITIAL_RUN, initial_delay=$INITIAL_DELAY)"
 reload_loop </dev/null >/dev/null 2>&1 &
 disown

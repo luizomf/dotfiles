@@ -109,7 +109,8 @@ failure (`KEEPWARM_HOLD_SEC`, default 5400). Rounds are hourly, so in practice
 that is the third failed round, about 2 hours in. Each ping calls the real
 agent, so one failed call is often transient. A failure that heals inside the
 hold posts nothing. The next good ping closes a posted alert with a low note.
-State per target in `~/.cache/keepwarm/`: `since-<target>` (first failure) and
+State per target in `~/.cache/keepwarm/`: `since-<target>` (first failure,
+cleared when a worker starts, so a reboot restarts every hold) and
 `failing-<target>` (posted alert id).
 
 ## Capabilities and limits
