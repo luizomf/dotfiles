@@ -404,7 +404,10 @@ def main() -> None:
   try:
     watch(inbox, host_name(), skip, state_file())
   except Exception as error:  # noqa: BLE001 - best effort: one line, exit 0.
+    # No check-in: a watch that crashes every run must go silent, so the
+    # inbox's overdue watcher reports it instead of seeing a healthy queue.
     warn(f"{type(error).__name__}: {error}")
+    return
   if inbox:
     check_in(inbox, f"queue-{host_name()}")
 
