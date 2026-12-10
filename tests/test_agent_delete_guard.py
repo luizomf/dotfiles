@@ -117,6 +117,15 @@ class DeleteGuardTests(unittest.TestCase):
       ('[ -e "$UNSET_DIR/" ] && rm -rf "$UNSET_DIR"/*', REPOSITORY),
       ('[ "$A$B" ] && rm -rf "$A"/*', REPOSITORY),
       ('rm -rf "" ~', REPOSITORY),
+      (
+        (
+          'if [ -z "$A" ]; then\n  if [ -n "$CI" ]; then\n    echo "A required (CI)"\n'
+          '    exit 1\n  fi\nfi\nrm -rf "$A"/*'
+        ),
+        REPOSITORY,
+      ),
+      ('check() { [ -z "$A" ] && exit 1; }; rm -rf "$A"/*', REPOSITORY),
+      ('[ -n "$A" ] || [ -n "$B" ] && rm -rf "$B"/*', REPOSITORY),
       (">/dev/null 2>&1 rm -rf ~", REPOSITORY),
       ('[ -z "$A" ] && { ( echo no; exit 1 ); }; rm -rf "$A"/*', REPOSITORY),
       ('[ -z "$A" ] && { echo no | exit 1; }; rm -rf "$A"/*', REPOSITORY),

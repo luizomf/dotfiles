@@ -690,21 +690,26 @@ def exits_ahead(
   `|`, nor one inside a nested `if`, loop, `case` or subshell; and not when the
   group runs in the background.
   """
-  depth = 0
+  stack: list[str] = []  # open blocks: if, loop, case, (
+  closers = {"fi": "if", "done": "loop", "esac": "case", ")": "("}
   previous = ";"
   found = False
   for raw, sep in commands[start:]:
     first = next((w for w in raw if w not in {"{", "then"}), "")
-    if depth == 0 and previous not in {"&&", "||", "|", "|&"} and first in exits:
+    if not stack and previous not in {"&&", "||", "|", "|&"} and first in exits:
       found = sep not in {"|", "|&", "&"}
     for word in raw:
-      if word in {"if", "while", "until", "for", "case"} or (
-        word.startswith("(") and not word.startswith(("((", "$("))
+      if word in {"if", "case"}:
+        stack.append(word)
+      elif word in {"while", "until", "for"}:
+        stack.append("loop")
+      elif word == "(" or (word.startswith("(") and not word.startswith(("((", "$("))):
+        stack.append("(")
+      elif (stack and closers.get(word) == stack[-1]) or (
+        stack and stack[-1] == "(" and word.endswith(")") and "(" not in word
       ):
-        depth += 1
-      elif (word in {"fi", "done", "esac"} or word.endswith(")")) and depth:
-        depth -= 1
-      elif depth == 0 and word in (
+        stack.pop()
+      elif not stack and word in (
         {end_word, "else", "elif"} if end_word == "fi" else {"}"}
       ):
         return found and sep != "&"
@@ -889,12 +894,14 @@ def inspect(  # noqa: C901, PLR0912
       negated = (("!" in words) != ("-z" in words)) != ("!" in prefix)
       before = commands[n - 1][1] if n else ";"
       whole = whole_condition(words, before)
-      exits = exits and whole and sep in {"&&", "||"}
+      exits = exits and whole and sep in {"&&", "||"} and not shell.functions
       if_body = part.starts_if and sep not in {"&&", "||"} and whole
-      if if_body and negated and exits_ahead(commands, n + 1, "fi", stops):
+      fails_fast = if_body and negated and not shell.functions
+      if fails_fast and exits_ahead(commands, n + 1, "fi", stops):
         for name in tested_names(words):
           shell.env[name] = GUARDED
-      track_test(shell, words, sep, exits=bool(exits), negated=negated)
+      if before != "||":  # `[ -n A ] || [ -n B ] && rm`: B may still be empty
+        track_test(shell, words, sep, exits=bool(exits), negated=negated)
       if if_body and not negated:
         shell.if_guards |= tested_names(words)
     elif words:
