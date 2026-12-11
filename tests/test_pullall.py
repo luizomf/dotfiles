@@ -7,6 +7,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from collections.abc import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -252,6 +256,113 @@ class PullAllTests(unittest.TestCase):
     self.assertEqual(result.returncode, 1, result.stderr)
     self.assertIn("FAILED: GNU timeout/gtimeout required", result.stdout)
     self.assertFalse((self.home / "pulls").exists())
+
+  def run_git(self, *args: str) -> str:
+    git = self.git
+    if git is None:
+      self.fail("Git executable is unavailable")
+    # Safe: git is resolved once from PATH and all arguments are fixture values.
+    return subprocess.run(  # noqa: S603
+      [git, *args],
+      env={
+        **self.env,
+        "PATH": os.environ["PATH"],
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+      },
+      check=True,
+      capture_output=True,
+      text=True,
+    ).stdout.strip()
+
+  def synced_ahead_of_push(self, name: str) -> tuple[Path, Path]:
+    """A clone whose working tree got origin's next commit by file copy only."""
+    origin = self.home / "origin.git"
+    seed = self.home / "seed"
+    if not origin.exists():
+      self.run_git("init", "-q", "--bare", "-b", "main", str(origin))
+      self.run_git("clone", "-q", str(origin), str(seed))
+      (seed / "a.txt").write_text("v1\n")
+      (seed / "gone.txt").write_text("deleted upstream\n")
+      self.run_git("-C", str(seed), "add", "-A")
+      self.run_git("-C", str(seed), "commit", "-qm", "v1")
+      self.run_git("-C", str(seed), "push", "-q", "origin", "HEAD:main")
+    clone = self.projects / name
+    self.run_git("clone", "-q", "-b", "main", str(origin), str(clone))
+    if (seed / "new.txt").exists():
+      # Every clone starts at v1, before the commit it receives by copy.
+      self.run_git("-C", str(clone), "reset", "-q", "--hard", "HEAD~1")
+    if not (seed / "new.txt").exists():
+      (seed / "a.txt").write_text("v2\n")
+      (seed / "new.txt").write_text("new\n")
+      (seed / "link").symlink_to("a.txt")
+      (seed / "gone.txt").unlink()
+      self.run_git("-C", str(seed), "add", "-A")
+      self.run_git("-C", str(seed), "commit", "-qm", "v2")
+      self.run_git("-C", str(seed), "push", "-q", "origin", "HEAD:main")
+    # What a working-tree copy without deletions leaves: gone.txt stays.
+    (clone / "a.txt").write_text("v2\n")
+    (clone / "new.txt").write_text("new\n")
+    (clone / "link").symlink_to("a.txt")
+    (clone / "gone.txt").unlink()
+    return clone, seed
+
+  def test_dirty_checkout_matching_upstream_is_fast_forwarded(self):
+    clone, seed = self.synced_ahead_of_push("synced")
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("Fast-forwarded " + str(clone), result.stdout)
+    self.assertIn(
+      "2 updated, 0 dirty, 0 non-repository, 0 local-only, 0 failed", result.stdout
+    )
+    self.assertEqual(
+      self.run_git("-C", str(clone), "rev-parse", "HEAD"),
+      self.run_git("-C", str(seed), "rev-parse", "HEAD"),
+    )
+    self.assertEqual(self.run_git("-C", str(clone), "status", "--porcelain"), "")
+    self.assertEqual(str((clone / "link").readlink()), "a.txt")
+    self.assertIn("synced", (self.home / "pulls").read_text().splitlines())
+
+  def test_dirty_checkout_differing_from_upstream_stays_skipped(self):
+    cases: dict[str, Callable[[Path], object]] = {
+      "edited": lambda c: (c / "a.txt").write_text("v2 plus local work\n"),
+      "extra": lambda c: (c / "notes.txt").write_text("mine\n"),
+      "lingering": lambda c: (c / "gone.txt").write_text("deleted upstream\n"),
+      "link as file": lambda c: [
+        (c / "link").unlink(),
+        (c / "link").write_text("v2\n"),
+      ],
+      "ahead": lambda c: [
+        (c / "local.txt").write_text("committed here\n"),
+        self.run_git("-C", str(c), "add", "local.txt"),
+        self.run_git("-C", str(c), "commit", "-qm", "local"),
+        self.run_git("-C", str(c), "rm", "-q", "--cached", "local.txt"),
+        self.run_git("-C", str(c), "commit", "-qm", "untrack"),
+        (c / "local.txt").unlink(),
+      ],
+      "staged": lambda c: self.run_git("-C", str(c), "add", "new.txt"),
+    }
+    clones: dict[str, tuple[Path, str, str]] = {}
+    for name, change in cases.items():
+      clone, _ = self.synced_ahead_of_push(name)
+      change(clone)
+      clones[name] = (
+        clone,
+        self.run_git("-C", str(clone), "rev-parse", "HEAD"),
+        self.run_git("-C", str(clone), "status", "--porcelain"),
+      )
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("Fast-forwarded", result.stdout)
+    self.assertIn(f"1 updated, {len(cases)} dirty", result.stdout)
+    for name, (clone, head, status) in clones.items():
+      with self.subTest(name):
+        self.assertEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), head)
+        self.assertEqual(
+          self.run_git("-C", str(clone), "status", "--porcelain"), status
+        )
 
   def test_clean_run_and_dirty_skips_are_successful(self):
     dirty = self.repository(self.projects / "dirty")

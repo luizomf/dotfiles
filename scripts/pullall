@@ -4,7 +4,9 @@
 # and ~/sannux-data/agents (each if present), the Git checkouts directly under ~/sannux-data/services, and
 # the Git checkouts directly under PROJECTS_DIR (or one level below a
 # non-repository child). Dirty checkouts and ones without a remote are skipped;
-# one failure does not stop the others.
+# one failure does not stop the others. A dirty checkout whose changes are
+# exactly its upstream's tree (synchosts copied the files before the commits
+# were pushed) is fetched and fast-forwarded instead (adopt_upstream).
 # Each pull has a 60s timeout (GNU timeout or gtimeout is required; there is no
 # unbounded fallback). An interrupted pull is not rolled back: inspect the
 # checkout before retrying. Test: python3 -m unittest tests.test_pullall
@@ -58,6 +60,41 @@ if [[ -z "$timeout_command" ]]; then
   exit 1
 fi
 
+# adopt_upstream REPOSITORY: succeed, with a clean checkout, when its local
+# changes are exactly its upstream's tree (synchosts copied a working tree
+# before its commits were pushed). Moves the branch to the upstream with a
+# mixed reset, which writes no file. Anything else fails and changes nothing:
+# no upstream, an operation in progress, something staged, a commit not on the
+# upstream, a failed fetch, or any path (tracked, untracked, mode, symlink)
+# that differs.
+adopt_upstream() {
+  local repository=$1 git_dir name upstream index tree result=1
+  git -C "$repository" rev-parse --verify --quiet '@{upstream}' >/dev/null 2>&1 || return 1
+  git_dir=$(git -C "$repository" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  for name in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    [[ ! -e "$git_dir/$name" ]] || return 1
+  done
+  git -C "$repository" diff --cached --quiet 2>/dev/null || return 1
+  "$timeout_command" --signal=TERM --kill-after=5s 60s \
+    git -C "$repository" fetch --quiet >/dev/null 2>&1 || return 1
+  upstream=$(git -C "$repository" rev-parse --verify --quiet '@{upstream}^{commit}') || return 1
+  git -C "$repository" merge-base --is-ancestor HEAD "$upstream" || return 1
+  tree=$(git -C "$repository" rev-parse --verify --quiet "$upstream^{tree}") || return 1
+  # A throwaway index holding the upstream tree, updated from the working
+  # tree: its tree equals the upstream's only if every path matches.
+  index=$(mktemp "${TMPDIR:-/tmp}/pullall-index.XXXXXX") || return 1
+  if GIT_INDEX_FILE="$index" git -C "$repository" read-tree "$upstream" &&
+    GIT_INDEX_FILE="$index" git -C "$repository" add --all >/dev/null 2>&1 &&
+    [[ "$(GIT_INDEX_FILE="$index" git -C "$repository" write-tree)" == "$tree" ]] &&
+    git -C "$repository" reset --quiet "$upstream" &&
+    [[ -z "$(git -C "$repository" status --porcelain)" ]]; then
+    printf 'Fast-forwarded %s: its local changes were already upstream.\n' "$repository"
+    result=0
+  fi
+  rm -f -- "$index" "$index.lock"
+  return "$result"
+}
+
 pull_repository() {
   local repository=$1 required=${2:-0} status result
 
@@ -73,7 +110,7 @@ pull_repository() {
     return
   fi
   if status="$(git -C "$repository" status --porcelain)"; then
-    if [[ -n "$status" ]]; then
+    if [[ -n "$status" ]] && ! adopt_upstream "$repository"; then
       printf 'Skipping %s (local changes).\n' "$repository"
       (( dirty += 1 ))
       return

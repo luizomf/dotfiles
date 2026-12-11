@@ -59,7 +59,9 @@ target is not expanded.
 Copying a binary or service template does not install, build, or activate it.
 `~/dotfiles` itself is not copied: unless `--skip-pull` is given, `pullall` runs
 over SSH on every selected host first (skipping dirty checkouts), so commit and
-push dotfiles changes before syncing.
+push dotfiles changes before syncing. Project files copied before their commits
+were pushed leave the target dirty; once origin holds exactly those files,
+`pullall` fast-forwards that checkout instead of skipping it.
 
 ## What is excluded
 
