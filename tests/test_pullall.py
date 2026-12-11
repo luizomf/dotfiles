@@ -24,7 +24,7 @@ class PullAllTests(unittest.TestCase):
     self.projects.mkdir()
     self.bin = self.home / "bin"
     self.bin.mkdir()
-    for name in ["mktemp", "find", "rm", "test"]:
+    for name in ["mktemp", "find", "rm", "test", "cp"]:
       executable = shutil.which(name)
       self.assertIsNotNone(executable)
       (self.bin / name).symlink_to(str(executable))
@@ -343,16 +343,25 @@ class PullAllTests(unittest.TestCase):
         (c / "local.txt").unlink(),
       ],
       "staged": lambda c: self.run_git("-C", str(c), "add", "new.txt"),
+      "merging": lambda c: (c / ".git" / "MERGE_HEAD").write_text(
+        self.run_git("-C", str(c), "rev-parse", "origin/main") + "\n"
+      ),
     }
     clones: dict[str, tuple[Path, str, str]] = {}
     for name, change in cases.items():
       clone, _ = self.synced_ahead_of_push(name)
+      self.run_git("-C", str(clone), "fetch", "-q")
       change(clone)
       clones[name] = (
         clone,
         self.run_git("-C", str(clone), "rev-parse", "HEAD"),
         self.run_git("-C", str(clone), "status", "--porcelain"),
       )
+    # An untracked path the upstream lacks is refused before any hashing.
+    unhashed = {
+      name: sorted((clones[name][0] / ".git" / "objects").rglob("*"))
+      for name in ["extra", "lingering"]
+    }
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertNotIn("Fast-forwarded", result.stdout)
@@ -363,6 +372,23 @@ class PullAllTests(unittest.TestCase):
         self.assertEqual(
           self.run_git("-C", str(clone), "status", "--porcelain"), status
         )
+    for name, objects in unhashed.items():
+      with self.subTest(name, objects=True):
+        self.assertEqual(
+          sorted((clones[name][0] / ".git" / "objects").rglob("*")), objects
+        )
+
+  def test_local_work_on_top_of_upstream_is_skipped_without_hashing(self):
+    clone, _ = self.synced_ahead_of_push("current")
+    self.run_git("-C", str(clone), "fetch", "-q")
+    self.run_git("-C", str(clone), "reset", "-q", "--hard", "origin/main")
+    (clone / "a.txt").write_text("local work\n")
+    objects = sorted((clone / ".git" / "objects").rglob("*"))
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("1 updated, 1 dirty", result.stdout)
+    self.assertEqual((clone / "a.txt").read_text(), "local work\n")
+    self.assertEqual(sorted((clone / ".git" / "objects").rglob("*")), objects)
 
   def test_clean_run_and_dirty_skips_are_successful(self):
     dirty = self.repository(self.projects / "dirty")

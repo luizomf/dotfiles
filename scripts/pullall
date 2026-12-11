@@ -63,10 +63,13 @@ fi
 # adopt_upstream REPOSITORY: succeed, with a clean checkout, when its local
 # changes are exactly its upstream's tree (synchosts copied a working tree
 # before its commits were pushed). Moves the branch to the upstream with a
-# mixed reset, which writes no file. Anything else fails and changes nothing:
-# no upstream, an operation in progress, something staged, a commit not on the
-# upstream, a failed fetch, or any path (tracked, untracked, mode, symlink)
-# that differs.
+# mixed reset, which writes no working-tree file. Fails, leaving the branch,
+# index and files as they were, on: no upstream, an operation in progress,
+# something staged, a failed fetch, HEAD already at the upstream (the changes
+# are local work), a commit not on the upstream, an untracked path the
+# upstream lacks, or any path (content, mode, symlink) that differs. Its only
+# side effects are the fetch and, past the cheap checks, blobs for changed
+# files in the object store (git gc prunes them).
 adopt_upstream() {
   local repository=$1 git_dir name upstream index tree result=1
   git -C "$repository" rev-parse --verify --quiet '@{upstream}' >/dev/null 2>&1 || return 1
@@ -78,13 +81,19 @@ adopt_upstream() {
   "$timeout_command" --signal=TERM --kill-after=5s 60s \
     git -C "$repository" fetch --quiet >/dev/null 2>&1 || return 1
   upstream=$(git -C "$repository" rev-parse --verify --quiet '@{upstream}^{commit}') || return 1
+  [[ "$(git -C "$repository" rev-parse HEAD)" != "$upstream" ]] || return 1
   git -C "$repository" merge-base --is-ancestor HEAD "$upstream" || return 1
   tree=$(git -C "$repository" rev-parse --verify --quiet "$upstream^{tree}") || return 1
-  # A throwaway index holding the upstream tree, updated from the working
-  # tree: its tree equals the upstream's only if every path matches.
   index=$(mktemp "${TMPDIR:-/tmp}/pullall-index.XXXXXX") || return 1
+  # First a throwaway index of the upstream tree: any untracked path it lacks
+  # means a mismatch (a directory walk, no hashing). Then a copy of the real
+  # index (its stat data means only changed files are hashed), updated from
+  # the working tree: it writes the upstream's tree only if every path matches.
   if GIT_INDEX_FILE="$index" git -C "$repository" read-tree "$upstream" &&
-    GIT_INDEX_FILE="$index" git -C "$repository" add --all >/dev/null 2>&1 &&
+    [[ -z "$(GIT_INDEX_FILE="$index" git -C "$repository" ls-files --others --exclude-standard)" ]] &&
+    cp -- "$git_dir/index" "$index" &&
+    GIT_INDEX_FILE="$index" "$timeout_command" --signal=TERM --kill-after=5s 60s \
+      git -C "$repository" add --all >/dev/null 2>&1 &&
     [[ "$(GIT_INDEX_FILE="$index" git -C "$repository" write-tree)" == "$tree" ]] &&
     git -C "$repository" reset --quiet "$upstream" &&
     [[ -z "$(git -C "$repository" status --porcelain)" ]]; then
