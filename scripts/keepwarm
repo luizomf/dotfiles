@@ -31,6 +31,8 @@ HOLD_SEC="${KEEPWARM_HOLD_SEC:-5400}"
 
 hosts=(m132 m4128 fedoraair)
 daily_driver=m132
+mac_hosts=(m132 m4128)   # host logins in the login Keychain
+PING_PROMPT='Reply with exactly: Oi. Do not use tools.'
 once=0
 if (( $# > 1 )); then
   printf 'Usage: %s [--once]\n' "${0##*/}" >&2
@@ -150,7 +152,7 @@ run_ping() {
   # would otherwise pollute every successful ping. We only want the answer on
   # success, and the diagnostics only when something actually fails.
   errfile="$(mktemp)"
-  out="$(echo 'Reply with exactly: Oi. Do not use tools.' | "$@" 2>"$errfile")"
+  out="$(printf '%s\n' "$PING_PROMPT" | "$@" 2>"$errfile")"
   rc=$?
   err="$(cat "$errfile")"; rm -f "$errfile"
 
@@ -177,6 +179,24 @@ remote_command() {
     -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$host" "$command"
 }
 
+# macOS host logins live in the login Keychain. A fresh SSH session can lose
+# read access to that entry while GUI-session processes keep it: on 2026-12-11
+# a login refresh rewrote the entry from a GUI-session job, and plain SSH pings
+# turned "Not logged in" while every local consumer (launchd jobs, tmux panes)
+# still worked. So test what those consumers see: run the ping through the
+# user's tmux server, which shares that session; without one, plain SSH.
+remote_command_gui() {
+  local host="$1" inner command
+  shift
+  printf -v inner '%q ' "$@"
+  printf -v inner 'zsh -l -i +m -c %q' "$inner"
+  # tmux run-shell has no stdin: the command must carry its own prompt.
+  printf -v command 'if tmux has-session 2>/dev/null; then tmux run-shell %q; else %s </dev/null; fi' \
+    "$inner" "$inner"
+  ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$host" "$command"
+}
+
 ping_agents() {
   local host
   cycle_successes=0
@@ -185,8 +205,14 @@ ping_agents() {
     # The daily driver keeps its host login fresh by use, and its macOS
     # Keychain login is unreachable over SSH.
     if [[ "$host" != "$daily_driver" ]]; then
-      run_ping "$host/claude-host" remote_command "$host" \
-        claude -p --model "${KEEPWARM_CLAUDE_MODEL:-haiku}" --no-session-persistence
+      if [[ " ${mac_hosts[*]} " == *" $host "* ]]; then
+        run_ping "$host/claude-host" remote_command_gui "$host" \
+          claude -p --model "${KEEPWARM_CLAUDE_MODEL:-haiku}" --no-session-persistence \
+          "$PING_PROMPT"
+      else
+        run_ping "$host/claude-host" remote_command "$host" \
+          claude -p --model "${KEEPWARM_CLAUDE_MODEL:-haiku}" --no-session-persistence
+      fi
     fi
 
     run_ping "$host/claude-sannux" remote_command "$host" sannux run claude-code \

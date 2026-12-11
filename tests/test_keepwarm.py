@@ -15,11 +15,40 @@ import uuid
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
 class KeepwarmTests(unittest.TestCase):
+  def assert_ping_runs_in_gui_session(self, command: str) -> None:
+    """A Mac's host login is read in the GUI login's tmux server (its Keychain
+    is locked to a fresh SSH session), with the prompt in argv since tmux
+    run-shell has no stdin."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+    self.assertEqual(tokens[:3], ["if", "tmux", "has-session"])
+    run_shell = tokens.index("run-shell")
+    self.assertEqual(tokens[run_shell - 1], "tmux")
+    inner = shlex.split(tokens[run_shell + 1])
+    self.assertEqual(inner[:5], ["zsh", "-l", "-i", "+m", "-c"])
+    self.assertEqual(
+      shlex.split(inner[5])[-1], "Reply with exactly: Oi. Do not use tools."
+    )
+    self.assertIn("else", tokens)
+
+  def assert_ssh_ping(self, row: dict[str, Any], *, gui: bool) -> None:
+    args: list[str] = row["args"]
+    self.assertEqual(row["prompt"], "Reply with exactly: Oi. Do not use tools.\n")
+    self.assertIn("BatchMode=yes", args)
+    self.assertIn("ConnectTimeout=10", args)
+    if gui:
+      self.assert_ping_runs_in_gui_session(args[-1])
+    else:
+      shell = shlex.split(args[-1])
+      self.assertEqual(shell[:5], ["zsh", "-l", "-i", "+m", "-c"])
+
   def test_once_checks_all_eight_ssh_targets_without_replacing_a_worker(self):
     with tempfile.TemporaryDirectory() as temporary:
       root = Path(temporary)
@@ -95,14 +124,8 @@ class KeepwarmTests(unittest.TestCase):
             host_records = records[start : start + count]
             start += count
             self.assertTrue(all(row["args"][-2] == host for row in host_records))
-            for row in host_records:
-              self.assertEqual(
-                row["prompt"], "Reply with exactly: Oi. Do not use tools.\n"
-              )
-              self.assertIn("BatchMode=yes", row["args"])
-              self.assertIn("ConnectTimeout=10", row["args"])
-              shell = shlex.split(row["args"][-1])
-              self.assertEqual(shell[:5], ["zsh", "-l", "-i", "+m", "-c"])
+            for index, row in enumerate(host_records):
+              self.assert_ssh_ping(row, gui=host == "m4128" and index == 0)
             agy = shlex.split(shlex.split(host_records[-1]["args"][-1])[-1])
             self.assertEqual(agy[:2], ["bash", "-c"])
             # The prompt goes in argv, not through sannux_agy_stdin's file.
