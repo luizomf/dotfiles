@@ -116,7 +116,7 @@ snippets:
         prline -c " "
         prline
       done
-    description: Simple upgrade for KVM servers
+    description: Simple upgrade for the VPS servers (discovery, leonov)
     execute: false
 
   - name: Link OMXTerm config files (forced)
