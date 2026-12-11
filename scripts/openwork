@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+#
+# openwork — list Git work left hanging, so nothing stays only on one disk:
+# uncommitted changes, unpushed commits, stashes, local branches besides the
+# default one, extra worktrees, and a checkout off its default branch. Prints
+# one line per checkout that has any, nothing for clean ones.
+#
+#   openwork          this host
+#   openwork --all    every host in run_all_hosts, then --github
+#   openwork --github open pull requests (listed) and issues (counted) on
+#                     GitHub
+#
+# GitHub is limited to the repositories checked out here (their origin), so
+# old repositories with nothing local stay out of it.
+# Scans what pullall pulls (~/dotfiles, ~/sannux-data/docs and infra, the
+# checkouts under ~/sannux-data/services and PROJECTS_DIR) plus
+# ~/sannux-data/agents. A checkout with no remote reports no unpushed commits.
+# Exit status: 0 nothing hangs, 1 something does, 2 a host or GitHub failed.
+# Test: python3 -m unittest tests.test_openwork
+
+set -uo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+found=0
+repos=()
+
+scan() {
+  local repo=$1 def cur out='' n branches worktrees
+  cd -- "$repo" 2>/dev/null || return 0
+  local url
+  url=$(git remote get-url origin 2>/dev/null)
+  if [[ "$url" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
+    repos+=("${BASH_REMATCH[1]%.git}")
+  fi
+  def=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)
+  def=${def#origin/}
+  if [[ -z "$def" ]]; then
+    def=main
+    git rev-parse -q --verify refs/heads/main >/dev/null ||
+      { git rev-parse -q --verify refs/heads/master >/dev/null && def=master; }
+  fi
+  n=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+  (( n )) && out+=", uncommitted $n"
+  cur=$(git branch --show-current 2>/dev/null)
+  if [[ -z "$cur" ]]; then
+    out+=", detached HEAD"
+  elif [[ "$cur" != "$def" ]]; then
+    out+=", on $cur"
+  fi
+  if [[ -n "$(git remote)" ]]; then
+    n=$(git log --branches --not --remotes --oneline 2>/dev/null | wc -l | tr -d ' ')
+    (( n )) && out+=", unpushed $n"
+  fi
+  n=$(git stash list 2>/dev/null | wc -l | tr -d ' ')
+  (( n )) && out+=", stash $n"
+  branches=$(git for-each-ref --format='%(refname:short)' refs/heads |
+    grep -vxF -- "$def" | paste -sd ' ' -)
+  [[ -n "$branches" ]] && out+=", branches: $branches"
+  worktrees=$(( $(git worktree list 2>/dev/null | wc -l) - 1 ))
+  (( worktrees > 0 )) && out+=", worktrees $worktrees"
+  if [[ -n "$out" ]]; then
+    local tilde='~'
+    printf '%s: %s\n' "${repo/#"$HOME"/$tilde}" "${out#, }"
+    found=1
+  fi
+}
+
+is_checkout() { [[ -e "$1/.git" || -L "$1/.git" ]]; }
+
+scan_local() {
+  local repo
+  for repo in "$HOME/dotfiles" "$HOME/sannux-data/docs" \
+    "$HOME/sannux-data/infra" "$HOME/sannux-data/agents" \
+    "$HOME/sannux-data/services"/*/; do
+    repo=${repo%/}
+    is_checkout "$repo" && scan "$repo"
+  done
+  if [[ -d "${PROJECTS_DIR:-}" ]]; then
+    # Same walk as pullall: one extra level in organizational directories.
+    while IFS= read -r -d '' repo; do
+      scan "$repo"
+    done < <(find "${PROJECTS_DIR}/" -maxdepth 2 -mindepth 1 -type d \
+      \( -exec test -e '{}/.git' \; -o -exec test -L '{}/.git' \; \) -prune \
+      -print0 | sort -z)
+  fi
+}
+
+# Open pull requests, listed, and open issues, counted per repository, for
+# the signed-in user's repositories checked out here: two REST calls each,
+# eight at a time.
+github_repo() {
+  local repo=$1 prs total
+  prs=$(gh api "repos/$repo/pulls?state=open&per_page=100" \
+    --jq ".[] | \"  ${repo#*/}#\\(.number) \\(.title)\"" 2>/dev/null) || {
+    printf 'FAILED %s\n' "$repo"
+    return 0
+  }
+  total=$(gh api "repos/$repo" --jq .open_issues_count 2>/dev/null) || total=0
+  # open_issues_count counts pull requests too.
+  total=$(( total - $(grep -c . <<< "$prs") ))
+  [[ -n "$prs" ]] && printf 'PR\t%s\n' "$prs"
+  (( total > 0 )) && printf 'ISSUES\t%s %s\n' "${repo#*/}" "$total"
+  return 0
+}
+
+github() {
+  local out failed prs issues login
+  (( ${#repos[@]} )) || return 0
+  # Only the signed-in user's repositories: an upstream clone isn't our work.
+  login=$(gh api user --jq .login 2>/dev/null) || {
+    printf 'GitHub unreachable or gh signed out\n' >&2
+    return 2
+  }
+  export -f github_repo
+  out=$(printf '%s\n' "${repos[@]}" | grep -i "^$login/" | sort -u |
+    xargs -P 8 -I{} bash -c 'github_repo "$1"' _ {})
+  prs=$(sed -n 's/^PR\t//; /^  /p' <<< "$out")
+  issues=$(sed -n 's/^ISSUES\t//p' <<< "$out" | sort | paste -sd ',' - | sed 's/,/, /g')
+  failed=$(sed -n 's/^FAILED //p' <<< "$out" | paste -sd ' ' -)
+  [[ -n "$prs" ]] && { printf 'Open pull requests:\n%s\n' "$prs"; found=1; }
+  [[ -n "$issues" ]] && printf 'Open issues: %s\n' "$issues"
+  if [[ -n "$failed" ]]; then
+    printf 'GitHub unreachable for: %s\n' "$failed" >&2
+    return 2
+  fi
+  return 0
+}
+
+case "${1:-}" in
+  '')
+    scan_local
+    exit "$found"
+    ;;
+  --github)
+    found=0
+    scan_local >/dev/null
+    found=0
+    github || exit 2
+    exit "$found"
+    ;;
+  --all)
+    failed=0
+    hosts=$("$script_dir/run_all_hosts" --list) || exit 2
+    while IFS= read -r host; do
+      printf '== %s\n' "$host"
+      if [[ "$host" == "$(hostname -s)" ]]; then
+        before=$found
+        found=0
+        scan_local
+        result=$found
+        (( before )) && found=1
+      else
+        "$script_dir/run_all_hosts" --host "$host" --capture \
+          '. ~/.zshrc >/dev/null 2>&1; openwork'
+        result=$?
+      fi
+      case "$result" in
+        0) printf '  nothing hanging\n' ;;
+        1) found=1 ;;
+        *) printf '  FAILED (exit %s)\n' "$result" >&2; failed=1 ;;
+      esac
+    done <<< "$hosts"
+    printf '== GitHub\n'
+    github || failed=1
+    (( failed )) && exit 2
+    exit "$found"
+    ;;
+  -h|--help)
+    sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    printf 'Usage: openwork [--all | --github]\n' >&2
+    exit 2
+    ;;
+esac
