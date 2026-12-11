@@ -12,9 +12,8 @@
 #
 # GitHub is limited to the repositories checked out here (their origin), so
 # old repositories with nothing local stay out of it.
-# Scans what pullall pulls (~/dotfiles, ~/sannux-data/docs and infra, the
-# checkouts under ~/sannux-data/services and PROJECTS_DIR) plus
-# ~/sannux-data/agents. A checkout with no remote reports no unpushed commits.
+# Scans what pullall pulls (~/dotfiles, ~/sannux-data/docs, infra and agents,
+# the checkouts under ~/sannux-data/services and PROJECTS_DIR). A checkout with no remote reports no unpushed commits.
 # Exit status: 0 nothing hangs, 1 something does, 2 a host or GitHub failed.
 # Test: python3 -m unittest tests.test_openwork
 

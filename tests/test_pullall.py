@@ -159,6 +159,7 @@ class PullAllTests(unittest.TestCase):
   def test_private_checkouts_are_pulled_only_when_present(self):
     (self.home / "sannux-data" / "docs").mkdir(parents=True)
     (self.home / "sannux-data" / "infra").mkdir(parents=True)
+    (self.home / "sannux-data" / "agents").mkdir(parents=True)
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn(
@@ -166,14 +167,15 @@ class PullAllTests(unittest.TestCase):
     )
     self.repository(self.home / "sannux-data" / "docs")
     self.repository(self.home / "sannux-data" / "infra")
+    self.repository(self.home / "sannux-data" / "agents")
     result = self.run_pullall()
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn(
-      "3 updated, 0 dirty, 0 non-repository, 0 local-only, 0 failed", result.stdout
+      "4 updated, 0 dirty, 0 non-repository, 0 local-only, 0 failed", result.stdout
     )
     self.assertEqual(
       (self.home / "pulls").read_text().splitlines(),
-      ["dotfiles", "dotfiles", "docs", "infra"],
+      ["dotfiles", "dotfiles", "docs", "infra", "agents"],
     )
 
   def test_service_checkouts_are_pulled_but_not_nested_ones(self):
