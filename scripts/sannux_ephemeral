@@ -125,6 +125,33 @@ refresh_pi_resources() (
   printf 'Refreshed current Pi resources from %s\n' "$host_agent_dir"
 )
 
+# The host's Claude Code runs agent_delete_guard from ~/dotfiles, which the
+# container can't see. Copy the current guard into each run's home and add its
+# PreToolUse hook there, so the persistent home needs no copy that goes stale.
+install_claude_delete_guard() {
+  local run_home="${1:?Set the run home}"
+  mkdir -p "$run_home/.claude/hooks"
+  install -m 0755 "$dotfiles_dir/scripts/agent_delete_guard" \
+    "$run_home/.claude/hooks/agent_delete_guard"
+  python3 - "$run_home/.claude/settings.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+command = "/home/agent/.claude/hooks/agent_delete_guard"
+entries = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
+if not any(
+  hook.get("command") == command for entry in entries for hook in entry.get("hooks", [])
+):
+  entries.append(
+    {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]}
+  )
+path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
 if [[ "${1:-}" == "--refresh-pi-resources" ]]; then
   refresh_pi_resources
   exit $?
@@ -190,6 +217,9 @@ case $template in
     # Pi's copy carries its own nested Codex login, separate from the
     # standalone Codex home. Token refreshes in the copy are discarded.
     cp -a "$persistent_home"/. "$tmp_home"/
+    if [[ "$template" == claude-code ]]; then
+      install_claude_delete_guard "$tmp_home"
+    fi
     shift
     ;;
   *)

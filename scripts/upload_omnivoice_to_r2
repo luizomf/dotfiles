@@ -5,7 +5,6 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=/dev/null
 source "${OM_PATHS_FILE:-${script_dir}/../config/paths.sh}"
-readonly AUTOMATION_ROOT="${AUTOMATION_ROOT:-${HOME}/.codex/automations/daily-paper-llm-roundup}"
 if [[ -n "${OMNIVOICE_ENV_FILE:-}" ]]; then
   readonly ENV_FILE="$OMNIVOICE_ENV_FILE"
 elif [[ -f "${HOME}/.env" ]]; then
@@ -16,7 +15,9 @@ fi
 readonly POSTS_ROOT="${POSTS_ROOT:-$PROJECTS_DIR/otaviomiranda.com.br/src/content/posts}"
 readonly OMNIVOICE_DIR="${OMNIVOICE_DIR:-$PROJECTS_DIR/omnivoicetts}"
 readonly AUDIO_PATH="${OMNIVOICE_AUDIO_PATH:-$OMNIVOICE_DIR/outputs/daily-paper/final.opus}"
-readonly QUEUE_DIR="${QUEUE_DIR:-${AUTOMATION_ROOT}/hooks/on-end/tts}"
+# Daily Paper's trusted TTS queue; its run-pending-tts.sh exports QUEUE_DIR,
+# and this default matches daily-paper's lib/host-paths.sh for manual runs.
+readonly QUEUE_DIR="${QUEUE_DIR:-${DAILY_PAPER_RUNTIME_ROOT:-${HOME}/.local/state/daily-paper}/hooks/on-end/tts}"
 readonly MARKER_PATH="${OMNIVOICE_MARKER:-}"
 readonly NODE_BIN="${NODE_BIN:-${HOME}/.local/share/nvm-default/bin/node}"
 readonly UV_BIN="${UV_BIN:-${HOME}/.local/bin/uv}"

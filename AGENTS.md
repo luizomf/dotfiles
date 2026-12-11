@@ -18,7 +18,8 @@ Ubuntu, and Fedora/Asahi: not a unified application or framework.
   `$HOME` and those variables, not machine-specific absolute paths.
 - `scripts/agent_delete_guard`: the agent-harness PreToolUse hook that blocks
   recursive deletes reaching `/` or a home directory. The user's harness
-  settings wire it in, so edits take effect immediately.
+  settings wire it in, so edits take effect immediately; `sannux_ephemeral`
+  copies it into every Sannux `claude-code` run.
 - `.scratch/`: ignored scratch space.
 
 ## Live checkout

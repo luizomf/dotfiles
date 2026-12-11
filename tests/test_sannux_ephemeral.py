@@ -67,6 +67,16 @@ class SannuxEphemeralTests(unittest.TestCase):
                         Path(os.environ["AUTH_SNAPSHOT"]).write_text(json.dumps(snapshot))
                         files = [str(p.relative_to(home)) for p in home.rglob("*")]
                         Path(os.environ["HOME_LISTING"]).write_text(json.dumps(files))
+                        settings = home / ".claude/settings.json"
+                        guard = home / ".claude/hooks/agent_delete_guard"
+                        loaded = None
+                        if settings.exists():
+                            loaded = json.loads(settings.read_text())
+                        Path(os.environ["CLAUDE_SNAPSHOT"]).write_text(json.dumps({
+                            "settings": loaded,
+                            "guard": guard.read_text() if guard.exists() else None,
+                            "guard_executable": os.access(guard, os.X_OK),
+                        }))
                 """
       ),
       encoding="utf-8",
@@ -82,6 +92,7 @@ class SannuxEphemeralTests(unittest.TestCase):
       "DOCKER_LOG": str(self.docker_log),
       "AUTH_SNAPSHOT": str(self.root / "auth-snapshot.json"),
       "HOME_LISTING": str(self.root / "home-listing.json"),
+      "CLAUDE_SNAPSHOT": str(self.root / "claude-snapshot.json"),
       "PATH": f"{self.fake_bin}{os.pathsep}{os.environ['PATH']}",
     }
 
@@ -181,6 +192,73 @@ class SannuxEphemeralTests(unittest.TestCase):
         )
         self.assertEqual(run_home.parent, Path(f"{home}.ephemeral-runs"))
         self.assertFalse(run_home.exists())
+
+  def test_claude_code_run_gets_the_current_delete_guard_hook(self) -> None:
+    # The host hook path (~/dotfiles) doesn't exist in the container, so each
+    # run's home gets the guard and its PreToolUse hook; other templates don't.
+    guard = (REPOSITORY / "scripts" / "agent_delete_guard").read_text(encoding="utf-8")
+    command = "/home/agent/.claude/hooks/agent_delete_guard"
+    for template in ("claude-code", "agy"):
+      with self.subTest(template=template):
+        home = self.root / "agent-homes" / template
+        (home / ".claude").mkdir(parents=True)
+        settings = home / ".claude" / "settings.json"
+        settings.write_text('{"theme": "dark"}', encoding="utf-8")
+        template_dir = self.sannux / "templates" / template
+        template_dir.mkdir()
+        (template_dir / ".env").write_text(
+          f"AGENT_HOME_PATH={home}\n", encoding="utf-8"
+        )
+
+        result = self.run_script(template, "-p", "hello")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        snapshot = json.loads(
+          (self.root / "claude-snapshot.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+          json.loads(settings.read_text(encoding="utf-8")), {"theme": "dark"}
+        )
+        if template == "agy":
+          self.assertEqual(snapshot["settings"], {"theme": "dark"})
+          self.assertIsNone(snapshot["guard"])
+          continue
+        self.assertEqual(snapshot["guard"], guard)
+        self.assertTrue(snapshot["guard_executable"])
+        self.assertEqual(snapshot["settings"]["theme"], "dark")
+        self.assertEqual(
+          snapshot["settings"]["hooks"]["PreToolUse"],
+          [
+            {
+              "matcher": "Bash",
+              "hooks": [{"type": "command", "command": command, "timeout": 10}],
+            }
+          ],
+        )
+
+  def test_claude_code_guard_hook_is_added_once(self) -> None:
+    home = self.root / "agent-homes" / "claude-code"
+    (home / ".claude").mkdir(parents=True)
+    command = "/home/agent/.claude/hooks/agent_delete_guard"
+    existing = {
+      "hooks": {
+        "PreToolUse": [
+          {"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}
+        ]
+      }
+    }
+    (home / ".claude" / "settings.json").write_text(
+      json.dumps(existing), encoding="utf-8"
+    )
+    template_dir = self.sannux / "templates" / "claude-code"
+    template_dir.mkdir()
+    (template_dir / ".env").write_text(f"AGENT_HOME_PATH={home}\n", encoding="utf-8")
+
+    result = self.run_script("claude-code", "-p", "hello")
+
+    self.assertEqual(result.returncode, 0, result.stderr)
+    snapshot = json.loads((self.root / "claude-snapshot.json").read_text("utf-8"))
+    self.assertEqual(snapshot["settings"], existing)
 
   def test_shell_mode_keeps_ephemeral_mounts_and_replaces_only_entrypoint(
     self,
