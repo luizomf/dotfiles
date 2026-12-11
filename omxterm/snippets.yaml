@@ -99,9 +99,9 @@ snippets:
     description: Set a simple reminder using omqueue.
     execute: false
 
-  - name: Upgrade VPS Servers (KVMs)
+  - name: Upgrade VPS Servers
     body: |+
-      for server in kvm2 kvm4 kvm8; do
+      for server in discovery leonov; do
         prline -c " "
 
         loginfo "Server: $server"
