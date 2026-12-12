@@ -331,7 +331,7 @@ def grep_patterns(args: list[str]) -> tuple[set[str], list[str] | None, list[str
 def names_only(pattern: str) -> bool:
   """A `grep -o` pattern that matches a name at line start and stops at `=`."""
   body = pattern.removesuffix("=")
-  if not body.startswith("^") or re.search(r"\.|\\S|\\W", body):
+  if not body.startswith("^") or re.search(r"\.|\||\\[SWDsd]", body):
     return False
   if "=" in re.sub(r"\[[^\]]*\]", "", body) or "[:" in body:
     return False
@@ -343,7 +343,15 @@ def names_only(pattern: str) -> bool:
   return True
 
 
-def grep_hides(args: list[str]) -> bool:
+def matches_anything(pattern: str) -> bool:
+  """`A|^`, `A\\|`, `(A)?`: some branch matches every line."""
+  if re.search(r"\)[?*]|\)\{0", pattern):
+    return True
+  branches = re.split(r"\\?\|", re.sub(r"\[[^\]]*\]", "x", pattern))
+  return any(not re.search(r"[A-Za-z0-9_]{3}", b.strip("()")) for b in branches)
+
+
+def grep_hides(args: list[str]) -> bool:  # noqa: C901, PLR0911
   """True when this grep can't show a secret's line.
 
   It can't when it prints no lines (-c, -q, -l), only names (-o with a pattern
@@ -353,12 +361,15 @@ def grep_hides(args: list[str]) -> bool:
   flags, patterns, _ = grep_patterns(args)
   if flags & GREP_QUIET:
     return True
-  if flags & {"v", "--invert-match"} or not patterns:
-    return False
+  context = {"-A", "-B", "-C", "--context", "--after-context", "--before-context"}
+  if flags & ({"v", "--invert-match"} | context) or not patterns:
+    return False  # inverted, or showing the lines around a match
   ignore_case = bool(flags & {"i", "--ignore-case"})
   for pattern in patterns:
     if "o" in flags and names_only(pattern):
       continue
+    if matches_anything(pattern):
+      return False
     anchored = re.fullmatch(
       r"\^(?:export )?(?:\(([\w|]+)\)|(\w+))=[\w.:/@+-]*", pattern
     )
@@ -379,22 +390,34 @@ def grep_hides(args: list[str]) -> bool:
   return True
 
 
+def option_values(args: list[str], option: str) -> list[str]:
+  """Values of `-d X` or `-dX`."""
+  out: list[str] = []
+  for n, word in enumerate(args):
+    if word == option and n + 1 < len(args):
+      out.append(args[n + 1])
+    elif word.startswith(option) and word != option:
+      out.append(word[len(option) :])
+  return out
+
+
 def keeps_names(name: str, args: list[str]) -> bool:
   """cut, sed or awk that keep only what comes before `=`."""
   flags, values, positional = split_args(name, args)
   if name == "cut":
-    fields = [v for v in values if re.fullmatch(r"1", v)]
-    bad = {"-c", "-b", "c", "b", "--complement"}
-    return bool(fields) and "=" in values and not flags & bad
+    delimiter, fields = option_values(args, "-d"), option_values(args, "-f")
+    bad = {"-c", "-b", "c", "b", "--complement", "--output-delimiter"}
+    return delimiter == ["="] and fields == ["1"] and not flags & bad
   if name == "sed":
-    scripts = values if "-e" in flags else positional[:1]
+    scripts = values if flags & {"-e", "--expression"} else positional[:1]
     return bool(scripts) and all(
-      re.fullmatch(r"\s*s(.)=\.\*\$?\1[^\\&]*\1g?p?\s*", s) for s in scripts
+      re.fullmatch(r"\s*s(.)=\.\*\$?\1(?:(?!\1)[^\\&;])*\1g?p?\s*", s) for s in scripts
     )
   if name in {"awk", "gawk"}:
     program = positional[0] if positional else ""
     printing = re.fullmatch(r"\s*\{\s*print\s+\$1\s*;?\s*\}\s*", program)
-    return "=" in values and bool(printing)
+    assigns = any(re.match(r"\w+=", w) for w in positional[1:])
+    return values == ["="] and bool(printing) and not assigns
   return False
 
 
@@ -506,7 +529,7 @@ def top_level_subs(subs: list[str]) -> list[str]:
   """
   top: list[str] = []
   for sub in subs:
-    inner = sub.count("$(") - sub.count("$((") + sub.count("`") // 2
+    inner = sub.count(P.SUBST) + sub.count(P.MKTEMP)  # already replaced
     if inner:
       del top[-inner:]
     top.append(sub)
@@ -542,6 +565,10 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
   if (leak := env_leak(io.args)) is not None:
     return leak
   words: list[str] = P.unwrap(io.args)
+  while words and words[0] in {"{", "(", "!"}:  # `time { cat .env; }`
+    words = words[1:]
+  if words and words[0].startswith("("):
+    words = [words[0].lstrip("("), *words[1:]]
   if not words:
     return None
   name, args = Path(words[0]).name, words[1:]
@@ -733,6 +760,8 @@ def openers(raw: list[str]) -> int:
   """Groups a command opens: `{`, `if`, `for`..., and each leading `(`."""
   count = 0
   for word in raw:
+    if word in {"time", "!", "nohup", "command"}:
+      continue
     if word in GROUP_OPENERS:
       count += 1
     elif word.startswith("(") and not word.startswith("(("):

@@ -135,6 +135,22 @@ class SecretTests(unittest.TestCase):
       "{ env; } 2>/dev/null",
       '{ cat .env; grep -E "(a|b)" x >/dev/null; }',
       "grep -E '^PORT=|^' .env",
+      'D=$(dirname "$(realpath x)"); echo "$(cat .env)"',
+      "grep -A99 '^PORT=' .env",
+      "grep --context=99 '^PORT=' .env",
+      "env | grep -A200 '^HOME='",
+      "grep -E 'FAKE_VERSION|^' .env",
+      "grep 'FAKE_VERSION\\|' .env",
+      "grep -E '(FAKE_VERSION)?' .env",
+      "grep -E 'DB_HOST|DB_USER|' .env",
+      "time (cat .env)",
+      "time { cat .env; }",
+      "grep -oE '^[A-Z_]+|[^=]+$' .env",
+      "grep -oP '^\\D*' .env",
+      "cut -d' ' -f1 --output-delimiter== .env",
+      "awk -F= '{print $1}' OFS== FS=: .env",
+      "sed 's/=.*//;N;s/x/y/' .env",
+      "sed --expression=p 's/=.*//' .env",
       "env | grep -E '^HOME=|.'",
       "grep '^PORT=\\|TOKEN' .env",
       "(cat .env; echo x >/dev/null)",
@@ -375,6 +391,10 @@ class SharedCheckoutTests(unittest.TestCase):
     self.assertTrue(self.decide(f"(cd {self.other}) && git add -A"))
     self.assertTrue(self.decide("X=$(git add -A)"))
     self.assertTrue(self.decide(f"cd {self.shared} && X=$(git add -A)", self.other))
+    nested = 'echo "$(echo "$(date)")"; '
+    self.assertTrue(
+      self.decide(f"{nested}cd {self.shared} && X=$(git add -A)", self.other)
+    )
     self.assertEqual(self.decide(f"cd {self.other} && X=$(git add -A)"), "")
     self.assertTrue(self.decide(f"git add {self.shared}"))
     self.assertTrue(self.decide("git add $PWD"))
