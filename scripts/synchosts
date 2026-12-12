@@ -192,6 +192,20 @@ project_excludes=(
   --exclude='.mypy_cache/'
   --exclude='.ruff_cache/'
   --exclude='*.ephemeral-runs/'
+  # Claude Code's per-repo runtime state (locks, schedules, worktrees): it
+  # belongs to the host whose session wrote it. A synced copy shows up as
+  # untracked work on the other hosts (`openwork`), since only the writer's
+  # .git/info/exclude hides it.
+  --exclude='.claude/scheduled_tasks.lock'
+  --exclude='.claude/scheduled_tasks.json'
+  --exclude='.claude/routines/.state/'
+  --exclude='.claude/worktrees/'
+  --exclude='.claude/checkpoints/'
+  --exclude='.claude/mailbox/'
+  --exclude='.claude/agent-registry.json'
+  --exclude='.claude/agent-memory-local'
+  --exclude='.claude/first-run'
+  --exclude='.claude/assistant-daemon-state.json'
 )
 
 # Paths are relative to each machine's own home, never the sender's absolute home.
