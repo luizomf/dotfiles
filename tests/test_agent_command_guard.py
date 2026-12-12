@@ -133,6 +133,16 @@ class SecretTests(unittest.TestCase):
       "{ echo head; security find-generic-password -s x -w; }",
       "(cat .env; echo) | sort",
       "{ env; } 2>/dev/null",
+      "grep -E '^PORT=|^' .env",
+      "env | grep -E '^HOME=|.'",
+      "grep '^PORT=\\|TOKEN' .env",
+      "(cat .env; echo x >/dev/null)",
+      "( (cat .env) )",
+      "grep -o '^[[:print:]]*' .env",
+      "grep -o '^[ -~]*' .env",
+      "grep DATABASE_URL .env",
+      "cut -d= -f1 --complement .env",
+      "awk -F= '{print $1} END{print}' .env",
       "printenv PGPASSWORD",
       "grep -vE 'PASSWORD|SECRET|KEY' .env",
       "grep -i immich .env",
@@ -227,6 +237,10 @@ class SecretTests(unittest.TestCase):
       '{ echo head; echo "$(security find-generic-password -s x -w)"; } > out.csv',
       'v=$(security find-generic-password -s x -w); echo "t=$(date +%T)"',
       "(printenv FAKE_TOKEN; echo) | wc -c",
+      "sed -n 's/=.*//p' .env",
+      "if true; then cat .env; fi > /dev/null",
+      "for i in 1 2; do cat .env; done > /dev/null",
+      "{ { cat .env; }; } > /dev/null",
       'echo "$API_KEY_FILE $TOKEN_URL $CREDENTIALS_DIRECTORY"',
       "docker inspect --type network bridge",
       "cat /etc/accreditation.txt",
@@ -291,6 +305,9 @@ class SharedCheckoutTests(unittest.TestCase):
       "git commit -m x -- .",
       "git commit -m x -- ':/'",
       "git stash",
+      "git stash push -m x",
+      "git checkout .",
+      "git checkout -f",
       "git reset --hard",
       "git clean -fd",
       "git checkout -- .",
@@ -333,6 +350,9 @@ class SharedCheckoutTests(unittest.TestCase):
       "git mv a.md b.md && git commit -m 'move' -- a.md b.md",
       "git rm old.md && git commit -m 'drop' -- old.md",
       "git rebase --continue",
+      "git stash pop",
+      "git clean -fdn",
+      "git checkout main",
       'for f in a.md b.md; do git add "$f"; done',
       "git add -A -n . | head",
       "git status",
@@ -351,6 +371,8 @@ class SharedCheckoutTests(unittest.TestCase):
     )
     self.assertTrue(self.decide(f"(cd {self.other}) && git add -A"))
     self.assertTrue(self.decide("X=$(git add -A)"))
+    self.assertTrue(self.decide(f"cd {self.shared} && X=$(git add -A)", self.other))
+    self.assertEqual(self.decide(f"cd {self.other} && X=$(git add -A)"), "")
     self.assertTrue(self.decide(f"git add {self.shared}"))
     self.assertTrue(self.decide("git add $PWD"))
 
@@ -429,6 +451,9 @@ class GitHubTests(unittest.TestCase):
         mine,
       ),
       ("gh pr create -f -R luizomf/tool", fork),
+      ('REPO=luizomf/dotfiles; gh issue create -R "$REPO" -t x -b y', mine),
+      ('gh api "repos/$OWNER/$REPO/issues" -f title=x', mine),
+      ("gh issue close 3 -c 'https://github.com/upstream-org/tool/pull/9 fixed'", mine),
     ):
       with self.subTest(command=command):
         self.assertEqual(decide(command, cwd), "", command)

@@ -333,9 +333,14 @@ def names_only(pattern: str) -> bool:
   body = pattern.removesuffix("=")
   if not body.startswith("^") or re.search(r"\.|\\S|\\W", body):
     return False
-  if "=" in re.sub(r"\[\^[^\]]*\]", "", body):
+  if "=" in re.sub(r"\[[^\]]*\]", "", body) or "[:" in body:
     return False
-  return all("=" in c for c in re.findall(r"\[\^([^\]]*)\]", body))
+  for negated, chars in re.findall(r"\[(\^?)([^\]]*)\]", body):
+    ranges = re.findall(r"(.)-(.)", chars)
+    spans = "=" in chars or any(a <= "=" <= b for a, b in ranges)
+    if spans != bool(negated):  # a class must exclude `=`
+      return False
+  return True
 
 
 def grep_hides(args: list[str]) -> bool:
@@ -354,17 +359,18 @@ def grep_hides(args: list[str]) -> bool:
   for pattern in patterns:
     if "o" in flags and names_only(pattern):
       continue
-    anchored = re.fullmatch(r"\^\(?([\w|]+)\)?=.*", pattern)
+    anchored = re.fullmatch(r"\^(?:\(([\w|]+)\)|(\w+))=[\w.:/@+-]*", pattern)
     if anchored and not any(
       SECRET_WORD_RE.search(n) or is_secret_name(n)
-      for n in anchored.group(1).split("|")
+      for n in (anchored.group(1) or anchored.group(2)).split("|")
     ):
       continue
-    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9_]*", pattern) if len(w) > 2]  # noqa: PLR2004
+    literal = re.sub(r"\[(?:\[:\w+:\]|[^\]])*\]", " ", pattern)  # drop classes
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9_]*", literal) if len(w) > 2]  # noqa: PLR2004
     if not words:
       return False
     for word in words:
-      if SECRET_WORD_RE.search(word):
+      if SECRET_WORD_RE.search(word) or is_secret_name(word):
         return False
       if not FULL_NAME_RE.fullmatch(word) and (ignore_case or word.isupper()):
         return False
@@ -376,16 +382,17 @@ def keeps_names(name: str, args: list[str]) -> bool:
   flags, values, positional = split_args(name, args)
   if name == "cut":
     fields = [v for v in values if re.fullmatch(r"1", v)]
-    return bool(fields) and "=" in values and not flags & {"-c", "-b", "c", "b"}
+    bad = {"-c", "-b", "c", "b", "--complement"}
+    return bool(fields) and "=" in values and not flags & bad
   if name == "sed":
     scripts = values if "-e" in flags else positional[:1]
     return bool(scripts) and all(
-      re.fullmatch(r"\s*s(.)=\.\*\$?\1[^\\&]*\1g?\s*", s) for s in scripts
+      re.fullmatch(r"\s*s(.)=\.\*\$?\1[^\\&]*\1g?p?\s*", s) for s in scripts
     )
   if name in {"awk", "gawk"}:
     program = positional[0] if positional else ""
-    fields = set(re.findall(r"\$(\w+)", program))
-    return "=" in values and fields == {"1"} and "print" in program
+    printing = re.fullmatch(r"\s*\{\s*print\s+\$1\s*;?\s*\}\s*", program)
+    return "=" in values and bool(printing)
   return False
 
 
@@ -716,6 +723,39 @@ def nested(script: str, cwd: Path | None) -> Leak | None:
     return None
 
 
+GROUP_OPENERS = {"{", "if", "for", "while", "until", "case", "select"}
+GROUP_CLOSERS = {"}", "fi", "done", "esac"}
+
+
+def openers(raw: list[str]) -> int:
+  """Groups a command opens: `{`, `if`, `for`..., and each leading `(`."""
+  count = 0
+  for word in raw:
+    if word in GROUP_OPENERS:
+      count += 1
+    elif word.startswith("(") and not word.startswith("(("):
+      count += len(word) - len(word.lstrip("("))
+      if word.strip("("):
+        break
+    else:
+      break
+  return count
+
+
+def closers(raw: list[str]) -> tuple[int, list[str]]:
+  """(groups a command closes, the words after the last closer).
+
+  The words after `)`, `}`, `fi` or `done` redirect the whole group's output.
+  """
+  count, last = 0, -1
+  for n, word in enumerate(raw):
+    if word in GROUP_CLOSERS and (n == 0 or raw[n - 1] in GROUP_CLOSERS):
+      count, last = count + 1, n
+    elif word.endswith(")") and not word.startswith("$("):
+      count, last = count + len(word) - len(word.rstrip(")")), n
+  return count, raw[last + 1 :] if last >= 0 else []
+
+
 def judge_secrets(command: str, cwd: Path | None) -> Leak | None:  # noqa: C901, PLR0912
   """The first secret that would reach the screen, by pipeline.
 
@@ -736,15 +776,19 @@ def judge_secrets(command: str, cwd: Path | None) -> Leak | None:  # noqa: C901,
     part = P.segment(raw, shell)
     if part.opens:
       shell.subshells.append(shell.cwd)
-    groups += [[] for _ in range(int(part.opens) + int(raw[0] == "{"))]
+    groups += [[] for _ in range(openers(raw))]
     if part.words:
-      prefix = len(part.words) - len(P.unwrap(part.words))
-      skipped = sum(w.count(P.SUBST) for w in part.words[:prefix])
-      pipeline.append((part.words, subs[skipped:]))
-    for _ in range(part.closes + int(raw[0] == "}")):
+      words = [part.words[0].lstrip("("), *part.words[1:]]
+      if words[-1].endswith(")") and not words[-1].startswith("$"):
+        words[-1] = words[-1].rstrip(")")
+      prefix = len(words) - len(P.unwrap(words))
+      skipped = sum(w.count(P.SUBST) for w in words[:prefix])
+      pipeline.append((words, subs[skipped:]))
+    count, after = closers(raw)
+    for _ in range(count):
       if groups:
         inside = groups.pop()
-        if not streams(part.words).stdout_hidden:
+        if not streams(after).stdout_hidden:
           closed += [(len(pipeline), leak) for leak in inside]
     closes += part.closes
     if sep in {"|", "|&"}:
@@ -899,17 +943,19 @@ def git_rule(words: list[str], shell: Any) -> str | None:  # noqa: ANN401, C901,
     " files (`git restore -- <your files>`); `git pull --rebase --autostash`"
     " keeps theirs."
   )
-  if sub == "stash" and args[:1] not in (["list"], ["show"]):
+  keeps = (["list"], ["show"], ["pop"], ["apply"], ["branch"])
+  if sub == "stash" and args[:1] not in keeps:
     return lose
   if sub == "reset" and "--hard" in args:
     return lose
-  if sub == "clean" and any(
-    re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*|--force", w) for w in args
-  ):
+  flags = "".join(w[1:] for w in options if re.fullmatch(r"-[a-zA-Z]+", w))
+  dry = "n" in flags or "--dry-run" in options
+  if sub == "clean" and ("f" in flags or "--force" in options) and not dry:
+    return lose
+  if sub == "checkout" and ("f" in flags or "--force" in options):
     return lose
   if sub in {"checkout", "restore"} and any(
-    broad(w, where, top, shell)
-    for w in paths or (positional if sub == "restore" else [])
+    broad(w, where, top, shell) for w in paths or positional
   ):
     return lose
   return None
@@ -947,7 +993,7 @@ def remote_owners(where: Path | None) -> set[str]:
     match = re.match(
       r"(?:[a-z+]+://(?:[^@/]+@)?[^/]+/|[^@/:]+@[^:/]+:|[^/:]+:)([^/]+)/", url
     )
-    if match and not url.startswith(("/", ".", "file:")):
+    if match and "github" in url.lower():
       owners.add(match.group(1).lower())
   return owners
 
@@ -964,6 +1010,8 @@ def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  
   positional: list[str] = []
   is_api = args[:1] == ["api"]
   takes = GH_API_VALUE_OPTIONS if is_api else GH_VALUE_OPTIONS
+  if args[1:2] == ["close"]:
+    takes = takes | {"-c", "--comment"}
   rest = args[1:] if is_api else args[2:]
   while rest:
     word, rest = rest[0], rest[1:]
@@ -1002,7 +1050,7 @@ def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  
     return None
   env_repo = next((w.split("=", 1)[1] for w in raw if w.startswith("GH_REPO=")), "")
   owner = owner or repo_owner(env_repo)
-  named = bool(owner) and owner != "{owner}"
+  named = bool(owner) and not re.search(r"[${}]", owner)  # `$REPO`: unknown
   owners = {owner} if named else remote_owners(cwd)
   outside = sorted(o for o in owners if o not in GH_OWNERS)
   if not outside:
@@ -1025,10 +1073,13 @@ def judge_rules(command: str, cwd: Path | None) -> str | None:  # noqa: C901
   ctx = P.Scan()
   shell = P.Shell(cwd)
   commands = P.split_commands(command, ctx)
-  for sub in ctx.subs:  # `X=$(gh pr create)` still runs
-    if reason := judge_rules(sub, cwd):
-      return reason
+  queue = top_level_subs(ctx.subs)
   for raw, _sep in commands:
+    count = sum(w.count(P.SUBST) for w in raw)
+    subs, queue = queue[:count], queue[count:]
+    for sub in subs:  # `X=$(gh pr create)` still runs, where it stands
+      if reason := judge_rules(sub, shell.cwd):
+        return reason
     part = P.segment(raw, shell)
     if part.opens:
       shell.subshells.append(shell.cwd)
