@@ -571,7 +571,10 @@ def secret_value(value: str, random_ok: bool = False) -> bool:  # noqa: FBT001, 
   value = re.sub(r"(?i)\bsha\d+:[0-9a-f]+", "", value)  # image and file digests
   for raw in re.split(r"[\s'\"]+", value):
     word = raw.strip("=,;()[]{}")
-    for piece in [word, *re.split(r"[/:@?&=,;#(){}\[\]]+", word)]:
+    pieces = re.split(r"[/:@?&=,;#(){}\[\]]+", word)
+    if credential_prefix(word) or (not random_ok and base64_secret(word)):
+      return True
+    for piece in pieces:
       if credential_prefix(piece):
         return True
       if random_ok:

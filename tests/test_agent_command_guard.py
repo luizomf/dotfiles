@@ -386,6 +386,7 @@ class EnvFileContentTests(unittest.TestCase):
       "ZONE=ASIA_PACIFIC_SOUTHEAST_1",
       "PKG=sk-learn-contrib-extras-2",
       "LINK=https://example.com/docs?page=2",
+      "CERT_SHA256=" + ":".join(f"{i * 37 % 256:02X}" for i in range(32)),
     ):
       with self.subTest(line=line):
         self.assertFalse(self.guard.secret_line(line))
