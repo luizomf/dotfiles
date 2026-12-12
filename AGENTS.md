@@ -20,6 +20,10 @@ Ubuntu, and Fedora/Asahi: not a unified application or framework.
   recursive deletes reaching `/` or a home directory. The user's harness
   settings wire it in, so edits take effect immediately; `sannux_ephemeral`
   copies it into every Sannux `claude-code` run.
+- `scripts/agent_command_guard`: its sibling hook, wired the same way (not into
+  Sannux runs): blocks commands that print secret values, broad `git add` or
+  `git commit` in shared checkouts, and `gh` writes outside the owner's repos.
+  It loads its shell parser from `agent_delete_guard`.
 - `.scratch/`: ignored scratch space.
 
 ## Live checkout

@@ -1,0 +1,366 @@
+# Copyright (c) 2026 Otávio Miranda
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+GUARD = REPOSITORY / "scripts/agent_command_guard"
+# It loads its shell parser from scripts/agent_delete_guard, so a change there
+# runs these tests too.
+
+
+def decide(
+  command: str = "",
+  cwd: Path = REPOSITORY,
+  env: dict[str, str] | None = None,
+  file_path: str = "",
+) -> str:
+  """Return the deny reason, or "" when the hook lets the call run."""
+  tool_input = {"command": command} if command else {"file_path": file_path}
+  # Safe: runs the guard itself, which only reads the command.
+  result = subprocess.run(  # noqa: S603
+    [sys.executable, str(GUARD)],
+    input=json.dumps({"tool_input": tool_input, "cwd": str(cwd)}),
+    env={**os.environ, **(env or {})},
+    capture_output=True,
+    text=True,
+    check=True,
+  )
+  if not result.stdout.strip():
+    return ""
+  output = json.loads(result.stdout)["hookSpecificOutput"]
+  assert output["permissionDecision"] == "deny"
+  return output["permissionDecisionReason"]
+
+
+class SecretTests(unittest.TestCase):
+  def test_blocks_commands_that_print_secret_values(self):
+    for command in (
+      "env",
+      "env -u FAKE_NAME",
+      "printenv",
+      "printenv FAKE_API_KEY",
+      "printenv | grep -i proxy",
+      "env | grep TOKEN",
+      "env | sort",
+      "sudo env",
+      "rtk env",
+      "export",
+      "export -p",
+      "declare -px",
+      "set",
+      "declare -p FAKE_TOKEN",
+      'echo "$FAKE_API_KEY"',
+      "echo ${FAKE_TOKEN}",
+      'printf "%s\\n" "${FAKE_SECRET:0:8}"',
+      "security find-generic-password -a me -s fake -w",
+      "security find-internet-password -s example.com -w | head -1",
+      "security find-generic-password -s fake -g >/dev/null",
+      "tmux show-environment",
+      "tmux showenv -g",
+      "tmux show-environment -g FAKE_TOKEN",
+      "docker inspect web",
+      "docker container inspect web",
+      "podman inspect web",
+      "docker inspect -f '{{json .Config}}' web",
+      "docker inspect --format='{{.Config.Env}}' web",
+      "docker compose config",
+      "docker exec web printenv FAKE_API_KEY",
+      "docker exec -it -u root web env",
+      "ssh host 'printenv FAKE_TOKEN'",
+      "ssh -p 2222 host cat .env",
+      "bash -c 'cat .env'",
+      "cat .env",
+      "cat ./app/.env.local",
+      "cat prod.env",
+      "less .env",
+      "head -n 5 .env",
+      "tail .env.production",
+      "grep KEY .env",
+      "rg TOKEN .env",
+      "diff .env .env.example",
+      "cat < .env",
+      "cat ~/.codex/auth.json",
+      "jq . ~/.pi/agent/auth.json",
+      "jq -r .token auth.json",
+      "cat ~/.config/gh/hosts.yml",
+      "cat /etc/fedora-network.cred",
+      "sudo cat /etc/credstore/app",
+      "cat ~/.netrc",
+      "cat ~/.ssh/id_ed25519",
+      "cd /tmp && cat .env",
+      "grep THRESHOLD guard.env",
+      "grep -vE 'PASSWORD|SECRET|KEY' .env",
+      "grep -i immich .env",
+      "grep -E 'FAKE_TOKEN|URL' .env",
+      "env | grep -i omnews",
+      "docker exec web env | grep -i -E 'signup|invit'",
+      "ls; cat .env",
+      "echo hi\ncat .env",
+    ):
+      with self.subTest(command=command):
+        self.assertTrue(decide(command).startswith("Blocked"), command)
+
+  def test_lets_through_what_shows_no_value(self):
+    for command in (
+      "env | cut -d= -f1",
+      "env | cut -d= -f1 | sort",
+      "env | cut -d= -f1 | grep -i proxy",
+      "printenv | cut -d= -f1",
+      "env -u FAKE_NAME some-command --flag",
+      "env FAKE_VAR=1 some-command",
+      "env -i PATH=/usr/bin true",
+      "command -v env",
+      "which printenv",
+      "printenv PATH",
+      "printenv HOME SHELL",
+      "env | wc -l",
+      "env > /tmp/env.txt",
+      "printenv | grep -c TOKEN",
+      "env | grep -q FAKE_TOKEN && echo yes",
+      "export FAKE_VAR=1",
+      "export PATH=$HOME/bin:$PATH",
+      "declare -A map",
+      "set -euo pipefail",
+      'echo "$PATH"',
+      'echo "$SSH_AUTH_SOCK"',
+      'echo "${#FAKE_API_KEY}"',
+      'echo "${FAKE_API_KEY:+set}"',
+      'echo "$TOKENIZERS_PARALLELISM"',
+      '[ -n "$FAKE_API_KEY" ] && echo set',
+      'printf "%s" "$FAKE_TOKEN" | cred set FAKE_TOKEN',
+      'printf "%s" "$FAKE_TOKEN" | wc -c',
+      'echo "export FAKE_TOKEN=$FAKE_TOKEN" >> ~/.scratch-profile',
+      "secret-proxy check FAKE_API_KEY",
+      "cred run FAKE_TOKEN -- some-command",
+      "cred list",
+      'curl -H "Authorization: Bearer $FAKE_API_KEY" https://example.com',
+      'TOKEN=$(security find-generic-password -a "$USER" -s fake -w) some-command',
+      "security find-generic-password -s fake >/dev/null && echo found",
+      "security find-generic-password -s fake -w | wc -c",
+      "security find-generic-password -s fake -w > /dev/null",
+      "tmux show-environment | cut -d= -f1",
+      "tmux show-environment -g TERM",
+      "docker inspect -f '{{.State.Status}}' web",
+      "docker inspect --format '{{json .State}}' web",
+      "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f1",
+      "docker compose config --services",
+      "docker compose config -q",
+      "docker exec web ls /app",
+      "docker ps",
+      "ssh host uptime",
+      "ssh host 'env | cut -d= -f1'",
+      "cat .env.example",
+      "cat .env.sample .env.template",
+      "cat example.env",
+      "cut -d= -f1 .env",
+      "grep -c . .env",
+      "grep -l FAKE_TOKEN .env",
+      "wc -l .env",
+      "jq keys ~/.codex/auth.json",
+      "jq 'paths | map(tostring) | join(\".\")' auth.json",
+      "cat .env | cut -d= -f1",
+      "set -a; . ./.env; set +a; some-command",
+      "cat inventory/hosts.yml",
+      "cat ~/.ssh/id_ed25519.pub",
+      "cat /etc/hosts",
+      "cat README.md",
+      "grep -n '^IMMICH_VERSION=' .env",
+      "grep -E '^(UPLOAD_LOCATION|DB_DATA_LOCATION)' .env",
+      "grep -rn inkling ~/.config/*.env",
+      "env | grep -o '^IMMICH[A-Z_]*'",
+      "tmux show-environment | grep OMXTERM_PANE",
+      'for pass in 1 2; do echo "run $pass"; done',
+      'for key in a b; do echo "${key}"; done',
+      'git commit -m "guard: block cat .env and printenv KEY" -- scripts/x',
+      "cat > notes.txt <<'EOF'\ncat .env\nprintenv FAKE_TOKEN\nEOF",
+      "python3 - <<'EOF'\nprint('env')\nEOF",
+      "grep -rn 'printenv' scripts",
+      "echo 'unbalanced",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(decide(command), "", command)
+
+  def test_messages_teach_the_safe_alternative(self):
+    reason = decide("printenv FAKE_API_KEY")
+    self.assertIn("env | cut -d= -f1", reason)
+    self.assertIn("secret-proxy check NAME", reason)
+    self.assertIn("cred run NAME -- COMMAND", reason)
+    self.assertIn("cut -d= -f1 FILE", decide("cat .env"))
+    self.assertIn("$(security", decide("security find-generic-password -s x -w"))
+
+  def test_read_tool_on_credential_files(self):
+    self.assertIn("Blocked", decide(file_path=str(Path.home() / ".codex/auth.json")))
+    self.assertIn("Blocked", decide(file_path="/srv/app/.env"))
+    self.assertEqual(decide(file_path="/srv/app/.env.example"), "")
+    self.assertEqual(decide(file_path=str(GUARD)), "")
+
+
+class SharedCheckoutTests(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    root = Path(self.tmp.name)
+    self.shared = root / "wiki"
+    self.other = root / "project"
+    for repo in (self.shared, self.other):
+      (repo / "sub").mkdir(parents=True)
+      (repo / ".git").mkdir()
+    self.env = {"AGENT_SHARED_CHECKOUTS": str(self.shared)}
+
+  def decide(self, command: str, cwd: Path | None = None) -> str:
+    return decide(command, cwd or self.shared, self.env)
+
+  def test_blocks_commands_that_sweep_in_other_agents_edits(self):
+    for command in (
+      "git add -A",
+      "git add --all",
+      "git add .",
+      "git add -u",
+      "git add -Av",
+      "git add -- .",
+      "git add :/",
+      "git commit -a -m wip",
+      "git commit -am wip",
+      "git commit --all -m wip",
+      'git commit -m "wiki: fix links"',
+      "git commit --amend --no-edit",
+      "git commit -m x --",
+      "rtk git commit -m x",
+      "git add a.md && git commit -m x && git push",
+    ):
+      with self.subTest(command=command):
+        reason = self.decide(command)
+        self.assertIn("shared checkout", reason)
+        self.assertIn("-- <files>", reason)
+
+  def test_follows_cd_and_git_c_into_the_shared_checkout(self):
+    self.assertTrue(self.decide(f"cd {self.shared} && git add -A", self.other))
+    self.assertTrue(self.decide(f"git -C {self.shared} commit -m x", self.other))
+    self.assertTrue(self.decide("git add .", self.shared / "sub"))
+    self.assertTrue(
+      self.decide(f"bash -c 'cd {self.shared} && git add -A'", self.other)
+    )
+
+  def test_lets_through_named_files(self):
+    for command in (
+      (
+        "git add a.md b.md && git commit -m 'wiki: x' -- a.md b.md"
+        " && git pull --rebase --autostash && git push"
+      ),
+      "git commit -m \"$(cat <<'EOF'\nwiki: x\n\nbody\nEOF\n)\" -- a.md",
+      "git add -A sub/a.md",
+      "git add sub/",
+      "git commit --amend --no-edit -- a.md",
+      "git commit -F /tmp/msg -- a.md",
+      "git commit -m '-a looks like a flag' -- a.md",
+      "git mv a.md b.md && git commit -m 'move' -- a.md b.md",
+      "git rm old.md && git commit -m 'drop' -- old.md",
+      "git rebase --continue",
+      "git add -A -n . | head",
+      "git status",
+      "git pull --rebase --autostash",
+      "git log --all --oneline",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.decide(command), "", command)
+
+  def test_other_checkouts_are_not_shared(self):
+    self.assertEqual(self.decide("git add -A && git commit -am x", self.other), "")
+    self.assertEqual(self.decide(f"cd {self.other} && git add .", self.shared), "")
+
+  def test_a_merge_in_progress_commits_what_is_staged(self):
+    (self.shared / ".git/MERGE_HEAD").write_text("0" * 40)
+    self.assertEqual(self.decide("git commit --no-edit"), "")
+    self.assertTrue(self.decide("git add -A"))
+
+
+class GitHubTests(unittest.TestCase):
+  def repo(self, *remotes: str) -> Path:
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    path = Path(tmp.name)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)  # noqa: S603, S607
+    for n, url in enumerate(remotes):
+      name = "origin" if n == 0 else f"remote{n}"
+      subprocess.run(  # noqa: S603
+        ["git", "-C", str(path), "remote", "add", name, url],  # noqa: S607
+        check=True,
+      )
+    return path
+
+  def test_blocks_writes_outside_the_owner(self):
+    mine = self.repo("git@github.com:luizomf/dotfiles.git")
+    fork = self.repo(
+      "git@github.com:luizomf/tool.git", "https://github.com/upstream-org/tool.git"
+    )
+    for command, cwd in (
+      ("gh issue create -R upstream-org/tool --title x --body y", mine),
+      ("gh pr create --repo=upstream-org/tool --fill", mine),
+      ("gh issue comment https://github.com/upstream-org/tool/issues/1 -b x", mine),
+      ("gh api repos/upstream-org/tool/issues -f title=x", mine),
+      ("gh api -X POST repos/upstream-org/tool/pulls", mine),
+      ("gh pr create --fill", fork),
+      ("gh issue create --title x --body y", fork),
+      ("GH_REPO=upstream-org/tool gh issue create -t x -b y", mine),
+    ):
+      with self.subTest(command=command):
+        reason = decide(command, cwd)
+        self.assertIn("outside luizomf/*", reason)
+        self.assertIn("--repo luizomf/REPO", reason)
+
+  def test_lets_through_reads_and_own_repos(self):
+    mine = self.repo("git@github.com:luizomf/dotfiles.git")
+    fork = self.repo(
+      "git@github.com:luizomf/tool.git", "https://github.com/upstream-org/tool.git"
+    )
+    for command, cwd in (
+      ("gh issue create --title x --body y", mine),
+      ("gh pr create --fill", mine),
+      ("gh pr create --fill --repo luizomf/tool", fork),
+      ("gh issue create -R github.com/luizomf/tool -t x -b y", fork),
+      ("gh issue view 3", fork),
+      ("gh pr list -R upstream-org/tool", mine),
+      ("gh api repos/upstream-org/tool/issues", mine),
+      ("gh api graphql -f query='{viewer{login}}'", fork),
+      ("AGENT_GH_EXTERNAL_OK=1 gh issue create -R upstream-org/tool -t x", mine),
+      ("gh issue create -R luizomf/dotfiles -t x -b y", REPOSITORY),
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(decide(command, cwd), "", command)
+
+
+class HookTests(unittest.TestCase):
+  def test_bad_input_passes(self):
+    for payload in ("", "not json", "[]", '{"tool_input": 3}', '{"tool_input": {}}'):
+      result = subprocess.run(  # noqa: S603
+        [sys.executable, str(GUARD)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        check=True,
+      )
+      self.assertEqual(result.stdout, "")
+
+  def test_codex_argv_commands(self):
+    result = subprocess.run(  # noqa: S603
+      [sys.executable, str(GUARD)],
+      input=json.dumps(
+        {"tool_input": {"command": ["bash", "-lc", "printenv FAKE_TOKEN"]}}
+      ),
+      capture_output=True,
+      text=True,
+      check=True,
+    )
+    self.assertIn("Blocked", result.stdout)
+
+
+if __name__ == "__main__":
+  unittest.main()

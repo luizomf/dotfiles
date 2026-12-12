@@ -1,0 +1,810 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Otávio Miranda
+"""PreToolUse hook: stop commands that leak secrets or step on other agents.
+
+Wired next to agent_delete_guard (Claude Code, Codex, and Pi through an
+extension). It reads the hook JSON on stdin and, when a Bash command or a file
+read matches one of these rules, prints a deny decision whose reason says what
+to run instead:
+
+- secrets: output that would put a secret value in the transcript (`printenv
+  KEY`, bare `env`, `security ... -w`, `tmux show-environment`, `docker
+  inspect`, `cat .env`, reading `auth.json`). Output that never reaches the
+  screen passes: `X=$(security ... -w)`, `> file`, `| cut -d= -f1`, `| wc`.
+- shared checkouts (SHARED_CHECKOUTS): `git add -A`/`.`, `git commit -a`, or a
+  `git commit` without `-- <files>`, which sweep in other agents' edits.
+- GitHub: `gh` issue/PR writes aimed outside the allowed owners (a fork's `gh`
+  defaults to its upstream).
+
+An anti-accident guard, not a sandbox: it reads the command without running it,
+with agent_delete_guard's parser, and lets through anything it can't read.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+HOME = Path.home()
+SHARED_CHECKOUTS = [
+  Path(p).expanduser()
+  for p in os.environ.get(
+    "AGENT_SHARED_CHECKOUTS", "~/sannux-data/docs:~/sannux-data/infra"
+  ).split(":")
+  if p
+]
+GH_OWNERS = set(os.environ.get("AGENT_GH_OWNERS", "luizomf").split(","))
+GH_EXTERNAL_OK = "AGENT_GH_EXTERNAL_OK"
+
+# Environment names that hold secrets, by convention upper case: TOKEN alone,
+# or KEY after a prefix (`OPENAI_API_KEY`); a loop's `$key` or `$pass` is not.
+SECRET_NAME_RE = re.compile(
+  r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|CREDENTIALS?|COOKIE)(?:_|$)"
+  r"|_(?:KEY|PASS|PAT|AUTH|DSN)(?:_|$)"
+)
+# A grep pattern word that could match a secret's line.
+SECRET_WORD_RE = re.compile(
+  r"TOKEN|SECRET|PASS|KEY|AUTH|CRED|COOKIE|DSN", re.IGNORECASE
+)
+FULL_NAME_RE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+GREP_VALUE_OPTIONS = {
+  "-A",
+  "-B",
+  "-C",
+  "-m",
+  "-d",
+  "-D",
+  "-g",
+  "-t",
+  "-T",
+  "-M",
+  "-j",
+  "--glob",
+  "--type",
+  "--type-not",
+  "--include",
+  "--exclude",
+  "--exclude-dir",
+  "--max-count",
+  "--context",
+  "--after-context",
+  "--before-context",
+}
+NOT_SECRET_NAMES = {"SSH_AUTH_SOCK", "GPG_AGENT_INFO"}
+# `$NAME` or `${NAME...}`, but not `${#NAME}` (a length) or `${NAME:+x}`.
+VAR_USE_RE = re.compile(r"\$(?:\{([A-Za-z_]\w*)(?!\w)(?!:?\+)|([A-Za-z_]\w*))")
+# Commands that pass their input to the screen: a printer piped into them
+# still prints. Anything else in the pipe (cut, wc, sed, a program) consumes it.
+PASS_THROUGH = {
+  "cat",
+  "bat",
+  "head",
+  "tail",
+  "sort",
+  "uniq",
+  "less",
+  "more",
+  "tee",
+  "column",
+  "nl",
+  "fold",
+  "tac",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+}
+GREP_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
+GREP_QUIET_LONG = {
+  "--count",
+  "--quiet",
+  "--silent",
+  "--files-with-matches",
+  "--files-without-match",
+}
+FILE_READERS = (PASS_THROUGH - {"tee", "sort", "uniq", "column", "fold"}) | {
+  "strings",
+  "xxd",
+  "hexdump",
+  "od",
+  "diff",
+  "jq",
+}
+ENV_TEMPLATES = {"example", "sample", "template", "dist", "tpl", "defaults"}
+CREDENTIAL_NAMES = {
+  "auth.json",
+  "credentials.json",
+  ".netrc",
+  ".git-credentials",
+  ".pypirc",
+  ".pgpass",
+  ".envrc",
+}
+SSH_VALUE_OPTIONS = set("BbcDEeFIiJLlmOoPpQRSWw")
+DOCKER_EXEC_VALUE_OPTIONS = {
+  "-e",
+  "--env",
+  "--env-file",
+  "-u",
+  "--user",
+  "-w",
+  "--workdir",
+  "--detach-keys",
+}
+GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+GIT_RULE = (
+  'git add <files> && git commit -m "<msg>" -- <files> &&'
+  " git pull --rebase --autostash && git push"
+)
+SAFE_WAYS = (
+  " Names only: `env | cut -d= -f1`; one plain variable: `printenv NAME`."
+  ' Is it set: `[ -n "$NAME" ] && echo set`.'
+  " Does the key work: `secret-proxy check NAME`. To use it, put `$NAME` in the"
+  " command that needs it, or `cred run NAME -- COMMAND`."
+)
+
+
+def load_parser() -> Any:  # noqa: ANN401 - a module loaded by path
+  """agent_delete_guard's shell reader: scan, split, segment, unwrap, track."""
+  sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
+  path = Path(__file__).resolve().with_name("agent_delete_guard")
+  loader = importlib.machinery.SourceFileLoader("agent_delete_guard", str(path))
+  spec = importlib.util.spec_from_loader(loader.name, loader)
+  if spec is None:
+    raise ImportError(path)
+  module = importlib.util.module_from_spec(spec)
+  sys.modules[loader.name] = module  # dataclasses look their module up
+  loader.exec_module(module)
+  return module
+
+
+P: Any = load_parser()
+
+
+def show(words: list[str]) -> str:
+  text = " ".join(words)
+  return text if len(text) <= 60 else text[:57] + "..."  # noqa: PLR2004
+
+
+def is_secret_name(name: str) -> bool:
+  return name not in NOT_SECRET_NAMES and bool(SECRET_NAME_RE.search(name))
+
+
+# --- where a command's output goes ---------------------------------------------
+
+
+@dataclass
+class Streams:
+  args: list[str]  # the words without redirections
+  stdout_hidden: bool  # `> file`, `> /dev/null`
+  stderr_hidden: bool  # `2> file`
+  stdin: str  # `< file`
+
+
+def streams(words: list[str]) -> Streams:
+  args: list[str] = []
+  out = err = False
+  stdin = ""
+  skip = False
+  for n, word in enumerate(words):
+    if skip:
+      skip = False
+      continue
+    match = re.fullmatch(r"(\d*)(>>?|>\||<)(.*)", word, re.DOTALL)
+    if not match or word == "<<<":
+      args.append(word)
+      continue
+    fd, op, target = match.groups()
+    if not target:
+      target = words[n + 1] if n + 1 < len(words) else ""
+      skip = True
+    if op == "<":
+      stdin = target
+    elif not target.startswith("__fd__"):  # `>&2` still shows
+      out = out or fd in {"", "1"}
+      err = err or fd == "2"
+  return Streams(args, out, err, stdin)
+
+
+def consumes(words: list[str]) -> bool:
+  """True when output piped into this command no longer reaches the screen."""
+  if not words:
+    return False
+  name = Path(words[0]).name
+  if streams(words).stdout_hidden:
+    return True
+  if name not in PASS_THROUGH:
+    return True
+  if name in GREP_COMMANDS:
+    return grep_hides_secrets(words[1:])
+  return False
+
+
+@dataclass
+class Grep:
+  flags: set[str]  # short letters and long options
+  patterns: list[str] | None  # None: from a file (-f)
+  files: list[str]
+
+
+def grep_call(args: list[str]) -> Grep:
+  flags: set[str] = set()
+  patterns: list[str] | None = []
+  positional: list[str] = []
+  rest = list(args)
+  while rest:
+    word, rest = rest[0], rest[1:]
+    if word == "--":
+      positional += rest
+      break
+    if word in {"-e", "--regexp"} and rest:
+      patterns = None if patterns is None else [*patterns, rest[0]]
+      rest = rest[1:]
+    elif word in {"-f", "--file"}:
+      patterns, rest = None, rest[1:]
+    elif word in GREP_VALUE_OPTIONS:
+      rest = rest[1:]
+    elif word.startswith("--"):
+      flags.add(word.split("=", 1)[0])
+    elif word.startswith("-") and len(word) > 1:
+      flags |= set(word[1:])
+    else:
+      positional.append(word)
+  if patterns == [] and positional:
+    patterns, positional = [positional[0]], positional[1:]
+  return Grep(flags, patterns, positional)
+
+
+def grep_hides_secrets(args: list[str]) -> bool:
+  """Can this grep's output hold a secret's line? False when it may.
+
+  It can't when it prints no lines (-c, -q, -l), only names (-o with a pattern
+  that stops before `=`), or lines matching full non-secret names
+  (`^IMMICH_VERSION=`) or a lower-case value (`inkling`, without -i).
+  """
+  grep = grep_call(args)
+  if grep.flags & ({"c", "q", "l", "L"} | GREP_QUIET_LONG):
+    return True
+  if grep.flags & {"v", "--invert-match"} or not grep.patterns:
+    return False
+  ignore_case = bool(grep.flags & {"i", "--ignore-case"})
+  for pattern in grep.patterns:
+    if "o" in grep.flags and not re.search(r"\.|=|\[\^|\\S", pattern):
+      continue
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z0-9_]*", pattern) if len(w) > 2]  # noqa: PLR2004
+    if not words:
+      return False
+    for word in words:
+      if SECRET_WORD_RE.search(word):
+        return False
+      if not FULL_NAME_RE.fullmatch(word) and (ignore_case or word.isupper()):
+        return False
+  return True
+
+
+# --- secrets ------------------------------------------------------------------
+
+
+@dataclass
+class Leak:
+  reason: str
+  stream: str = "stdout"  # where the value goes
+
+
+def credential_file(word: str, cwd: Path | None) -> bool:
+  path = Path(os.path.expanduser(word))  # noqa: PTH111
+  name = path.name
+  if name in CREDENTIAL_NAMES:
+    return True
+  if name == ".env" or name.endswith(".env"):
+    return not any(f".{t}." in f".{name}" for t in ENV_TEMPLATES)
+  if name.startswith(".env."):
+    return name.split(".")[-1] not in ENV_TEMPLATES
+  if name == "hosts.yml":  # gh's token file, not an Ansible inventory
+    parent = path.parent if path.parent != Path() else None
+    if parent is None and cwd is not None:
+      parent = cwd
+    return parent is not None and parent.name == "gh"
+  if re.fullmatch(r"id_(rsa|dsa|ecdsa|ed25519)(_sk)?", name):
+    return True
+  text = str(path)
+  return text.startswith(("/etc/", "/private/etc/")) and "cred" in text
+
+
+def file_leak(name: str, args: list[str], io: Streams, cwd: Path | None) -> Leak | None:
+  files = [w for w in args if not w.startswith("-")]
+  if name in GREP_COMMANDS:
+    if grep_hides_secrets(args):
+      return None
+    files = grep_call(args).files
+  if name == "jq":
+    if not files:
+      return None
+    query, files = files[0], files[1:]
+    if re.search(r"\b(keys|paths|length|type|has)\b", query):
+      return None
+  if io.stdin and name != "jq":
+    files.append(io.stdin)
+  for word in files:
+    if credential_file(word, cwd):
+      return Leak(
+        f"Blocked: `{name} {word}` prints a credential file into the"
+        " transcript. See its shape without values: `cut -d= -f1 FILE` (env"
+        " files) or `jq keys FILE` (JSON); one setting by its full name: `grep"
+        " '^SOME_SETTING=' FILE`. To use the values, load them in the"
+        " command that needs them (`set -a; . ./.env; set +a; COMMAND`) or"
+        " `cred run NAME -- COMMAND`. Templates such as `.env.example` are fine."
+      )
+  return None
+
+
+def env_leak(words: list[str]) -> Leak | None:
+  """Bare `env` (only options and assignments) prints the environment."""
+  if P.unwrap(words) or not any(Path(w).name == "env" for w in words):
+    return None
+  return Leak(
+    "Blocked: `env` without a command prints every value in the environment,"
+    " API keys included, into the transcript." + SAFE_WAYS
+  )
+
+
+def secret_names(words: list[str]) -> list[str]:
+  return [w for w in words if not w.startswith("-") and is_secret_name(w)]
+
+
+def leak_of(  # noqa: C901, PLR0911, PLR0912
+  raw: list[str],
+  cwd: Path | None,
+  ctx: Any,  # noqa: ANN401
+) -> Leak | None:
+  """Does this simple command print a secret (to stdout or stderr)?"""
+  if raw[:1] == ["command"] and set(raw[1:2]) & {"-v", "-V"}:
+    return None  # `command -v env` looks the name up
+  if (leak := env_leak(raw)) is not None:
+    return leak
+  words = P.unwrap(raw)
+  if not words:
+    return None
+  io = streams(words)
+  name, args = Path(words[0]).name, io.args[1:]
+  plain = [w for w in args if not w.startswith("-")]
+  if name == "printenv":
+    shown = secret_names(plain)
+    if not plain or shown:
+      what = f"`printenv {shown[0]}`" if shown else "`printenv`"
+      return Leak(
+        f"Blocked: {what} prints a secret value into the transcript." + SAFE_WAYS
+      )
+  elif name in {"export", "declare", "typeset", "set"}:
+    lists = all(re.fullmatch(r"-[pxg]+", w) for w in args) and (
+      name != "set" or not args
+    )
+    shown = secret_names([w.split("=", 1)[0] for w in plain]) if "-p" in args else []
+    if (lists and name != "set") or (name == "set" and not args) or shown:
+      return Leak(
+        f"Blocked: `{show(words)}` lists variables with their values, API keys"
+        " included." + SAFE_WAYS
+      )
+  elif name in {"echo", "printf", "print"}:
+    for word in args:
+      for match in VAR_USE_RE.finditer(word):
+        var = match.group(1) or match.group(2)
+        if is_secret_name(var):
+          return Leak(
+            f"Blocked: `{name} ...${var}` prints a secret value into the"
+            f' transcript. Is it set: `[ -n "${var}" ] && echo set`; its'
+            f" length: `echo ${{#{var}}}`. Does the key work: `secret-proxy"
+            f" check {var}`."
+          )
+  elif (
+    name == "security"
+    and args[:1]
+    and args[0].startswith(("find-generic-password", "find-internet-password"))
+  ):
+    flags = "".join(w[1:] for w in args if re.fullmatch(r"-[a-zA-Z]+", w))
+    stream = "stdout" if "w" in flags else "stderr" if "g" in flags else ""
+    if stream:
+      return Leak(
+        "Blocked: `security find-...-password -w` (or `-g`) prints the"
+        " password into the transcript. Capture it where it's used:"
+        ' `TOKEN=$(security find-generic-password -a "$USER" -s NAME -w)'
+        " COMMAND`, or `cred run NAME -- COMMAND`. To check it exists, drop -w:"
+        " `security find-generic-password -s NAME >/dev/null && echo found`.",
+        stream,
+      )
+  elif name == "security" and args[:1] == ["dump-keychain"] and "-d" in args:
+    return Leak("Blocked: `security dump-keychain -d` prints every password.")
+  elif name == "tmux" and args[:1] and args[0] in {"show-environment", "showenv"}:
+    names = [w for w in args[1:] if not w.startswith("-")]
+    if not names or secret_names(names):
+      return Leak(
+        "Blocked: `tmux show-environment` prints values, API keys included."
+        " Names only: `tmux show-environment | cut -d= -f1`; one plain"
+        " variable: `tmux show-environment NAME`."
+      )
+  elif name in {"docker", "podman"}:
+    return docker_leak(name, args, ctx)
+  elif name == "docker-compose":
+    return docker_leak("docker", ["compose", *args], ctx)
+  elif name == "ssh":
+    return nested(ssh_command(args), cwd)
+  elif name in P.SHELLS:
+    script = P.shell_script(words, ctx)
+    return nested(script, cwd) if script else None
+  elif name == "eval":
+    return nested(" ".join(args), cwd)
+  elif name in FILE_READERS:
+    return file_leak(name, args, io, cwd)
+  return None
+
+
+def docker_leak(name: str, args: list[str], ctx: Any) -> Leak | None:  # noqa: ANN401
+  if args[:1] == ["container"]:
+    args = args[1:]
+  if args[:1] == ["inspect"]:
+    formats = [
+      w.split("=", 1)[1] if "=" in w else args[n + 1] if n + 1 < len(args) else ""
+      for n, w in enumerate(args)
+      if w in {"-f", "--format"} or w.startswith("--format=")
+    ]
+    if not formats or any(re.search(r"Env|json \.(Config)?\s*}}", f) for f in formats):
+      return Leak(
+        f"Blocked: `{name} inspect` prints the container's environment"
+        " (Config.Env), secrets included. Ask for the field you need:"
+        f" `{name} inspect -f '{{{{.State.Status}}}}' NAME`; env names only:"
+        f" `{name} inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}'"
+        " NAME | cut -d= -f1`."
+      )
+  if args[:2] == ["compose", "config"]:
+    listing = {"--services", "--volumes", "--images", "--profiles", "--networks"}
+    if not set(args[2:]) & (listing | {"-q", "--quiet", "--hash"}):
+      return Leak(
+        "Blocked: `docker compose config` prints the resolved file, values from"
+        " .env included. List what you need: `docker compose config --services`"
+        " (or --volumes, --images), or `-q` to validate."
+      )
+  if args[:1] == ["exec"]:
+    rest = args[1:]
+    while rest and rest[0].startswith("-"):
+      option, rest = rest[0], rest[1:]
+      if option in DOCKER_EXEC_VALUE_OPTIONS and rest:
+        rest = rest[1:]
+    return leak_of(rest[1:], None, ctx) if len(rest) > 1 else None
+  return None
+
+
+def ssh_command(args: list[str]) -> str:
+  """The remote command in `ssh [options] host command...`."""
+  rest = list(args)
+  while rest and rest[0].startswith("-"):
+    option, rest = rest[0], rest[1:]
+    if len(option) == 2 and option[1] in SSH_VALUE_OPTIONS and rest:  # noqa: PLR2004
+      rest = rest[1:]
+  return " ".join(rest[1:])
+
+
+def nested(script: str, cwd: Path | None) -> Leak | None:
+  """A leak inside `bash -c S` or `ssh host S` reaches this command's output."""
+  if not script.strip():
+    return None
+  try:
+    return judge_secrets(script, cwd)
+  except Exception:  # noqa: BLE001 - unreadable: let it run
+    return None
+
+
+def judge_secrets(command: str, cwd: Path | None) -> Leak | None:
+  """The first secret that would reach the screen, by pipeline."""
+  ctx = P.Scan()
+  commands: list[tuple[list[str], str]] = P.split_commands(command, ctx)
+  shell = P.Shell(cwd)
+  pipeline: list[list[str]] = []
+  for raw, sep in commands:
+    words: list[str] = P.segment(raw, shell).words
+    if words:
+      pipeline.append(words)
+    if sep in {"|", "|&"}:
+      continue
+    for n, member in enumerate(pipeline):
+      leak = leak_of(member, shell.cwd, ctx)
+      if leak is None:
+        continue
+      io = streams(member)
+      hidden = io.stdout_hidden if leak.stream == "stdout" else io.stderr_hidden
+      if not hidden and not any(consumes(w) for w in pipeline[n + 1 :]):
+        return leak
+    for member in pipeline:
+      if member:
+        P.track(P.unwrap(member) or member, shell)
+    pipeline = []
+  return None
+
+
+# --- shared checkouts -----------------------------------------------------------
+
+
+def toplevel(path: Path) -> Path | None:
+  for candidate in (path, *path.parents):
+    if (candidate / ".git").exists():
+      return candidate
+  return None
+
+
+def shared_checkout(path: Path | None) -> Path | None:
+  top = toplevel(path) if path else None
+  if top is None:
+    return None
+  for shared in SHARED_CHECKOUTS:
+    if top.resolve() == shared.resolve():
+      return shared
+  return None
+
+
+def git_call(words: list[str], cwd: Path | None) -> tuple[str, list[str], Path | None]:
+  """(subcommand, its arguments, the directory git runs in)."""
+  rest = words[1:]
+  where = cwd
+  while rest and rest[0].startswith("-"):
+    option, rest = rest[0], rest[1:]
+    if option in GIT_VALUE_OPTIONS and rest:
+      value, rest = rest[0], rest[1:]
+      if option == "-C":
+        target = Path(os.path.expanduser(value))  # noqa: PTH111
+        where = target if target.is_absolute() else (where / target if where else None)
+  return (rest[0] if rest else ""), rest[1:], where
+
+
+def in_progress(top: Path) -> bool:
+  """A merge, cherry-pick or rebase commits what is staged: let it."""
+  git = top / ".git"
+  names = (
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+  )
+  return git.is_dir() and any((git / name).exists() for name in names)
+
+
+def short_flags(word: str, takes_value: str) -> str:
+  """Letters of a `-abc` cluster up to the first option that takes a value."""
+  if not re.fullmatch(r"-[a-zA-Z]+", word):
+    return ""
+  out = ""
+  for letter in word[1:]:
+    out += letter
+    if letter in takes_value:
+      break
+  return out
+
+
+def git_rule(words: list[str], cwd: Path | None) -> str | None:  # noqa: C901, PLR0911
+  sub, args, where = git_call(words, cwd)
+  if sub not in {"add", "commit"}:
+    return None
+  shared = shared_checkout(where)
+  if shared is None:
+    return None
+  place = (
+    f"~/{shared.relative_to(HOME)}" if shared.is_relative_to(HOME) else str(shared)
+  )
+  tail = (
+    f" {place} is a shared checkout: other agents edit it at the same time, and"
+    f" their staged or unstaged edits would go into your commit. Name your files:"
+    f" `{GIT_RULE}`."
+  )
+  dashdash = args.index("--") if "--" in args else len(args)
+  options, paths = args[:dashdash], args[dashdash + 1 :]
+  if sub == "add":
+    dry_run = any("n" in short_flags(w, "") for w in options)
+    if dry_run or "--dry-run" in options:
+      return None
+    broad = {"-A", "--all", "-u", "--update", "--no-ignore-removal"}
+    positional = [w for w in options if not w.startswith("-")] + paths
+    if any(w in {".", "./", ":/", ":", "*", ":/*"} for w in positional):
+      return f"Blocked: `git add {' '.join(args)}` stages the whole tree." + tail
+    if not positional and any(
+      w in broad or set(short_flags(w, "")) & {"A", "u"} for w in options
+    ):
+      return f"Blocked: `git add {' '.join(args)}` stages every change." + tail
+    return None
+  # commit
+  skip = False
+  for word in options:
+    if skip:
+      skip = False
+      continue
+    flags = short_flags(word, "mFCcSt")
+    if word in {"--all", "-a"} or "a" in flags:
+      return "Blocked: `git commit -a` commits every modified file." + tail
+    skip = bool(flags) and flags[-1] in "mFCct" and word.endswith(flags[-1])
+    skip = skip or word in {"--message", "--file", "--author", "--date"}
+  top = toplevel(where) if where else None
+  if not paths and not any(w.startswith("--pathspec-from-file") for w in options):
+    if top is not None and in_progress(top):
+      return None
+    return (
+      "Blocked: `git commit` without `-- <files>` commits everything staged." + tail
+    )
+  return None
+
+
+# --- GitHub ---------------------------------------------------------------------
+
+
+def repo_owner(value: str) -> str:
+  """OWNER from `OWNER/REPO`, `HOST/OWNER/REPO` or a github.com URL."""
+  parts = [p for p in re.sub(r"^https?://", "", value).split("/") if p]
+  if len(parts) >= 3 and "." in parts[0]:  # noqa: PLR2004 - a host first
+    parts = parts[1:]
+  return parts[0] if parts else ""
+
+
+def remote_owners(where: Path | None) -> set[str]:
+  if where is None or not where.is_dir():
+    return set()
+  try:
+    result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+      ["git", "-C", str(where), "remote", "-v"],  # noqa: S607
+      capture_output=True,
+      text=True,
+      timeout=3,
+      check=False,
+    )
+  except (OSError, subprocess.SubprocessError):
+    return set()
+  return set(re.findall(r"github\.com[:/]([^/\s]+)/", result.stdout))
+
+
+def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  # noqa: C901
+  if any(w.startswith(f"{GH_EXTERNAL_OK}=") for w in raw):
+    return None
+  args = words[1:]
+  writes = {"create", "comment", "edit", "close", "reopen", "review", "merge"}
+  writes |= {"lock", "ready", "delete", "transfer", "pin"}
+  if args[:1] in (["issue"], ["pr"]) and args[1:2] and args[1] in writes:
+    action = f"gh {args[0]} {args[1]}"
+  elif args[:1] == ["api"] and any(re.match(r"/?repos/", w) for w in args[1:]):
+    method = next(
+      (
+        args[n + 1]
+        for n, w in enumerate(args)
+        if w in {"-X", "--method"} and n + 1 < len(args)
+      ),
+      "",
+    ).upper()
+    fields = any(w in {"-f", "-F", "--field", "--raw-field", "--input"} for w in args)
+    if method not in {"POST", "PUT", "PATCH", "DELETE"} and not (fields and not method):
+      return None
+    action = "gh api " + method.lower() if method else "gh api (POST)"
+  else:
+    return None
+  owner = ""
+  for n, word in enumerate(args):
+    if word in {"-R", "--repo"} and n + 1 < len(args):
+      owner = repo_owner(args[n + 1])
+    elif word.startswith("--repo="):
+      owner = repo_owner(word.split("=", 1)[1])
+    elif re.match(r"(https?://)?github\.com/", word):
+      owner = owner or repo_owner(word)
+    elif args[0] == "api" and re.match(r"/?repos/", word):
+      owner = owner or word.split("repos/", 1)[1].split("/")[0]
+  env_repo = next((w.split("=", 1)[1] for w in raw if w.startswith("GH_REPO=")), "")
+  owner = owner or repo_owner(env_repo)
+  named = bool(owner) and owner != "{owner}"
+  owners = {owner} if named else remote_owners(cwd)
+  outside = sorted(o for o in owners if o not in GH_OWNERS)
+  if not outside:
+    return None
+  allowed = ", ".join(f"{o}/*" for o in sorted(GH_OWNERS))
+  why = "names" if named else "would pick from this checkout's remotes"
+  return (
+    f"Blocked: `{action}` {why} a repo outside {allowed} ({', '.join(outside)})."
+    f" Post only to {allowed}: pass `--repo {min(GH_OWNERS)}/REPO`."
+    " Writing elsewhere (an upstream issue or PR) needs the owner's yes first;"
+    f" with it, prefix the command with `{GH_EXTERNAL_OK}=1`."
+  )
+
+
+# --- the hook -------------------------------------------------------------------
+
+
+def judge_rules(command: str, cwd: Path | None) -> str | None:
+  """Git and gh rules, command by command, following `cd`."""
+  ctx = P.Scan()
+  shell = P.Shell(cwd)
+  for raw, _sep in P.split_commands(command, ctx):
+    words: list[str] = P.segment(raw, shell).words
+    if not words:
+      continue
+    inner: list[str] = P.unwrap(words)
+    name = Path(inner[0]).name if inner else ""
+    reason = None
+    if name == "git":
+      reason = git_rule(streams(inner).args, shell.cwd)
+    elif name == "gh":
+      reason = gh_rule(words, streams(inner).args, shell.cwd)
+    elif name in P.SHELLS:
+      script = P.shell_script(inner, ctx)
+      reason = judge_rules(script, shell.cwd) if script else None
+    if reason:
+      return reason
+    P.track(inner or words, shell)
+  return None
+
+
+def judge(command: str, cwd: Path | None) -> str | None:
+  try:
+    leak = judge_secrets(command, cwd)
+    return leak.reason if leak else judge_rules(command, cwd)
+  except Exception:  # noqa: BLE001 - unreadable: let it run
+    return None
+
+
+def judge_read(path: str, cwd: Path | None) -> str | None:
+  if not credential_file(path, cwd):
+    return None
+  return (
+    f"Blocked: reading {Path(path).name} puts its secrets into the transcript."
+    " See its shape without values: `cut -d= -f1 FILE` (env files) or"
+    " `jq keys FILE` (JSON). Templates such as `.env.example` are fine."
+  )
+
+
+def deny(reason: str) -> None:
+  print(
+    json.dumps(
+      {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": reason,
+        },
+      }
+    )
+  )
+
+
+def main() -> int:
+  try:
+    payload: object = json.load(sys.stdin)
+  except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+    return 0
+  if not isinstance(payload, dict):
+    return 0
+  data = cast("dict[str, Any]", payload)
+  tool_input: object = data.get("tool_input")
+  if not isinstance(tool_input, dict):
+    return 0
+  fields = cast("dict[str, Any]", tool_input)
+  cwd = Path(str(data.get("cwd") or Path.cwd()))
+  command: object = fields.get("command") or fields.get("cmd")
+  if isinstance(command, list):
+    argv = [str(part) for part in cast("list[object]", command)]
+    shell = len(argv) > 2 and Path(argv[0]).name in P.SHELLS  # noqa: PLR2004
+    is_script = shell and argv[1].endswith("c")
+    command = argv[2] if is_script else shlex.join(argv)
+  reason = None
+  if isinstance(command, str) and command:
+    reason = judge(command, cwd)
+  else:
+    path: object = fields.get("file_path") or fields.get("path")
+    if isinstance(path, str) and path:
+      reason = judge_read(path, cwd)
+  if reason:
+    deny(reason)
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())
