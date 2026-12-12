@@ -460,31 +460,35 @@ ENV_LINE_RE = re.compile(r"\s*(?:#\s*)?(?:export\s+)?([A-Za-z_][\w.-]*)\s*=(.*)"
 # Prefixes of well-known credentials: OpenAI/Anthropic, GitHub, GitLab, Slack,
 # AWS, Google, Stripe, npm, PyPI, Hugging Face, SendGrid.
 CREDENTIAL_PREFIX_RE = re.compile(
-  r"(?:(?:sk|pk|rk)[-_]|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza"
-  r"|npm_|pypi-|hf_|SG\.)[\w.-]{16}"
+  r"(?:(?:sk|pk|rk)[-_]|github_pat_|glpat-|xox[abposr]-|pypi-|SG\.)([\w.-]{16,})"
+  r"|(?:gh[pousr]_|npm_|hf_)([A-Za-z0-9]{16,})|(?:AKIA|ASIA)([A-Z0-9]{16})"
+  r"|AIza([\w-]{30,})"
 )
 ENV_FILE_MAX = 256 * 1024
 LINE_MAX = 4096  # a longer line counts as secret (and keeps the regexes fast)
 # `NAME=v`, `NAME:=v`, `${NAME:-v}`, `key: v`, `"key": v` anywhere in a line.
 ASSIGN_RE = re.compile(
-  r"(?<![\w.-])[\"']?([A-Za-z_][\w.-]{0,80})[\"']?\s*(?::?=|:-|:)(?![=-])\s*"
-  r"(\"[^\"]*\"?|'[^']*'?|[^\s;&,]*)"
+  r"(?<![\w.-])[\"']?([A-Za-z_][\w.-]{0,80})[\"']?\s*(?::?=|:-|:(?!//))(?![=-])\s*"
+  r"(\"[^\"]*\"?|'[^']*'?|[^\s;&,?]*)"
 )
 # Words that carry a credential in netrc, HTTP headers and the like.
 SECRET_WORDS_RE = re.compile(
-  r"(?<![\w-])(?:password|passwd|passphrase|authorization)(?![\w-])"
-  r"|\bbearer\s+\S|\bbasic\s+[A-Za-z0-9+/]{8,}",
+  r"(?<![\w-])(?:password|passwd|passphrase)\s+\S+\s*$"  # netrc
+  r"|\bauthorization\s*:\s*\S|\bbearer\s+[\w.~+/=-]{8,}"
+  r"|\bbasic\s+(?=[A-Za-z0-9+/]*[\d=])[A-Za-z0-9+/]{8,}",
   re.IGNORECASE,
 )
 # Part of a setting's name that marks it secret in a file (wider than
 # SECRET_NAME_RE, which judges `$VAR` uses in commands).
 FILE_SECRET_NAME_RE = re.compile(
-  r"(?<!COM)(?<!BY)PASS(?!THROUGH)|PWD|SENHA|SECRET|TOKEN|PSK|CRED|SALT|HMAC"
-  r"|BEARER|APIKEY|WEBHOOK|DSN|MNEMONIC|PRIVATEKEY|KEYS?$|PW$|AUTH$|COOKIES?$"
+  r"(?<!COM)(?<!BY)PASS(?!THROUGH|IVE|ENGER)|PWD|SENHA|SECRET|TOKEN(?!IZ)|PSK|CRED"
+  r"|SALT|HMAC|BEARER|APIKEY|WEBHOOK|DSN|MNEMONIC|PRIVATEKEY|(?<!HOT)(?<!SORT_)KEYS?$"
+  r"|PW$|AUTH$|COOKIES?$"
   r"|(?:^|_)(?:PW|PIN|OTP|TOTP)(?:_|$)"
 )
 PLACEHOLDER_RE = re.compile(
-  r"\.\.\.|…|[xX*]{4,}|<[^>]*>|your|changeme|placeholder|example|replace",
+  r"(?:[\w-]*[-_])?(?:\.\.\.|…)|<[^<>]*>|[xX*]{4,}|changeme|change[-_]me|placeholder"
+  r"|your[-_ ][\w -]+|replace[-_ ]?me|[\w.-]*proxymanaged[\w.-]*",
   re.IGNORECASE,
 )
 # Names whose values are short codes even when the name looks secret.
@@ -515,21 +519,21 @@ def file_secret_name(name: str) -> bool:
 def harmless(name: str, value: str) -> bool:
   """A value that shows nothing even under a secret name.
 
-  Empty, a reference (`$VAR`, `${VAR}`, `$(command)`), a placeholder (a
-  secret-proxy one, `sk-...`, `<your key>`), a path; a flag or small number
-  unless the name is a password or PIN, where short values are the secret.
-  The value's own look is still judged (`secret_value`).
+  Empty, a reference (`${VAR}`, `$VAR`, `$(command)`), a placeholder as the
+  whole value (a secret-proxy one, `sk-...`, `<your key>`), a path, a flag; a
+  number unless the name is a password or PIN, where short values are the
+  secret. The value's own look is still judged (`secret_value`).
   """
-  value = value.strip().strip("\"'")
-  if not value or re.fullmatch(r"[\w.-]*proxymanaged[\w.-]*", value):
+  value = re.sub(r"\s+#.*$", "", value.strip()).strip().strip("\"'")
+  if not value or PLACEHOLDER_RE.fullmatch(value):
     return True
-  if re.fullmatch(r"\$\{?\w+\}?|\$\(.*\)|`.*`|[/~][\w./-]*", value):
+  if re.fullmatch(r"\$\{[A-Za-z_]\w*\}|\$[A-Z_][A-Z0-9_]*|\$\(.*\)|`.*`", value):
     return True
-  if PLACEHOLDER_RE.search(value):  # `sk-...`, `<your key>`, `changeme`
+  if re.fullmatch(r"[/~][\w./-]*|(?i:true|false|yes|no|on|off|none)", value):
     return True
   if CODE_NAME_RE.search(re.sub(r"[.-]", "_", name.upper())):
     return False
-  return re.fullmatch(r"(?i)true|false|yes|no|on|off|none|\d{1,6}", value) is not None
+  return re.fullmatch(r"\d{1,9}", value) is not None
 
 
 def random_token(token: str, threshold: float) -> bool:
@@ -542,12 +546,22 @@ def base64_secret(word: str) -> bool:
   """A whole word that looks like base64 key material (it may hold `/`, `+`)."""
   return (
     len(word) >= BASE64_MIN
-    and re.fullmatch(r"[\w+/=-]+", word) is not None
+    and re.fullmatch(r"[\w+/=.-]+", word) is not None
     and word[0] not in "/~"
     and re.search(r"[a-z]", word) is not None
     and re.search(r"[A-Z]", word) is not None
     and random_token(word, min(4.5, math.log2(len(word)) - 0.6))
   )
+
+
+def credential_prefix(piece: str) -> bool:
+  """A known credential prefix followed by a random-looking tail."""
+  match = CREDENTIAL_PREFIX_RE.match(piece)
+  if match is None:
+    return False
+  tail = next(group for group in match.groups() if group)
+  mixed = re.search(r"[a-z]", tail) and re.search(r"[A-Z]", tail)
+  return bool(mixed or len(re.findall(r"\d", tail)) >= 3)  # noqa: PLR2004
 
 
 def secret_value(value: str, random_ok: bool = False) -> bool:  # noqa: FBT001, FBT002
@@ -557,13 +571,13 @@ def secret_value(value: str, random_ok: bool = False) -> bool:  # noqa: FBT001, 
   value = re.sub(r"(?i)\bsha\d+:[0-9a-f]+", "", value)  # image and file digests
   for raw in re.split(r"[\s'\"]+", value):
     word = raw.strip("=,;()[]{}")
-    if not random_ok and base64_secret(word):
-      return True
-    for piece in re.split(r"[/:@?&=,;#(){}\[\]]+", word):
-      if CREDENTIAL_PREFIX_RE.match(piece):
+    for piece in [word, *re.split(r"[/:@?&=,;#(){}\[\]]+", word)]:
+      if credential_prefix(piece):
         return True
       if random_ok:
         continue
+      if base64_secret(piece.strip("=")):
+        return True
       for part in re.split(r"[._-]+", piece):  # model-2025, host.ts.net
         hexlike = re.fullmatch(r"[0-9a-fA-F]+", part)
         threshold = 3.0 if hexlike else 3.5
@@ -574,11 +588,11 @@ def secret_value(value: str, random_ok: bool = False) -> bool:  # noqa: FBT001, 
 
 def secret_assignment(name: str, value: str) -> bool:
   name = re.sub(r"[.-]", "_", name.upper())
-  if file_secret_name(name) and not harmless(name, value):
-    return True
   stem = ID_NAME_RE.sub("", name)
-  random_ok = stem != name and not file_secret_name(stem)  # an id, not a key id
-  return secret_value(value, random_ok)
+  secret_stem = stem != name and (file_secret_name(stem) or stem.endswith("SESSION"))
+  if (file_secret_name(name) or secret_stem) and not harmless(name, value):
+    return True
+  return secret_value(value, random_ok=stem != name and not secret_stem)
 
 
 def secret_line(line: str) -> bool:  # noqa: PLR0911
@@ -603,10 +617,12 @@ def secret_line(line: str) -> bool:  # noqa: PLR0911
     if any(secret_assignment(n, v) for n, v in ASSIGN_RE.findall(value)):
       return True  # `A=1 B_TOKEN=x`, `"user=app password=x"`
     return SECRET_WORDS_RE.search(value) is not None
-  if SECRET_WORDS_RE.search(line) or secret_value(line):
+  if secret_value(line):
     return True
   if line.lstrip().startswith("#"):
-    return False  # prose: its words were judged above
+    return False  # prose: only how its words look
+  if SECRET_WORDS_RE.search(line):
+    return True
   return any(secret_assignment(n, v) for n, v in ASSIGN_RE.findall(line))
 
 
@@ -641,7 +657,10 @@ def env_verdict(word: str, cwd: Path | None) -> str | None:
 def env_message(word: str, cwd: Path | None) -> str:
   verdict = env_verdict(word, cwd) or "the hook can't check here"
   if verdict.startswith("the hook"):
-    return f"{verdict} (missing, remote, globbed, or changed earlier in the command)"
+    return (
+      f"{verdict} (missing, remote or globbed, or something ran before it: read"
+      " it in a command of its own)"
+    )
   return verdict
 
 
@@ -766,15 +785,23 @@ READ_ONLY_COMMANDS = {
   "printf", "print", "test", "[", "[[", "true", "false", ":", "jq", "pwd", "stat",
   "file", "diff", "tr", "column", "nl", "basename", "dirname", "realpath",
   "readlink", "date", "whoami", "hostname", "id", "uname", "which", "type",
-  "command", "export", "set", "tree", "find",
+  "command", "export", "set", "tree", "find", "sleep", "mkdir", "time",
+}  # fmt: skip
+# Shell keywords: what follows them is the command.
+CONTROL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until",
+                 "{", "}", "!", "esac"}  # fmt: skip
+READ_ONLY_SUBCOMMANDS = {
+  "git": {"status", "log", "diff", "show", "rev-parse", "ls-files", "remote",
+          "describe", "blame", "grep", "shortlog"},
+  "docker": {"ps", "images", "logs", "version", "info"},
 }  # fmt: skip
 
 
 def writes_file(words: list[str]) -> bool:
-  """`> file`, `>> file`, `2> file`: a redirection into a real file."""
+  """`> file`, `>> file`, `2>file`, `x>>file`: output into a real file."""
   for n, word in enumerate(words):
-    match = re.fullmatch(r"\d*(?:>>?|>\|)|&>>?|\d*(?:>>?|>\|)(\S+)", word)
-    if match is None:
+    match = re.search(r"(?<![-=])(?:>>?|>\|)(\S*)$", word)
+    if match is None or word.startswith("<"):
       continue
     target = match.group(1) or (words[n + 1] if n + 1 < len(words) else "")
     if not (target.startswith(("&", "__fd__")) or target in {*SCREEN, "/dev/null"}):
@@ -783,22 +810,28 @@ def writes_file(words: list[str]) -> bool:
 
 
 def only_reads(words: list[str]) -> bool:  # noqa: PLR0911
-  """True when a command changes no file and no directory we can't follow."""
-  if writes_file(words):
-    return False
+  """True when a command changes no file: an env file read after it is as on
+  disk. A `cd` counts; judge_secrets checks it went where the parser says."""
+  if writes_file(words) or any(
+    P.SUBST in w or P.MKTEMP in w or "`" in w or "<(" in w for w in words
+  ):
+    return False  # what a substitution runs is unknown here
   command = P.unwrap(streams(words).args)
-  if not command:
-    return True  # assignments only
-  name = Path(command[0]).name
-  args = command[1:]
+  while command and command[0] in CONTROL_WORDS:
+    command = P.unwrap(command[1:])
+  if not command or command[0] in {"for", "case", "select", "in"}:
+    return True  # assignments, a loop header
+  name, args = Path(command[0]).name, command[1:]
+  if name in READ_ONLY_SUBCOMMANDS:
+    return bool(args) and args[0] in READ_ONLY_SUBCOMMANDS[name]
   if name not in READ_ONLY_COMMANDS:
     return False
-  if name in {"cd", "pushd"}:
-    return not any("$" in w or P.SUBST in w or "`" in w for w in args)
   if name == "sed":
     return not any(re.fullmatch(r"-[a-zA-Z]*i.*|--in-place.*", w) for w in args)
   if name == "find":
-    return not {"-delete", "-exec", "-execdir", "-ok", "-okdir"} & set(args)
+    return not {"-delete", "-exec", "-execdir", "-ok", "-okdir"} & set(
+      args
+    ) and not any(w.startswith(("-fprint", "-fls")) for w in args)
   return name != "sort" or not any(w.startswith(("-o", "--output")) for w in args)
 
 
@@ -1114,7 +1147,10 @@ def judge_secrets(  # noqa: C901, PLR0912, PLR0915
       groups[-1] += found
     ctx.pure = ctx.pure and all(only_reads(w) for w in members)
     if len(members) == 1:
-      P.track(P.unwrap(members[0]) or members[0], shell)
+      moved = P.unwrap(members[0]) or members[0]
+      P.track(moved, shell)
+      if Path(moved[0]).name in {"cd", "pushd"} and shell.empty:
+        ctx.pure = False  # `cd "$UNKNOWN"`: the parser guessed $HOME
     for _ in range(closes):
       if shell.subshells:
         shell.cwd = shell.subshells.pop()

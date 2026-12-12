@@ -373,6 +373,19 @@ class EnvFileContentTests(unittest.TestCase):
       'echo "basic setup done"',
       "# ANTHROPIC_API_KEY=sk-ant-...",
       "FAKE_API_KEY=<your key here>",
+      "# Database password is read from the keychain",
+      "DESCRIPTION=Password reset service",
+      "TITLE=Bearer of good news",
+      "TOKENIZER=cl100k_base",
+      "FTP_PASSIVE=true",
+      "PASSENGER_APP_ENV=production",
+      "HOTKEY=ctrl+a",
+      "MAX_CONTEXT_TOKENS=1000000",
+      "OTP_ENABLED=false",
+      "PATH=/opt/hf_cache_directory_models/bin",
+      "ZONE=ASIA_PACIFIC_SOUTHEAST_1",
+      "PKG=sk-learn-contrib-extras-2",
+      "LINK=https://example.com/docs?page=2",
     ):
       with self.subTest(line=line):
         self.assertFalse(self.guard.secret_line(line))
@@ -405,7 +418,17 @@ class EnvFileContentTests(unittest.TestCase):
       "A=1; FAKE_PASSWORD=x",
       'DB_CONN="host=db user=app password=x"',
       "JDBC_URL=jdbc:mysql://h/db?user=u&password=x",
-      "X=Bearer x",
+      "X=Bearer " + NOISE[:20],
+      "SMTP_PASSWORD=x # see mail.example.com",
+      "WIFI_PASSWORD=yourock2024",
+      "DB_PASSWORD=xxxxfake",
+      "DB_PASSWORD=$fake5ecret",
+      f"TELEGRAM=123456789:{NOISE[:12]}-{NOISE[12:24]}_{NOISE[24:35]}",
+      f"JWT={NOISE[:15]}.{NOISE[15:30]}.{NOISE[30:45]}",
+      "X_URL=https://h/api?token=x",
+      "CALLBACK=http://h/cb?secret=x",
+      "VAULT_SECRET_ID=01234567-89ab-cdef-0123-456789abcdef",
+      f"SESSION_ID={NOISE}",
       f"API_KEY_ID={NOISE}",
       NOISE,
       "password: x",
@@ -443,6 +466,7 @@ class EnvFileContentTests(unittest.TestCase):
 
   def test_unknown_files_block(self):
     self.write("app.env", "APP_PORT=8080\n")
+    (self.dir / "sub").mkdir()
     (self.dir / "binary.env").write_bytes(b"APP=\x00\xff\n")
     os.mkfifo(self.dir / "fifo.env")
     for command in (
@@ -463,6 +487,11 @@ class EnvFileContentTests(unittest.TestCase):
       'cd "$APP_DIR" && cat app.env',
       "z other && cat app.env",
       "./setup.sh; bash -c 'cat app.env'",
+      "X=$(./setup.sh); cat app.env",
+      ": $(cp ../x/app.env app.env); cat app.env",
+      "cat <(./gen.sh); cat app.env",
+      "echo FAKE_TOKEN=x>>app.env; cat app.env",
+      "find . -fprint app.env; cat app.env",
     ):
       with self.subTest(command=command):
         reason = decide(command, self.dir)
@@ -470,7 +499,15 @@ class EnvFileContentTests(unittest.TestCase):
         self.assertNotIn("\n", reason)
     self.assertIn("can't check", decide("cat missing.env", self.dir))
     self.assertEqual(decide("cat app.env", self.dir), "")
-    self.assertEqual(decide("env -i cat app.env", self.dir), "")
+    for command in (
+      "env -i cat app.env",
+      "cd sub && cd .. && cat app.env",
+      "git status && cat app.env",
+      "sleep 1; mkdir -p x && cat app.env",
+      "for f in a b; do echo $f; done; cat app.env",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(decide(command, self.dir), "")
 
   def test_substrings_of_secret_variables_stay_blocked(self):
     for command in ("echo ${FAKE_TOKEN:0:8}", 'echo "KEY=${FAKE_API_KEY:0:22}"'):
