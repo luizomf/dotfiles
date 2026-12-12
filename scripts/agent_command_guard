@@ -359,7 +359,9 @@ def grep_hides(args: list[str]) -> bool:
   for pattern in patterns:
     if "o" in flags and names_only(pattern):
       continue
-    anchored = re.fullmatch(r"\^(?:\(([\w|]+)\)|(\w+))=[\w.:/@+-]*", pattern)
+    anchored = re.fullmatch(
+      r"\^(?:export )?(?:\(([\w|]+)\)|(\w+))=[\w.:/@+-]*", pattern
+    )
     if anchored and not any(
       SECRET_WORD_RE.search(n) or is_secret_name(n)
       for n in (anchored.group(1) or anchored.group(2)).split("|")
@@ -751,8 +753,8 @@ def closers(raw: list[str]) -> tuple[int, list[str]]:
   for n, word in enumerate(raw):
     if word in GROUP_CLOSERS and (n == 0 or raw[n - 1] in GROUP_CLOSERS):
       count, last = count + 1, n
-    elif word.endswith(")") and not word.startswith("$("):
-      count, last = count + len(word) - len(word.rstrip(")")), n
+    elif word.endswith(")") and word.count(")") > word.count("("):  # not `(a|b)`
+      count, last = count + word.count(")") - word.count("("), n
   return count, raw[last + 1 :] if last >= 0 else []
 
 
