@@ -9,9 +9,9 @@ to run instead:
 
 - secrets: output that would put a secret value in the transcript (`printenv
   KEY`, bare `env`, `security ... -w`, `tmux show-environment`, `docker
-  inspect`, `gh auth token`, `cat .env`, reading `auth.json`). Output that never
-  reaches the screen passes: `X=$(security ... -w)`, `> file`, `| cut -d= -f1`,
-  `| wc`.
+  inspect`, `gh auth token`, reading `auth.json`, or an env file whose settings
+  look secret or can't be checked). Output that never reaches the screen
+  passes: `X=$(security ... -w)`, `> file`, `| cut -d= -f1`, `| wc`.
 - shared checkouts (SHARED_CHECKOUTS): `git add -A`/`.`, `git commit -a`, a
   `git commit` without `-- <files>`, and `git stash`/`reset --hard`/`clean`/
   `restore .`, which sweep in or throw away other agents' edits.
@@ -24,6 +24,7 @@ with agent_delete_guard's parser, and lets through anything it can't read.
 
 from __future__ import annotations
 
+import functools
 import importlib.machinery
 import importlib.util
 import json
@@ -31,6 +32,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -453,33 +455,46 @@ class Leak:
   stream: str = "stdout"  # where the value goes
 
 
-ENV_LINE_RE = re.compile(r"\s*(?:export\s+)?([A-Za-z_][\w.-]*)\s*(?:=(.*))?")
+# A plain setting: `NAME=VALUE`, `export NAME=VALUE`, or one commented out.
+ENV_LINE_RE = re.compile(r"\s*(?:#\s*)?(?:export\s+)?([A-Za-z_][\w.-]*)\s*=(.*)")
 # Prefixes of well-known credentials: OpenAI/Anthropic, GitHub, GitLab, Slack,
-# AWS, Google, Stripe, npm, PyPI, Hugging Face, SendGrid, private keys.
+# AWS, Google, Stripe, npm, PyPI, Hugging Face, SendGrid.
 CREDENTIAL_PREFIX_RE = re.compile(
-  r"(?:sk|pk|rk)[-_]|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza"
-  r"|npm_|pypi-|hf_|SG\.|-----BEGIN"
+  r"(?:(?:sk|pk|rk)[-_]|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza"
+  r"|npm_|pypi-|hf_|SG\.)[\w.-]{16}"
 )
 ENV_FILE_MAX = 256 * 1024
-CHDIR_OPTION_RE = re.compile(r"-[A-Za-z]*[iDC][A-Za-z]*|--login|--chdir(?:=.*)?")
-# `NAME=`, `NAME:=` and `${NAME:-default}` in a line of shell.
-SHELL_ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?::?=|:-)")
-ID_NAME_RE = re.compile(r"_(?:ID|UUID|HASH|SHA|DIGEST)$")
-# A segment of a setting's name that marks it secret in a file (wider than
-# SECRET_NAME_RE, which judges `$VAR` uses in commands).
-FILE_SECRET_SEGMENT_RE = re.compile(
-  r"PASS|PASSWD|PASSWORD|PASSPHRASE|PASSCODE|PWD|PW|PIN|OTP|TOTP|KEYS?|\w*TOKENS?"
-  r"|\w*SECRETS?|AUTH[NZ]?|AUTHORIZATION|CRED\w*|SALT|PRIVATE|SIGNING|HMAC"
-  r"|SESSION|BEARER|COOKIES?|DSN|WEBHOOK|APIKEY|\w*PASSWORD"
+LINE_MAX = 4096  # a longer line counts as secret (and keeps the regexes fast)
+# `NAME=v`, `NAME:=v`, `${NAME:-v}`, `key: v`, `"key": v` anywhere in a line.
+ASSIGN_RE = re.compile(
+  r"(?<![\w.-])[\"']?([A-Za-z_][\w.-]{0,80})[\"']?\s*(?::?=|:-|:)(?![=-])\s*"
+  r"(\"[^\"]*\"?|'[^']*'?|[^\s;&,]*)"
 )
-# `key: value`, `"key": value`, `key = value` in a line that isn't NAME=VALUE.
-KEY_COLON_RE = re.compile(r"[\"']?([A-Za-z_][\w.-]*)[\"']?\s*[:=](?![=-])")
 # Words that carry a credential in netrc, HTTP headers and the like.
 SECRET_WORDS_RE = re.compile(
-  r"\b(?:password|passwd|passphrase|bearer|basic|authorization)\b", re.IGNORECASE
+  r"(?<![\w-])(?:password|passwd|passphrase|authorization)(?![\w-])"
+  r"|\bbearer\s+\S|\bbasic\s+[A-Za-z0-9+/]{8,}",
+  re.IGNORECASE,
+)
+# Part of a setting's name that marks it secret in a file (wider than
+# SECRET_NAME_RE, which judges `$VAR` uses in commands).
+FILE_SECRET_NAME_RE = re.compile(
+  r"(?<!COM)(?<!BY)PASS(?!THROUGH)|PWD|SENHA|SECRET|TOKEN|PSK|CRED|SALT|HMAC"
+  r"|BEARER|APIKEY|WEBHOOK|DSN|MNEMONIC|PRIVATEKEY|KEYS?$|PW$|AUTH$|COOKIES?$"
+  r"|(?:^|_)(?:PW|PIN|OTP|TOTP)(?:_|$)"
+)
+PLACEHOLDER_RE = re.compile(
+  r"\.\.\.|…|[xX*]{4,}|<[^>]*>|your|changeme|placeholder|example|replace",
+  re.IGNORECASE,
+)
+# Names whose values are short codes even when the name looks secret.
+CODE_NAME_RE = re.compile(r"PASS|PWD|SENHA|PIN|OTP|PSK|(?:^|_)PW(?:_|$)")
+# Settings whose values look random but aren't secrets: ids and digests.
+ID_NAME_RE = re.compile(
+  r"(?:^|_)(?:ID|UUID|HASH|SHA\d*|DIGEST|COMMIT|REV|REVISION|CHECKSUM)$"
 )
 TOKEN_MIN = 20  # shortest value piece judged by its entropy
-BASE64_MIN = 32  # shortest whole word judged as base64
+BASE64_MIN = 24  # shortest whole word judged as base64
 
 
 def entropy(text: str) -> float:
@@ -494,7 +509,27 @@ def file_secret_name(name: str) -> bool:
     return True
   if NOT_SECRET_SUFFIX_RE.search(name):
     return False
-  return any(FILE_SECRET_SEGMENT_RE.fullmatch(part) for part in name.split("_"))
+  return FILE_SECRET_NAME_RE.search(name) is not None
+
+
+def harmless(name: str, value: str) -> bool:
+  """A value that shows nothing even under a secret name.
+
+  Empty, a reference (`$VAR`, `${VAR}`, `$(command)`), a placeholder (a
+  secret-proxy one, `sk-...`, `<your key>`), a path; a flag or small number
+  unless the name is a password or PIN, where short values are the secret.
+  The value's own look is still judged (`secret_value`).
+  """
+  value = value.strip().strip("\"'")
+  if not value or re.fullmatch(r"[\w.-]*proxymanaged[\w.-]*", value):
+    return True
+  if re.fullmatch(r"\$\{?\w+\}?|\$\(.*\)|`.*`|[/~][\w./-]*", value):
+    return True
+  if PLACEHOLDER_RE.search(value):  # `sk-...`, `<your key>`, `changeme`
+    return True
+  if CODE_NAME_RE.search(re.sub(r"[.-]", "_", name.upper())):
+    return False
+  return re.fullmatch(r"(?i)true|false|yes|no|on|off|none|\d{1,6}", value) is not None
 
 
 def random_token(token: str, threshold: float) -> bool:
@@ -509,15 +544,17 @@ def base64_secret(word: str) -> bool:
     len(word) >= BASE64_MIN
     and re.fullmatch(r"[\w+/=-]+", word) is not None
     and word[0] not in "/~"
-    and random_token(word, 4.5)
+    and re.search(r"[a-z]", word) is not None
+    and re.search(r"[A-Z]", word) is not None
+    and random_token(word, min(4.5, math.log2(len(word)) - 0.6))
   )
 
 
-def secret_value(value: str, name: str = "") -> bool:
-  """True when a setting's value (or a line of shell) looks like a credential."""
-  if re.search(r"://[^/@\s]*:[^/@\s]+@", value):  # password in a URL
+def secret_value(value: str, random_ok: bool = False) -> bool:  # noqa: FBT001, FBT002
+  """True when a value (or a whole line) looks like a credential."""
+  if re.search(r"://[^/@\s]*:[^/@\s]+@", value) or "-----BEGIN" in value:
     return True
-  random_ok = bool(ID_NAME_RE.search(name))  # ids and digests look random
+  value = re.sub(r"(?i)\bsha\d+:[0-9a-f]+", "", value)  # image and file digests
   for raw in re.split(r"[\s'\"]+", value):
     word = raw.strip("=,;()[]{}")
     if not random_ok and base64_secret(word):
@@ -525,69 +562,105 @@ def secret_value(value: str, name: str = "") -> bool:
     for piece in re.split(r"[/:@?&=,;#(){}\[\]]+", word):
       if CREDENTIAL_PREFIX_RE.match(piece):
         return True
-      if random_ok or len(piece) < TOKEN_MIN:
+      if random_ok:
         continue
-      hexlike = re.fullmatch(r"[0-9a-fA-F-]+", piece)
-      if random_token(piece, 3.0 if hexlike else 3.5):
-        return True
+      for part in re.split(r"[._-]+", piece):  # model-2025, host.ts.net
+        hexlike = re.fullmatch(r"[0-9a-fA-F]+", part)
+        threshold = 3.0 if hexlike else 3.5
+        if len(part) >= TOKEN_MIN and random_token(part, threshold):
+          return True
   return False
 
 
-def secret_setting(line: str) -> bool:
-  """True when an env file line sets a secret-looking name or value.
+def secret_assignment(name: str, value: str) -> bool:
+  name = re.sub(r"[.-]", "_", name.upper())
+  if file_secret_name(name) and not harmless(name, value):
+    return True
+  stem = ID_NAME_RE.sub("", name)
+  random_ok = stem != name and not file_secret_name(stem)  # an id, not a key id
+  return secret_value(value, random_ok)
 
-  A plain `NAME=VALUE` line is judged by its name and value; any other line
-  (shell in a sourced env file, `key: value`, netrc) by every name it assigns,
-  credential words such as `password` or `Bearer`, and every word's look.
+
+def secret_line(line: str) -> bool:  # noqa: PLR0911
+  """True when an env file line sets or shows a secret-looking name or value.
+
+  A plain `NAME=VALUE` line (commented out too) is judged by its name and
+  value; any line, shell in a sourced env file or `key: value` included, by
+  every name it assigns, credential words such as `password` or `Bearer`, and
+  how random each word looks.
   """
-  if not line.strip() or line.lstrip().startswith("#"):
+  if len(line) > LINE_MAX:
+    return True
+  if not line.strip():
     return False
   match = ENV_LINE_RE.fullmatch(line)
-  if match is None:
-    names = SHELL_ASSIGN_RE.findall(line) + KEY_COLON_RE.findall(line)
-    if any(file_secret_name(n) for n in names) or SECRET_WORDS_RE.search(line):
+  if match is not None:
+    value = match.group(2).strip()
+    if value[:1] in {"'", '"'} and value[0] not in value[1:]:
+      return True  # a multi-line quoted value
+    if secret_assignment(match.group(1), value):
       return True
-    return secret_value(line)
-  name, value = match.group(1), (match.group(2) or "").strip()
-  if value[:1] in {"'", '"'} and value[0] not in value[1:]:
-    return True  # a multi-line quoted value
-  return file_secret_name(name) or secret_value(value, name.upper())
+    if any(secret_assignment(n, v) for n, v in ASSIGN_RE.findall(value)):
+      return True  # `A=1 B_TOKEN=x`, `"user=app password=x"`
+    return SECRET_WORDS_RE.search(value) is not None
+  if SECRET_WORDS_RE.search(line) or secret_value(line):
+    return True
+  if line.lstrip().startswith("#"):
+    return False  # prose: its words were judged above
+  return any(secret_assignment(n, v) for n, v in ASSIGN_RE.findall(line))
 
 
-def env_secrets(word: str, cwd: Path | None) -> bool:
-  """True unless the env file is readable and every setting looks harmless.
+@functools.cache
+def env_verdict(word: str, cwd: Path | None) -> str | None:
+  """None when the env file reads harmless, else why it is blocked.
 
-  Decided in-process: the values never leave this function. Globs, an
-  unknown cwd (a remote host or container), unreadable, huge or binary files
-  count as secret.
+  Decided in-process: the values never leave this function, only a line
+  number. Globs, an unknown cwd (a remote host, a container, a directory
+  changed or a file written earlier in the command), unreadable, special,
+  huge or binary files can't be checked.
   """
+  unchecked = "the hook can't check here"
   word = re.sub(r"^\$(?:HOME\b|\{HOME\})", "~", word)
   if cwd is None or re.search(r"[*?\[$]|\x00", word):
-    return True
+    return unchecked
   path = cwd / os.path.expanduser(word)  # noqa: PTH111
   try:
-    if path.stat().st_size > ENV_FILE_MAX:
-      return True
-    text = path.read_text(encoding="utf-8")
-  except (OSError, UnicodeDecodeError):
-    return True
-  return any(secret_setting(line) for line in text.splitlines())
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > ENV_FILE_MAX:
+      return unchecked
+    data = path.read_bytes()
+  except OSError:
+    return unchecked
+  if b"\x00" in data:
+    return unchecked
+  lines = data.decode("utf-8", errors="replace").splitlines()
+  bad = next((n for n, line in enumerate(lines, 1) if secret_line(line)), None)
+  return None if bad is None else f"whose line {bad} looks secret"
 
 
-def credential_file(word: str, cwd: Path | None) -> str | None:  # noqa: PLR0911
-  """The kind of credential file a word names (env, json, other), or None."""
+def env_message(word: str, cwd: Path | None) -> str:
+  verdict = env_verdict(word, cwd) or "the hook can't check here"
+  if verdict.startswith("the hook"):
+    return f"{verdict} (missing, remote, globbed, or changed earlier in the command)"
+  return verdict
+
+
+def credential_file(  # noqa: PLR0911
+  word: str, cwd: Path | None, *, checkable: bool = True
+) -> str | None:
+  """The kind of credential file a word names (env, json, other), or None.
+
+  An env file counts only when its settings look secret or can't be checked
+  (`checkable` is False once the command changed things before reading it).
+  """
   path = Path(os.path.expanduser(word))  # noqa: PTH111
   name = re.sub(r"\[[^\]]*\]|[*?]", "", path.name)  # `.env*` reads `.env`
   if name in CREDENTIAL_FILES:
     return CREDENTIAL_FILES[name]
-  if name == ".env" or name.endswith(".env"):
-    if any(f".{t}." in f".{name}" for t in ENV_TEMPLATES):
+  if name == ".env" or name.endswith(".env") or name.startswith(".env."):
+    if any(f".{t}." in f".{name}." for t in ENV_TEMPLATES):
       return None
-    return "env" if env_secrets(word, cwd) else None
-  if name.startswith(".env."):
-    if name.split(".")[-1] in ENV_TEMPLATES:
-      return None
-    return "env" if env_secrets(word, cwd) else None
+    return "env" if env_verdict(word, cwd if checkable else None) else None
   if name == "hosts.yml":  # gh's token file, not an Ansible inventory
     parent = path.parent if path.parent != Path() else cwd
     return "other" if parent is not None and parent.name == "gh" else None
@@ -599,7 +672,9 @@ def credential_file(word: str, cwd: Path | None) -> str | None:  # noqa: PLR0911
   return None
 
 
-def file_leak(name: str, args: list[str], io: Streams, cwd: Path | None) -> Leak | None:  # noqa: C901
+def file_leak(  # noqa: C901, PLR0912
+  name: str, args: list[str], io: Streams, cwd: Path | None, *, checkable: bool
+) -> Leak | None:
   if name in GREP_COMMANDS:
     if grep_hides(args):
       return None
@@ -613,11 +688,15 @@ def file_leak(name: str, args: list[str], io: Streams, cwd: Path | None) -> Leak
       if not (name == "sed" and "-e" in flags):
         files = files[1:]
       if name == "jq" and safe_jq(query):
-        files = [f for f in files if credential_file(f, cwd) not in {"json", "env"}]
+        files = [
+          f
+          for f in files
+          if credential_file(f, cwd, checkable=checkable) not in {"json", "env"}
+        ]
   if io.stdin:
     files.append(io.stdin)
   for word in files:
-    kind = credential_file(word, cwd)
+    kind = credential_file(word, cwd, checkable=checkable)
     if kind is None:
       continue
     if (
@@ -626,14 +705,11 @@ def file_leak(name: str, args: list[str], io: Streams, cwd: Path | None) -> Leak
       and keeps_names(name, args)
     ):
       continue
-    what = (
-      "an env file with secret-looking settings"
-      if kind == "env"
-      else "a credential file"
-    )
-    return Leak(
-      f"Blocked: `{name} {word}` prints {what} into the transcript." + FILE_WAYS[kind]
-    )
+    if kind == "env":
+      what = f"an env file {env_message(word, cwd if checkable else None)}"
+    else:
+      what = "a credential file into the transcript"
+    return Leak(f"Blocked: `{name} {word}` prints {what}." + FILE_WAYS[kind])
   return None
 
 
@@ -671,16 +747,74 @@ def top_level_subs(subs: list[str]) -> list[str]:
 
 
 def substitution_leak(
-  args: list[str], cwd: Path | None, subs: list[str]
+  args: list[str], cwd: Path | None, subs: list[str], *, pure: bool
 ) -> Leak | None:
   """`echo "$(cat .env)"` prints what the substitution prints."""
   if not any(P.SUBST in w for w in args):
     return None
   for sub in subs:
-    leak = nested(sub, cwd)
+    leak = nested(sub, cwd, pure=pure)
     if leak is not None:
       return leak
   return None
+
+
+# Commands that change no file: env files read after them are as on disk.
+READ_ONLY_COMMANDS = {
+  "cd", "pushd", "popd", "cat", "grep", "egrep", "fgrep", "rg", "head", "tail",
+  "less", "more", "sed", "awk", "gawk", "cut", "wc", "sort", "uniq", "ls", "echo",
+  "printf", "print", "test", "[", "[[", "true", "false", ":", "jq", "pwd", "stat",
+  "file", "diff", "tr", "column", "nl", "basename", "dirname", "realpath",
+  "readlink", "date", "whoami", "hostname", "id", "uname", "which", "type",
+  "command", "export", "set", "tree", "find",
+}  # fmt: skip
+
+
+def writes_file(words: list[str]) -> bool:
+  """`> file`, `>> file`, `2> file`: a redirection into a real file."""
+  for n, word in enumerate(words):
+    match = re.fullmatch(r"\d*(?:>>?|>\|)|&>>?|\d*(?:>>?|>\|)(\S+)", word)
+    if match is None:
+      continue
+    target = match.group(1) or (words[n + 1] if n + 1 < len(words) else "")
+    if not (target.startswith(("&", "__fd__")) or target in {*SCREEN, "/dev/null"}):
+      return True
+  return False
+
+
+def only_reads(words: list[str]) -> bool:  # noqa: PLR0911
+  """True when a command changes no file and no directory we can't follow."""
+  if writes_file(words):
+    return False
+  command = P.unwrap(streams(words).args)
+  if not command:
+    return True  # assignments only
+  name = Path(command[0]).name
+  args = command[1:]
+  if name not in READ_ONLY_COMMANDS:
+    return False
+  if name in {"cd", "pushd"}:
+    return not any("$" in w or P.SUBST in w or "`" in w for w in args)
+  if name == "sed":
+    return not any(re.fullmatch(r"-[a-zA-Z]*i.*|--in-place.*", w) for w in args)
+  if name == "find":
+    return not {"-delete", "-exec", "-execdir", "-ok", "-okdir"} & set(args)
+  return name != "sort" or not any(w.startswith(("-o", "--output")) for w in args)
+
+
+def changes_dir(prefix: list[str]) -> bool:
+  """`sudo -i`, `sudo -D DIR`, `env -C DIR`: the command runs elsewhere."""
+  options = {
+    "sudo": r"-[A-Za-z]*i[A-Za-z]*|-[A-Za-z]*D.*|--login|--chdir.*",
+    "env": r"-[A-Za-z]*C.*|--chdir.*",
+  }
+  wrapper = ""
+  for word in prefix:
+    if not word.startswith("-"):
+      wrapper = Path(word).name
+    elif wrapper in options and re.fullmatch(options[wrapper], word):
+      return True
+  return False
 
 
 def leak_of(  # noqa: C901, PLR0911, PLR0912
@@ -695,8 +829,9 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
   if (leak := env_leak(io.args)) is not None:
     return leak
   words: list[str] = P.unwrap(io.args)
-  if any(CHDIR_OPTION_RE.fullmatch(w) for w in io.args[: len(io.args) - len(words)]):
+  if changes_dir(io.args[: len(io.args) - len(words)]):
     cwd = None  # `sudo -i`, `sudo -D DIR`, `env -C DIR`: the files are elsewhere
+  pure: bool = getattr(ctx, "pure", True)
   while words and words[0] in {"{", "(", "!"}:  # `time { cat .env; }`
     words = words[1:]
   if words and words[0].startswith("("):
@@ -733,7 +868,7 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
             f" length: `echo ${{#{var}}}`. Does the key work: `secret-proxy"
             f" check {var}`."
           )
-    return substitution_leak(args, cwd, getattr(ctx, "member_subs", []))
+    return substitution_leak(args, cwd, getattr(ctx, "member_subs", []), pure=pure)
   elif (
     name == "security"
     and args[:1]
@@ -781,11 +916,11 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
     return ssh_leak(args, cwd, ctx)
   elif name in P.SHELLS:
     script = P.shell_script(words, ctx)
-    return nested(script, cwd) if script else None
+    return nested(script, cwd, pure=pure) if script else None
   elif name == "eval":
-    return nested(" ".join(args), cwd)
+    return nested(" ".join(args), cwd, pure=pure)
   elif name in FILE_READERS:
-    return file_leak(name, args, io, cwd)
+    return file_leak(name, args, io, cwd, checkable=pure)
   return None
 
 
@@ -874,12 +1009,12 @@ def ssh_leak(args: list[str], cwd: Path | None, ctx: Any) -> Leak | None:  # noq
   return nested(" ".join(remote), None)
 
 
-def nested(script: str, cwd: Path | None) -> Leak | None:
+def nested(script: str, cwd: Path | None, *, pure: bool = True) -> Leak | None:
   """A leak inside `bash -c S` or `ssh host S` reaches this command's output."""
   if not script.strip():
     return None
   try:
-    return judge_secrets(script, cwd)
+    return judge_secrets(script, cwd, pure=pure)
   except Exception:  # noqa: BLE001 - unreadable: let it run
     return None
 
@@ -919,13 +1054,18 @@ def closers(raw: list[str]) -> tuple[int, list[str]]:
   return count, raw[last + 1 :] if last >= 0 else []
 
 
-def judge_secrets(command: str, cwd: Path | None) -> Leak | None:  # noqa: C901, PLR0912
+def judge_secrets(  # noqa: C901, PLR0912, PLR0915
+  command: str, cwd: Path | None, *, pure: bool = True
+) -> Leak | None:
   """The first secret that would reach the screen, by pipeline.
 
   What a `{ ...; }` or `( ... )` group prints is judged where it closes: a
-  redirection or a pipe into `wc` there hides it.
+  redirection or a pipe into `wc` there hides it. `pure` stays True while
+  every earlier command only read or moved around: after anything else an
+  env file may have changed, so its content can't vouch for it.
   """
   ctx = P.Scan()
+  ctx.pure = pure
   commands: list[tuple[list[str], str]] = P.split_commands(command, ctx)
   queue = top_level_subs(ctx.subs)
   shell = P.Shell(cwd)
@@ -972,6 +1112,7 @@ def judge_secrets(command: str, cwd: Path | None) -> Leak | None:  # noqa: C901,
       return found[0]
     if found:
       groups[-1] += found
+    ctx.pure = ctx.pure and all(only_reads(w) for w in members)
     if len(members) == 1:
       P.track(P.unwrap(members[0]) or members[0], shell)
     for _ in range(closes):
@@ -1279,8 +1420,12 @@ def judge_read(path: str, cwd: Path | None) -> str | None:
   kind = credential_file(path, cwd)
   if kind is None:
     return None
+  if kind == "env":
+    what = f"{Path(path).name} is an env file {env_message(path, cwd)}"
+  else:
+    what = f"reading {Path(path).name} puts its secrets into the transcript"
   return (
-    f"Blocked: reading {Path(path).name} puts its secrets into the transcript."
+    f"Blocked: {what}."
     + FILE_WAYS[kind]
     + " To edit it, change it with a command (Read and Edit stay blocked)."
   )
@@ -1309,6 +1454,9 @@ def decide(data: dict[str, Any]) -> str | None:
     cwd: Path | None = Path(str(data.get("cwd") or Path.cwd()))
   except OSError:  # the process cwd is gone
     cwd = None
+  workdir: object = fields.get("workdir")  # Codex runs a call in its own dir
+  if isinstance(workdir, str) and workdir and cwd is not None:
+    cwd = cwd / os.path.expanduser(workdir)  # noqa: PTH111
   command: object = fields.get("command") or fields.get("cmd")
   if isinstance(command, list):
     argv = [str(part) for part in cast("list[object]", command)]

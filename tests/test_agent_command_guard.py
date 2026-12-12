@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 GUARD = REPOSITORY / "scripts/agent_command_guard"
@@ -295,8 +298,32 @@ class SecretTests(unittest.TestCase):
     self.assertEqual(decide(file_path=str(GUARD)), "")
 
 
+def load_guard() -> Any:  # noqa: ANN401
+  """The guard as a module, to judge many env file lines fast."""
+  sys.dont_write_bytecode = True
+  loader = importlib.machinery.SourceFileLoader("agent_command_guard", str(GUARD))
+  spec = importlib.util.spec_from_loader(loader.name, loader)
+  assert spec is not None
+  module = importlib.util.module_from_spec(spec)
+  sys.modules[loader.name] = module
+  loader.exec_module(module)
+  return module
+
+
+# Fake credential material, built here so no real-looking secret sits in git.
+NOISE = "".join(
+  chr(65 + (i * 7) % 26) + chr(97 + (i * 5) % 26) + str(i % 10) for i in range(16)
+)
+
+
 class EnvFileContentTests(unittest.TestCase):
   """Env files are judged by their settings, read in-process, never printed."""
+
+  guard: Any = None
+
+  @classmethod
+  def setUpClass(cls) -> None:
+    cls.guard = load_guard()
 
   def setUp(self):
     self.tmp = tempfile.TemporaryDirectory()
@@ -308,68 +335,142 @@ class EnvFileContentTests(unittest.TestCase):
     path.write_text(text)
     return path
 
-  def test_plain_settings_read_freely(self):
-    self.write(
-      "host.env",
-      "# fake host settings\nexport APP_HOST=box\nAPP_PORT=8080\n"
-      'APP_ROOT="${HOME}/app"\nARCHIVE_ID=0123456789abcdef0123456789abcdef\n'
-      ': "${CACHE_DIR:=/tmp/cache}"\nexport APP_HOST APP_PORT\n'
-      "TZ=America/Sao_Paulo\nSSH_AUTH_SOCK=/tmp/agent.sock\nhost: box\n",
-    )
+  def test_harmless_lines(self):
+    for line in (
+      "# fake host settings",
+      "# configuração do host",
+      "export APP_HOST=box",
+      "APP_PORT=8080",
+      'APP_ROOT="${HOME}/app"',
+      "ARCHIVE_ID=0123456789abcdef0123456789abcdef",
+      "GIT_COMMIT=0123456789abcdef0123456789abcdef01234567",
+      ': "${CACHE_DIR:=/tmp/cache}"',
+      "export APP_HOST APP_PORT",
+      "TZ=America/Sao_Paulo",
+      "SSH_AUTH_SOCK=/tmp/agent.sock",
+      "PASSWORD_FILE=/run/secrets/db",
+      "host: box",
+      "MAX_TOKENS=4096",
+      "TMUX_SESSION=main",
+      "AUTH_ENABLED=true",
+      "AUTH_METHOD=oidc",
+      "SESSION_TIMEOUT=3600",
+      "GPIO_PIN_COUNT=17",
+      "OPENAI_API_KEY=proxymanaged",
+      "FAKE_API_KEY=",
+      "FAKE_API_KEY=${OTHER_KEY}",
+      'FAKE_API_KEY="$(security find-generic-password -s fake -w)"',
+      "LANG=sk_SK.UTF-8",
+      "REGION=ASIA",
+      "PKG=sk-learn",
+      "MODEL=claude-sonnet-4-5-20250929",
+      "HOST=my-nas-01.tail1234.ts.net",
+      "S3_BUCKET=my-backups-2024-homelab-01",
+      "WALLPAPER=IMG_20240101_123456789.jpg",
+      "IMAGE=ghcr.io/x/y@sha256:" + "0123456789abcdef" * 4,
+      "COMPASS_HEADING=north",
+      '[ -x "$HOME/.local/bin/secret-proxy" ] && eval x',
+      'echo "basic setup done"',
+      "# ANTHROPIC_API_KEY=sk-ant-...",
+      "FAKE_API_KEY=<your key here>",
+    ):
+      with self.subTest(line=line):
+        self.assertFalse(self.guard.secret_line(line))
+
+  def test_secret_lines(self):
+    for line in (
+      "FAKE_API_KEY=x",
+      "export FAKE_TOKEN=x",
+      ': "${FAKE_PASSWORD:=x}"',
+      "OPENAI=sk-" + NOISE[:20],
+      "GH=ghp_" + NOISE[:20],
+      f"BLOB={NOISE}",
+      f"NEUTRAL={NOISE[:12]}/{NOISE[12:24]}+x",
+      "DB=postgres://user:fakepass@db/app",
+      'MULTI="first line',
+      "DB_PWD=x",
+      "ADMIN_PW=x",
+      "X_SALT=x",
+      "KEY=x",
+      "DBPASS=x",
+      "ROOTPW=x",
+      "PASSWORD1=x",
+      "DB_SENHA=x",
+      "WIFI_PSK=x",
+      "SECRETKEY=x",
+      "PRIVATEKEY=x",
+      "PIN=1234",
+      "# OLD_API_KEY=x",
+      "export A=1 FAKE_TOKEN=x",
+      "A=1; FAKE_PASSWORD=x",
+      'DB_CONN="host=db user=app password=x"',
+      "JDBC_URL=jdbc:mysql://h/db?user=u&password=x",
+      "X=Bearer x",
+      f"API_KEY_ID={NOISE}",
+      NOISE,
+      "password: x",
+      "Authorization: Bearer x",
+      '{"token": "x"}',
+      "machine host login user password x",
+      "-----BEGIN OPENSSH PRIVATE KEY-----",
+      "X=" + "a" * 5000,
+    ):
+      with self.subTest(line=line[:60]):
+        self.assertTrue(self.guard.secret_line(line))
+
+  def test_harmless_files_read_freely(self):
+    self.write("host.env", "# fake\nexport APP_HOST=box\nAPP_PORT=8080\n")
     for command in (
       "cat host.env",
       "grep -i port host.env",
       "sed -n 1,5p host.env",
       f"cat {self.dir}/host.env",
+      "cd . && cat host.env",
+      "ls; cat host.env | head -3",
+      "sudo cat host.env",
     ):
       with self.subTest(command=command):
         self.assertEqual(decide(command, self.dir), "")
     self.assertEqual(decide(file_path=str(self.dir / "host.env")), "")
 
-  def test_secret_looking_settings_block(self):
-    noise = "".join(chr(65 + (i * 7) % 26) + str(i % 10) for i in range(16))
-    for text in (
-      "FAKE_API_KEY=x\n",
-      "export FAKE_TOKEN=x\n",
-      ': "${FAKE_PASSWORD:=x}"\n',
-      "OPENAI=sk-fake\n",
-      "GH=ghp_fake\n",
-      f"BLOB={noise.lower()}{noise}\n",
-      "DB=postgres://user:fakepass@db/app\n",
-      'MULTI="first line\nsecond line"\n',
-      "DB_PWD=x\n",
-      "ADMIN_PW=x\n",
-      "X_SALT=x\n",
-      "KEY=x\n",
-      f"NEUTRAL={noise[:20]}/{noise[20:]}+x\n",
-      "password: x\n",
-      "Authorization: Bearer x\n",
-      '{"token": "x"}\n',
-      "machine host login user password x\n",
-    ):
-      with self.subTest(text=text):
-        self.write("app.env", text)
-        reason = decide("cat app.env", self.dir)
-        self.assertIn("secret-looking settings", reason)
-        self.assertNotIn("\n", reason)
-        self.assertIn("Blocked", decide(file_path=str(self.dir / "app.env")))
+  def test_secret_files_block_with_the_line_number(self):
+    self.write("app.env", "APP_PORT=8080\nFAKE_API_KEY=x\n")
+    reason = decide("cat app.env", self.dir)
+    self.assertIn("line 2 looks secret", reason)
+    self.assertIn("cut -d= -f1 FILE", reason)
+    self.assertNotIn("\n", reason)
+    self.assertIn("line 2", decide(file_path=str(self.dir / "app.env")))
 
-  def test_unreadable_or_unknown_files_block(self):
+  def test_unknown_files_block(self):
     self.write("app.env", "APP_PORT=8080\n")
-    (self.dir / "binary.env").write_bytes(b"APP=\xff\xfe\n")
+    (self.dir / "binary.env").write_bytes(b"APP=\x00\xff\n")
+    os.mkfifo(self.dir / "fifo.env")
     for command in (
       "cat missing.env",
       "cat binary.env",
+      "cat fifo.env",
       "cat *.env",
       "cat $DIR/app.env",
       "ssh box cat app.env",
       "docker exec app cat app.env",
       "sudo -i cat app.env",
+      "sudo -D../x cat app.env",
       "env -C /etc cat app.env",
+      "env -C../x cat app.env",
+      "./setup.sh && cat app.env",
+      "cp ../x/app.env app.env && cat app.env",
+      "echo FAKE_TOKEN=x >> app.env; cat app.env",
+      'cd "$APP_DIR" && cat app.env',
+      "z other && cat app.env",
+      "./setup.sh; bash -c 'cat app.env'",
     ):
       with self.subTest(command=command):
-        self.assertIn("Blocked", decide(command, self.dir))
+        reason = decide(command, self.dir)
+        self.assertIn("Blocked", reason)
+        self.assertNotIn("\n", reason)
+    self.assertIn("can't check", decide("cat missing.env", self.dir))
     self.assertEqual(decide("cat app.env", self.dir), "")
+    self.assertEqual(decide("env -i cat app.env", self.dir), "")
 
   def test_substrings_of_secret_variables_stay_blocked(self):
     for command in ("echo ${FAKE_TOKEN:0:8}", 'echo "KEY=${FAKE_API_KEY:0:22}"'):
@@ -589,6 +690,24 @@ class HookTests(unittest.TestCase):
       check=True,
     )
     self.assertIn("Blocked", result.stdout)
+
+  def test_codex_workdir_moves_the_cwd(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      (Path(tmp) / "sub").mkdir()
+      (Path(tmp) / "sub/app.env").write_text("FAKE_API_KEY=x\n")
+      (Path(tmp) / "app.env").write_text("APP_PORT=1\n")
+      call = {
+        "tool_input": {"command": ["bash", "-lc", "cat app.env"], "workdir": "sub"},
+        "cwd": tmp,
+      }
+      result = subprocess.run(  # noqa: S603
+        [sys.executable, str(GUARD)],
+        input=json.dumps(call),
+        capture_output=True,
+        text=True,
+        check=True,
+      )
+    self.assertIn("line 1 looks secret", result.stdout)
 
 
 if __name__ == "__main__":
