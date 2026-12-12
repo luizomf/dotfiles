@@ -313,7 +313,8 @@ class EnvFileContentTests(unittest.TestCase):
       "host.env",
       "# fake host settings\nexport APP_HOST=box\nAPP_PORT=8080\n"
       'APP_ROOT="${HOME}/app"\nARCHIVE_ID=0123456789abcdef0123456789abcdef\n'
-      ': "${CACHE_DIR:=/tmp/cache}"\nexport APP_HOST APP_PORT\n',
+      ': "${CACHE_DIR:=/tmp/cache}"\nexport APP_HOST APP_PORT\n'
+      "TZ=America/Sao_Paulo\nSSH_AUTH_SOCK=/tmp/agent.sock\nhost: box\n",
     )
     for command in (
       "cat host.env",
@@ -336,6 +337,15 @@ class EnvFileContentTests(unittest.TestCase):
       f"BLOB={noise.lower()}{noise}\n",
       "DB=postgres://user:fakepass@db/app\n",
       'MULTI="first line\nsecond line"\n',
+      "DB_PWD=x\n",
+      "ADMIN_PW=x\n",
+      "X_SALT=x\n",
+      "KEY=x\n",
+      f"NEUTRAL={noise[:20]}/{noise[20:]}+x\n",
+      "password: x\n",
+      "Authorization: Bearer x\n",
+      '{"token": "x"}\n',
+      "machine host login user password x\n",
     ):
       with self.subTest(text=text):
         self.write("app.env", text)
@@ -354,6 +364,8 @@ class EnvFileContentTests(unittest.TestCase):
       "cat $DIR/app.env",
       "ssh box cat app.env",
       "docker exec app cat app.env",
+      "sudo -i cat app.env",
+      "env -C /etc cat app.env",
     ):
       with self.subTest(command=command):
         self.assertIn("Blocked", decide(command, self.dir))

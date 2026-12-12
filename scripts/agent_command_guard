@@ -461,10 +461,25 @@ CREDENTIAL_PREFIX_RE = re.compile(
   r"|npm_|pypi-|hf_|SG\.|-----BEGIN"
 )
 ENV_FILE_MAX = 256 * 1024
+CHDIR_OPTION_RE = re.compile(r"-[A-Za-z]*[iDC][A-Za-z]*|--login|--chdir(?:=.*)?")
 # `NAME=`, `NAME:=` and `${NAME:-default}` in a line of shell.
 SHELL_ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?::?=|:-)")
 ID_NAME_RE = re.compile(r"_(?:ID|UUID|HASH|SHA|DIGEST)$")
+# A segment of a setting's name that marks it secret in a file (wider than
+# SECRET_NAME_RE, which judges `$VAR` uses in commands).
+FILE_SECRET_SEGMENT_RE = re.compile(
+  r"PASS|PASSWD|PASSWORD|PASSPHRASE|PASSCODE|PWD|PW|PIN|OTP|TOTP|KEYS?|\w*TOKENS?"
+  r"|\w*SECRETS?|AUTH[NZ]?|AUTHORIZATION|CRED\w*|SALT|PRIVATE|SIGNING|HMAC"
+  r"|SESSION|BEARER|COOKIES?|DSN|WEBHOOK|APIKEY|\w*PASSWORD"
+)
+# `key: value`, `"key": value`, `key = value` in a line that isn't NAME=VALUE.
+KEY_COLON_RE = re.compile(r"[\"']?([A-Za-z_][\w.-]*)[\"']?\s*[:=](?![=-])")
+# Words that carry a credential in netrc, HTTP headers and the like.
+SECRET_WORDS_RE = re.compile(
+  r"\b(?:password|passwd|passphrase|bearer|basic|authorization)\b", re.IGNORECASE
+)
 TOKEN_MIN = 20  # shortest value piece judged by its entropy
+BASE64_MIN = 32  # shortest whole word judged as base64
 
 
 def entropy(text: str) -> float:
@@ -472,19 +487,49 @@ def entropy(text: str) -> float:
   return -sum(n / len(text) * math.log2(n / len(text)) for n in counts)
 
 
+def file_secret_name(name: str) -> bool:
+  """True when a setting's name in a file looks like it holds a secret."""
+  name = re.sub(r"[.-]", "_", name.upper())
+  if is_secret_name(name):
+    return True
+  if NOT_SECRET_SUFFIX_RE.search(name):
+    return False
+  return any(FILE_SECRET_SEGMENT_RE.fullmatch(part) for part in name.split("_"))
+
+
+def random_token(token: str, threshold: float) -> bool:
+  if not (re.search(r"\d", token) and re.search(r"[A-Za-z]", token)):
+    return False
+  return entropy(token) >= threshold
+
+
+def base64_secret(word: str) -> bool:
+  """A whole word that looks like base64 key material (it may hold `/`, `+`)."""
+  return (
+    len(word) >= BASE64_MIN
+    and re.fullmatch(r"[\w+/=-]+", word) is not None
+    and word[0] not in "/~"
+    and random_token(word, 4.5)
+  )
+
+
 def secret_value(value: str, name: str = "") -> bool:
   """True when a setting's value (or a line of shell) looks like a credential."""
   if re.search(r"://[^/@\s]*:[^/@\s]+@", value):  # password in a URL
     return True
   random_ok = bool(ID_NAME_RE.search(name))  # ids and digests look random
-  for piece in re.split(r"[\s/:@?&=,;#'\"(){}\[\]]+", value):
-    if CREDENTIAL_PREFIX_RE.match(piece):
+  for raw in re.split(r"[\s'\"]+", value):
+    word = raw.strip("=,;()[]{}")
+    if not random_ok and base64_secret(word):
       return True
-    if random_ok or len(piece) < TOKEN_MIN or not re.search(r"\d", piece):
-      continue
-    hexlike = re.fullmatch(r"[0-9a-fA-F-]+", piece)
-    if re.search(r"[A-Za-z]", piece) and entropy(piece) >= (3.0 if hexlike else 3.5):
-      return True
+    for piece in re.split(r"[/:@?&=,;#(){}\[\]]+", word):
+      if CREDENTIAL_PREFIX_RE.match(piece):
+        return True
+      if random_ok or len(piece) < TOKEN_MIN:
+        continue
+      hexlike = re.fullmatch(r"[0-9a-fA-F-]+", piece)
+      if random_token(piece, 3.0 if hexlike else 3.5):
+        return True
   return False
 
 
@@ -492,19 +537,21 @@ def secret_setting(line: str) -> bool:
   """True when an env file line sets a secret-looking name or value.
 
   A plain `NAME=VALUE` line is judged by its name and value; any other line
-  (shell in a sourced env file) by every name it assigns and every word in it.
+  (shell in a sourced env file, `key: value`, netrc) by every name it assigns,
+  credential words such as `password` or `Bearer`, and every word's look.
   """
   if not line.strip() or line.lstrip().startswith("#"):
     return False
   match = ENV_LINE_RE.fullmatch(line)
   if match is None:
-    names = [n.upper() for n in SHELL_ASSIGN_RE.findall(line)]
-    return any(is_secret_name(n) for n in names) or secret_value(line)
+    names = SHELL_ASSIGN_RE.findall(line) + KEY_COLON_RE.findall(line)
+    if any(file_secret_name(n) for n in names) or SECRET_WORDS_RE.search(line):
+      return True
+    return secret_value(line)
   name, value = match.group(1), (match.group(2) or "").strip()
   if value[:1] in {"'", '"'} and value[0] not in value[1:]:
     return True  # a multi-line quoted value
-  name = re.sub(r"[.-]", "_", name.upper())
-  return is_secret_name(name) or secret_value(value, name)
+  return file_secret_name(name) or secret_value(value, name.upper())
 
 
 def env_secrets(word: str, cwd: Path | None) -> bool:
@@ -648,6 +695,8 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
   if (leak := env_leak(io.args)) is not None:
     return leak
   words: list[str] = P.unwrap(io.args)
+  if any(CHDIR_OPTION_RE.fullmatch(w) for w in io.args[: len(io.args) - len(words)]):
+    cwd = None  # `sudo -i`, `sudo -D DIR`, `env -C DIR`: the files are elsewhere
   while words and words[0] in {"{", "(", "!"}:  # `time { cat .env; }`
     words = words[1:]
   if words and words[0].startswith("("):
