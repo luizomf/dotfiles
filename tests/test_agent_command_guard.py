@@ -295,6 +295,78 @@ class SecretTests(unittest.TestCase):
     self.assertEqual(decide(file_path=str(GUARD)), "")
 
 
+class EnvFileContentTests(unittest.TestCase):
+  """Env files are judged by their settings, read in-process, never printed."""
+
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.dir = Path(self.tmp.name)
+
+  def write(self, name: str, text: str) -> Path:
+    path = self.dir / name
+    path.write_text(text)
+    return path
+
+  def test_plain_settings_read_freely(self):
+    self.write(
+      "host.env",
+      "# fake host settings\nexport APP_HOST=box\nAPP_PORT=8080\n"
+      'APP_ROOT="${HOME}/app"\nARCHIVE_ID=0123456789abcdef0123456789abcdef\n'
+      ': "${CACHE_DIR:=/tmp/cache}"\nexport APP_HOST APP_PORT\n',
+    )
+    for command in (
+      "cat host.env",
+      "grep -i port host.env",
+      "sed -n 1,5p host.env",
+      f"cat {self.dir}/host.env",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(decide(command, self.dir), "")
+    self.assertEqual(decide(file_path=str(self.dir / "host.env")), "")
+
+  def test_secret_looking_settings_block(self):
+    noise = "".join(chr(65 + (i * 7) % 26) + str(i % 10) for i in range(16))
+    for text in (
+      "FAKE_API_KEY=x\n",
+      "export FAKE_TOKEN=x\n",
+      ': "${FAKE_PASSWORD:=x}"\n',
+      "OPENAI=sk-fake\n",
+      "GH=ghp_fake\n",
+      f"BLOB={noise.lower()}{noise}\n",
+      "DB=postgres://user:fakepass@db/app\n",
+      'MULTI="first line\nsecond line"\n',
+    ):
+      with self.subTest(text=text):
+        self.write("app.env", text)
+        reason = decide("cat app.env", self.dir)
+        self.assertIn("secret-looking settings", reason)
+        self.assertNotIn("\n", reason)
+        self.assertIn("Blocked", decide(file_path=str(self.dir / "app.env")))
+
+  def test_unreadable_or_unknown_files_block(self):
+    self.write("app.env", "APP_PORT=8080\n")
+    (self.dir / "binary.env").write_bytes(b"APP=\xff\xfe\n")
+    for command in (
+      "cat missing.env",
+      "cat binary.env",
+      "cat *.env",
+      "cat $DIR/app.env",
+      "ssh box cat app.env",
+      "docker exec app cat app.env",
+    ):
+      with self.subTest(command=command):
+        self.assertIn("Blocked", decide(command, self.dir))
+    self.assertEqual(decide("cat app.env", self.dir), "")
+
+  def test_substrings_of_secret_variables_stay_blocked(self):
+    for command in ("echo ${FAKE_TOKEN:0:8}", 'echo "KEY=${FAKE_API_KEY:0:22}"'):
+      with self.subTest(command=command):
+        reason = decide(command, self.dir)
+        self.assertIn("Blocked", reason)
+        self.assertNotIn("\n", reason)
+
+
 class SharedCheckoutTests(unittest.TestCase):
   def setUp(self):
     self.tmp = tempfile.TemporaryDirectory()

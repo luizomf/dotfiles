@@ -27,6 +27,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -181,7 +182,7 @@ FILE_WAYS = {
     " change one: `sed -i.bak 's/^NAME=.*/NAME=VALUE/' FILE`. To use the"
     " values, load them in the command that needs them (`set -a; . ./FILE;"
     " set +a; COMMAND`) or `cred run NAME -- COMMAND`. Templates such as"
-    " `.env.example` are fine."
+    " `.env.example` and env files without secret-looking settings are fine."
   ),
   "json": (
     " Its shape without values: `jq 'paths | map(tostring) | join(\".\")'"
@@ -452,6 +453,80 @@ class Leak:
   stream: str = "stdout"  # where the value goes
 
 
+ENV_LINE_RE = re.compile(r"\s*(?:export\s+)?([A-Za-z_][\w.-]*)\s*(?:=(.*))?")
+# Prefixes of well-known credentials: OpenAI/Anthropic, GitHub, GitLab, Slack,
+# AWS, Google, Stripe, npm, PyPI, Hugging Face, SendGrid, private keys.
+CREDENTIAL_PREFIX_RE = re.compile(
+  r"(?:sk|pk|rk)[-_]|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza"
+  r"|npm_|pypi-|hf_|SG\.|-----BEGIN"
+)
+ENV_FILE_MAX = 256 * 1024
+# `NAME=`, `NAME:=` and `${NAME:-default}` in a line of shell.
+SHELL_ASSIGN_RE = re.compile(r"([A-Za-z_]\w*)(?::?=|:-)")
+ID_NAME_RE = re.compile(r"_(?:ID|UUID|HASH|SHA|DIGEST)$")
+TOKEN_MIN = 20  # shortest value piece judged by its entropy
+
+
+def entropy(text: str) -> float:
+  counts = [text.count(c) for c in set(text)]
+  return -sum(n / len(text) * math.log2(n / len(text)) for n in counts)
+
+
+def secret_value(value: str, name: str = "") -> bool:
+  """True when a setting's value (or a line of shell) looks like a credential."""
+  if re.search(r"://[^/@\s]*:[^/@\s]+@", value):  # password in a URL
+    return True
+  random_ok = bool(ID_NAME_RE.search(name))  # ids and digests look random
+  for piece in re.split(r"[\s/:@?&=,;#'\"(){}\[\]]+", value):
+    if CREDENTIAL_PREFIX_RE.match(piece):
+      return True
+    if random_ok or len(piece) < TOKEN_MIN or not re.search(r"\d", piece):
+      continue
+    hexlike = re.fullmatch(r"[0-9a-fA-F-]+", piece)
+    if re.search(r"[A-Za-z]", piece) and entropy(piece) >= (3.0 if hexlike else 3.5):
+      return True
+  return False
+
+
+def secret_setting(line: str) -> bool:
+  """True when an env file line sets a secret-looking name or value.
+
+  A plain `NAME=VALUE` line is judged by its name and value; any other line
+  (shell in a sourced env file) by every name it assigns and every word in it.
+  """
+  if not line.strip() or line.lstrip().startswith("#"):
+    return False
+  match = ENV_LINE_RE.fullmatch(line)
+  if match is None:
+    names = [n.upper() for n in SHELL_ASSIGN_RE.findall(line)]
+    return any(is_secret_name(n) for n in names) or secret_value(line)
+  name, value = match.group(1), (match.group(2) or "").strip()
+  if value[:1] in {"'", '"'} and value[0] not in value[1:]:
+    return True  # a multi-line quoted value
+  name = re.sub(r"[.-]", "_", name.upper())
+  return is_secret_name(name) or secret_value(value, name)
+
+
+def env_secrets(word: str, cwd: Path | None) -> bool:
+  """True unless the env file is readable and every setting looks harmless.
+
+  Decided in-process: the values never leave this function. Globs, an
+  unknown cwd (a remote host or container), unreadable, huge or binary files
+  count as secret.
+  """
+  word = re.sub(r"^\$(?:HOME\b|\{HOME\})", "~", word)
+  if cwd is None or re.search(r"[*?\[$]|\x00", word):
+    return True
+  path = cwd / os.path.expanduser(word)  # noqa: PTH111
+  try:
+    if path.stat().st_size > ENV_FILE_MAX:
+      return True
+    text = path.read_text(encoding="utf-8")
+  except (OSError, UnicodeDecodeError):
+    return True
+  return any(secret_setting(line) for line in text.splitlines())
+
+
 def credential_file(word: str, cwd: Path | None) -> str | None:  # noqa: PLR0911
   """The kind of credential file a word names (env, json, other), or None."""
   path = Path(os.path.expanduser(word))  # noqa: PTH111
@@ -459,9 +534,13 @@ def credential_file(word: str, cwd: Path | None) -> str | None:  # noqa: PLR0911
   if name in CREDENTIAL_FILES:
     return CREDENTIAL_FILES[name]
   if name == ".env" or name.endswith(".env"):
-    return None if any(f".{t}." in f".{name}" for t in ENV_TEMPLATES) else "env"
+    if any(f".{t}." in f".{name}" for t in ENV_TEMPLATES):
+      return None
+    return "env" if env_secrets(word, cwd) else None
   if name.startswith(".env."):
-    return None if name.split(".")[-1] in ENV_TEMPLATES else "env"
+    if name.split(".")[-1] in ENV_TEMPLATES:
+      return None
+    return "env" if env_secrets(word, cwd) else None
   if name == "hosts.yml":  # gh's token file, not an Ansible inventory
     parent = path.parent if path.parent != Path() else cwd
     return "other" if parent is not None and parent.name == "gh" else None
@@ -500,9 +579,13 @@ def file_leak(name: str, args: list[str], io: Streams, cwd: Path | None) -> Leak
       and keeps_names(name, args)
     ):
       continue
+    what = (
+      "an env file with secret-looking settings"
+      if kind == "env"
+      else "a credential file"
+    )
     return Leak(
-      f"Blocked: `{name} {word}` prints a credential file into the transcript."
-      + FILE_WAYS[kind]
+      f"Blocked: `{name} {word}` prints {what} into the transcript." + FILE_WAYS[kind]
     )
   return None
 
