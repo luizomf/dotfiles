@@ -174,6 +174,14 @@ class SannuxTokenGuardTests(unittest.TestCase):
     self.assertEqual(result.returncode, 1)
     self.assertIn(f"{folder}: could not list it", result.stderr)
 
+  @unittest.skipIf(os.geteuid() == 0, "root searches mode-000 folders")
+  def test_unsearchable_projects_dir_fails_instead_of_skipping(self):
+    self.projects.chmod(0)
+    self.addCleanup(self.projects.chmod, 0o700)
+    result = self.guard()
+    self.assertEqual(result.returncode, 1)
+    self.assertIn(f"{self.projects / 'sannux'}: could not check it", result.stderr)
+
   def test_non_empty_login_file_fails(self):
     (self.login / ".credentials.json").write_text('{"claudeAiOauth": {}}')
     result = self.guard()

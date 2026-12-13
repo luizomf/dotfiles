@@ -60,7 +60,14 @@ def scan_file(path: Path, findings: list[str]) -> None:
 
 
 def scan_tree(root: Path, findings: list[str]) -> None:
-  if not os.path.lexists(root):
+  # Only "not there" means absent: an unsearchable parent must not pass as
+  # nothing to scan (os.path.lexists says False on any error).
+  try:
+    root.lstat()
+  except FileNotFoundError:
+    return
+  except OSError as error:
+    findings.append(f"{root}: could not check it ({error.strerror}), so unchecked")
     return
 
   def listing_failed(error: OSError) -> None:
