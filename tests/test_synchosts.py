@@ -826,16 +826,26 @@ class SyncHostsTests(unittest.TestCase):
     self.assertIn("FAILED: pull fedoraair", result.stdout)
     self.assertIn("BLOCKED: data publication", result.stdout)
 
-  def test_plaintext_claude_token_from_a_peer_is_reported_before_publication(self):
+  def test_plaintext_claude_token_from_a_peer_blocks_publication(self):
     projects = self.root / "homes/fedoraair/Desktop/tutoriais_e_cursos"
     template = projects / "sannux/templates/claude-code"
     template.mkdir(parents=True)
     # Synthetic token-shaped value, never a real credential.
     (template / ".env").write_text("CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-" + "Ab1" * 30)
     result = self.run_sync()
-    self.assertIn("sannux_token_guard WARN", result.stderr)
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn("sannux_token_guard FAIL", result.stderr)
     self.assertIn("claude-code/.env:1:", result.stderr)
     self.assertNotIn("Ab1Ab1", result.stdout + result.stderr)
+    self.assertIn("BLOCKED: data publication to all peers: plaintext", result.stdout)
+    pushes = [c for c in self.commands() if c[0] == "rsync" and ":~/" in c[-1]]
+    self.assertEqual(
+      [c for c in pushes if "tmux/lazy" not in c[-1]], [], "nothing published"
+    )
+    # A deliberate rollback publishes on purpose.
+    result = self.run_sync(extra_env={"SANNUX_TOKEN_GUARD": "allow"})
+    self.assertIn("sannux_token_guard WARN", result.stderr)
+    self.assertNotIn("BLOCKED: data publication", result.stdout)
 
   def test_failed_prerequisites_and_pushes_report_and_continue_independent_work(self):
     result = self.run_sync(

@@ -361,13 +361,11 @@ for directory in "${data_directories[@]}"; do
   done
 done
 # A real Claude token in a synced Sannux file would spread to every peer and
-# its backups. Check after collection, so a peer's newer copy counts too.
-# --warn only until the template holds the secret-proxy placeholder.
-token_guard_args=(--warn)
+# its backups. Check after collection, so a peer's newer copy counts too; a
+# deliberate rollback publishes with SANNUX_TOKEN_GUARD=allow.
 if (( collection_failed )); then
   blocked+=('data publication to all peers: collection incomplete; local data may be partial')
-elif ! PROJECTS_DIR="$HOME/$projects_directory" \
-  "$script_dir/sannux_token_guard" "${token_guard_args[@]}"; then
+elif ! PROJECTS_DIR="$HOME/$projects_directory" "$script_dir/sannux_token_guard"; then
   report_failure 'sannux_token_guard' 1
   blocked+=('data publication to all peers: plaintext Claude credential (sannux_token_guard)')
 else
