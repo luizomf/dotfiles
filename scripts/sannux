@@ -22,4 +22,16 @@ if [[ -n "$endpoint" && "$endpoint" != unix://* ]]; then
   exit 1
 fi
 
+# Linux claude-code runs go through a secret-proxy sandbox (see
+# lib/sannux-proxy.sh); fail closed. Recipes that start a container only.
+case "${1:-}" in
+  run | shell | root-shell | compose | up | config)
+    if [[ "${2:-}" == claude-code ]]; then
+      # shellcheck source=scripts/lib/sannux-proxy.sh
+      source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sannux-proxy.sh"
+      sannux_proxy_setup claude-code "$sannux_dir/templates/claude-code" || exit 69
+    fi
+    ;;
+esac
+
 exec just -f "$justfile" "$@"

@@ -215,8 +215,13 @@ ping_agents() {
       fi
     fi
 
-    run_ping "$host/claude-sannux" remote_command "$host" sannux run claude-code \
-      -p --model "${KEEPWARM_CLAUDE_MODEL:-haiku}" --no-session-persistence
+    # Sannux Claude only where its token reaches the container through a
+    # secret-proxy sandbox (Linux). The Macs' Docker Desktop can't, so their
+    # Sannux Claude has only the template's placeholder and gets a 401.
+    if [[ " ${mac_hosts[*]} " != *" $host "* ]]; then
+      run_ping "$host/claude-sannux" remote_command "$host" sannux run claude-code \
+        -p --model "${KEEPWARM_CLAUDE_MODEL:-haiku}" --no-session-persistence
+    fi
 
     # Pass the short prompt in argv: sannux_agy_stdin makes Gemini read it from
     # a file, which sends it into a minutes-long tool loop for a one-word reply.

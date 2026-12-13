@@ -113,12 +113,13 @@ class KeepwarmTests(unittest.TestCase):
             output.seek(0)
             stdout = output.read()
           records = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-          self.assertEqual(len(records), 8)
+          self.assertEqual(len(records), 6)
           self.assertFalse((home / "unexpected-kill").exists())
           self.assertEqual(state_file.read_text(), "existing-worker-token\n")
           self.assertEqual(status, int(bool(failed_host)))
-          # The daily driver skips its host Claude login.
-          per_host = {"m132": 2, "m4128": 3, "fedoraair": 3}
+          # The daily driver skips its host Claude login; Sannux Claude runs
+          # only on the Linux host (secret-proxy sandbox).
+          per_host = {"m132": 1, "m4128": 2, "fedoraair": 3}
           start = 0
           for host, count in per_host.items():
             host_records = records[start : start + count]
@@ -133,7 +134,7 @@ class KeepwarmTests(unittest.TestCase):
             self.assertIn('--print "$(cat)"', agy[2])
             self.assertIn(f"{host}/agy-sannux ping", stdout)
           self.assertIn(
-            "5 successful, 3 failed" if failed_host else "8 successful, 0 failed",
+            "4 successful, 2 failed" if failed_host else "6 successful, 0 failed",
             stdout,
           )
 
@@ -199,9 +200,10 @@ class KeepwarmTests(unittest.TestCase):
         for since in state.glob("since-*"):
           since.write_text(f"{int(time.time()) - minutes * 60}\n")
 
-      # m4128 has three targets: host Claude, Sannux Claude, Sannux agy.
+      # m4128 has two targets: host Claude and Sannux agy (no Sannux Claude
+      # on the Macs).
       self.assertEqual(once("m4128"), [], "a first failure only starts the hold")
-      self.assertEqual(len(list(state.glob("since-m4128_*"))), 3)
+      self.assertEqual(len(list(state.glob("since-m4128_*"))), 2)
       self.assertEqual(once(""), [], "a blip healed inside the hold posts nothing")
       self.assertEqual(list(state.glob("since-*")), [])
 
@@ -209,8 +211,8 @@ class KeepwarmTests(unittest.TestCase):
       age_holds(60)
       self.assertEqual(once("m4128"), [], "the next hourly round is still held")
       age_holds(91)
-      self.assertEqual(once("m4128"), ["POST alert:high"] * 3)
-      self.assertEqual(once(""), ["PATCH done"] * 3 + ["POST note:low"] * 3)
+      self.assertEqual(once("m4128"), ["POST alert:high"] * 2)
+      self.assertEqual(once(""), ["PATCH done"] * 2 + ["POST note:low"] * 2)
       self.assertEqual(list(state.glob("*-m4128_*")), [])
 
   def prepare_replacement_fixture(self, root: Path) -> tuple[Path, Path]:
@@ -450,7 +452,7 @@ class KeepwarmTests(unittest.TestCase):
           self.assertLess(time.monotonic(), deadline, "inflight worker did not retire")
           time.sleep(0.02)
         self.assertEqual((home / "requests").read_text().splitlines().count("old"), 1)
-        self.assertIn("m132/claude-sannux ping ok: Oi", log.read_text())
+        self.assertIn("m132/agy-sannux ping ok: Oi", log.read_text())
         self.assertFalse((home / "unexpected-kill").exists())
       finally:
         for process in processes:

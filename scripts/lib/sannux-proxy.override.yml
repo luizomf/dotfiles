@@ -1,0 +1,47 @@
+# Secret-proxy sandbox for Sannux claude-code runs on Linux, added after the
+# template's compose.yml by sannux-proxy.sh (its header says when and why).
+# The container gets no network: its only way out is the sandbox's proxy
+# socket, which `secret-proxy bridge` serves on the container's
+# 127.0.0.1:3128. The proxy swaps the CLAUDE_CODE_OAUTH_TOKEN placeholder for
+# the real token only toward api.anthropic.com. Its access log:
+# `secret-proxy log -sandbox NAME`. No credentials in this file.
+services:
+  agent:
+    network_mode: none
+    # tini as PID 1: bridge runs as its child, and orphans get reaped.
+    init: true
+    entrypoint: ['/usr/local/bin/secret-proxy', 'bridge', '/entrypoint.sh']
+    # HTTPS_PROXY, the proxy's CA bundle and the placeholders, from
+    # `secret-proxy env -sandbox NAME`. Listed after the template's .env, so
+    # its CLAUDE_CODE_OAUTH_TOKEN wins over the one there.
+    env_file:
+      - ${SANNUX_PROXY_ENV_FILE:?Set SANNUX_PROXY_ENV_FILE}
+    tmpfs:
+      # Hide the agent home's own gh login. Owned by the agent user, so gh can
+      # still write its config there.
+      - /home/agent/.config/gh:uid=${USER_UID:-1000},gid=${USER_GID:-1000},mode=0700
+    volumes:
+      - type: bind
+        source: ${SANNUX_PROXY_SANDBOX_DIR:?Set SANNUX_PROXY_SANDBOX_DIR}
+        target: /run/secret-proxy
+        read_only: true
+        bind:
+          create_host_path: false
+      # The agent home's own Claude login stays out: Claude Code uses the
+      # placeholder, and a /login inside can't persist a broad OAuth pair.
+      - type: bind
+        source: /dev/null
+        target: /home/agent/.claude/.credentials.json
+        read_only: true
+      - type: bind
+        source: ${SANNUX_PROXY_BIN:?Set SANNUX_PROXY_BIN}
+        target: /usr/local/bin/secret-proxy
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      # environment beats env_file: Node trusts the bundle (public roots and
+      # the proxy's CA).
+      NODE_EXTRA_CA_CERTS: /run/secret-proxy/bundle.pem
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+      DISABLE_AUTOUPDATER: '1'
