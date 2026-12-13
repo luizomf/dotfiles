@@ -275,9 +275,27 @@ sync_home() {
     --progress --stats "$@" "$source" "$destination"
 }
 
+# Sannux paths a token guard failure holds back (see sannux_token_guard below).
+sannux_held_peers=()
+sannux_held_local=0
+sannux_excludes() {
+  local directory="$1" route="$2"
+  if [[ "$route" == pull:* ]]; then
+    (( ${sannux_held_peers[(Ie)${route#pull:}]} )) || return 0
+  else
+    (( sannux_held_local )) || return 0
+  fi
+  if [[ "$directory" == "$projects_directory" ]]; then
+    print -r -- --exclude=/sannux/
+  elif [[ "$directory" == 'sannux-data/' ]]; then
+    print -r -- --exclude=/agent-homes/claude-code/
+  fi
+}
+
 sync_data_home() {
   local directory="$1" route="$2"
   local -a excludes=("${project_excludes[@]}")
+  local -a held=(${(f)"$(sannux_excludes "$directory" "$route")"})
   if [[ "$directory" == "$projects_directory" ]]; then
     excludes+=(
       --exclude='tutoriais_e_cursos/'
@@ -325,7 +343,8 @@ sync_data_home() {
       --exclude='/agent-homes/*/.pi/agent/auth.json'
     )
   fi
-  sync_home "$directory" "$route" "${excludes[@]}"
+  # First match wins in rsync: a held Sannux path beats every include above.
+  sync_home "$directory" "$route" "${held[@]}" "${excludes[@]}"
 }
 
 # Auth is a separate, explicit caller-owned publication, never an mtime merge.
@@ -349,6 +368,24 @@ sync_auth_home() {
 # the caller potentially partially updated, but must not spread that partial copy.
 # Keep a global barrier: projects and skills can depend on one another. The
 # caller-only tmux export below is independent of this collection.
+#
+# A real Claude token in a synced Sannux file would spread to every peer and
+# its backups, and a peer's copy would land here first. So each peer runs the
+# guard before anything is pulled from it; a finding there (or no answer)
+# leaves its sannux/ checkout and claude-code agent home where they are, and
+# the rest still syncs. After a deliberate rollback (infra
+# fedoraair/claude-token) sync with SANNUX_TOKEN_GUARD=allow.
+for host in "${main_peers[@]}"; do
+  if "$host_runner" --host "$host" --no-tty \
+    "SANNUX_TOKEN_GUARD=${(qq)SANNUX_TOKEN_GUARD:-} PROJECTS_DIR=~/$projects_directory ~/dotfiles/scripts/sannux_token_guard"; then
+    continue
+  else
+    guard_status=$?
+  fi
+  sannux_held_peers+=("$host")
+  report_failure "sannux_token_guard on $host" "$guard_status"
+  blocked+=("Sannux files from $host (sannux/, agent-homes/claude-code/): plaintext Claude credential or unchecked there")
+done
 collection_failed=0
 for directory in "${data_directories[@]}"; do
   for host in "${main_peers[@]}"; do
@@ -360,14 +397,16 @@ for directory in "${data_directories[@]}"; do
     fi
   done
 done
-# A real Claude token in a synced Sannux file would spread to every peer and
-# its backups. Check after collection, so a peer's newer copy counts too; a
-# deliberate rollback publishes with SANNUX_TOKEN_GUARD=allow.
+# The local copy, peers' contributions included, gets the same check before
+# publication; a finding holds back only the Sannux paths.
+if (( ! collection_failed )) &&
+  ! PROJECTS_DIR="$HOME/$projects_directory" "$script_dir/sannux_token_guard"; then
+  sannux_held_local=1
+  report_failure 'sannux_token_guard' 1
+  blocked+=('Sannux files to all peers (sannux/, agent-homes/claude-code/): plaintext Claude credential here')
+fi
 if (( collection_failed )); then
   blocked+=('data publication to all peers: collection incomplete; local data may be partial')
-elif ! PROJECTS_DIR="$HOME/$projects_directory" "$script_dir/sannux_token_guard"; then
-  report_failure 'sannux_token_guard' 1
-  blocked+=('data publication to all peers: plaintext Claude credential (sannux_token_guard)')
 else
   for directory in "${data_directories[@]}"; do
     for host in "${sync_hosts[@]}"; do

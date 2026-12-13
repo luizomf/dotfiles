@@ -179,6 +179,38 @@ class SannuxProxyTests(unittest.TestCase):
         state = self.home / ".local/state/sannux-proxy"
         self.assertEqual(list(state.glob("*")) if state.exists() else [], [])
 
+  def proxy_bin(self) -> Path:
+    return self.home / ".local/bin/secret-proxy"
+
+  def test_symlinked_proxy_binary_is_mounted_by_its_target(self) -> None:
+    target = self.root / "build/secret-proxy"
+    target.parent.mkdir()
+    self.proxy_bin().rename(target)
+    self.proxy_bin().symlink_to(target)
+    result = self.launch(SANNUX_EPHEMERAL, "claude-code", "-p", "hi")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    (call,) = self.calls()
+    mounted = Path(call["SANNUX_PROXY_BIN"] or "")
+    self.assertEqual(mounted.resolve(), target.resolve())
+    self.assertFalse(mounted.is_symlink())
+
+  def test_dangling_or_non_executable_proxy_binary_says_so(self) -> None:
+    def dangle() -> None:
+      self.proxy_bin().unlink()
+      self.proxy_bin().symlink_to(self.root / "gone")
+
+    for name, breaks in {
+      "dangling": dangle,
+      "not executable": lambda: self.proxy_bin().chmod(0o644),
+    }.items():
+      with self.subTest(name):
+        self.setUp()
+        breaks()
+        result = self.launch(SANNUX_EPHEMERAL, "claude-code", "-p", "hi")
+        self.assertEqual(result.returncode, 69, result.stderr)
+        self.assertIn("no executable secret-proxy", result.stderr)
+        self.assertEqual(self.calls(), [])
+
   def test_no_sandbox_off_linux_for_other_templates_or_own_compose_file(self) -> None:
     (self.projects / "sannux/templates/pi").mkdir()
     (self.projects / "sannux/templates/pi/.env").write_text(

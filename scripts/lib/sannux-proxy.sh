@@ -45,8 +45,17 @@ sannux_proxy_setup() {
   # Absolute paths: queue jobs and Omnews runners have no interactive PATH.
   local bin="$HOME/.local/bin/secret-proxy"
   local dir="${SANNUX_PROXY_RUN_DIR:-/run/user/$(id -u)/secret-proxy}/$sandbox"
+  # A symlink (an install that links the build) is fine: mount its target.
+  if [[ -L "$bin" ]]; then
+    bin="$(readlink -f -- "$bin")" || bin="$HOME/.local/bin/secret-proxy"
+  fi
+  if [[ ! -f "$bin" || ! -x "$bin" ]]; then
+    printf 'sannux: secret-proxy sandbox: no executable secret-proxy at %s\n' \
+      "$HOME/.local/bin/secret-proxy" >&2
+    return 1
+  fi
   local file
-  for file in "$bin" "$dir/bundle.pem" "$sannux_proxy_override"; do
+  for file in "$dir/bundle.pem" "$sannux_proxy_override"; do
     if [[ ! -f "$file" || -L "$file" || ! -r "$file" ]]; then
       printf 'sannux: secret-proxy sandbox: missing readable file: %s\n' "$file" >&2
       return 1

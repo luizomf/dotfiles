@@ -8,15 +8,19 @@
 #   sannux_token_guard [--warn]
 #
 # Checks, never printing a value (only FILE:LINE):
-#   - $PROJECTS_DIR/sannux/templates/*/.env* (.env.bak and writer temp files
-#     too): a non-comment line with an sk-ant- token that isn't a placeholder;
-#   - ~/sannux-data/agent-homes/claude-code/.claude/.credentials.json: not
-#     empty (the container's own OAuth login; its runs use the env token).
+#   - every file under $PROJECTS_DIR/sannux (but .git) and
+#     ~/sannux-data/agent-homes/claude-code: a line with an sk-ant- token that
+#     isn't a placeholder, commented out or not;
+#   - .claude/.credentials.json in that agent home: not empty (the container's
+#     own OAuth login; its runs use the env token);
+#   - a file or folder it can't read, or a scan that fails: it can't vouch for
+#     what it didn't read, so that's a finding too.
 #
 # Exit 1 on a finding; --warn reports and exits 0. SANNUX_TOKEN_GUARD=allow
 # turns findings into warnings for a deliberate rollback that puts a real
-# token back on purpose. synchosts runs this between collection and
-# publication and publishes nothing when it fails.
+# token back on purpose. synchosts runs this on each peer before pulling from
+# it and locally before publishing, and holds back only the Sannux paths
+# (sannux/ and that agent home) when it fails.
 
 set -uo pipefail
 
@@ -24,25 +28,45 @@ warn_only=0
 case "${1:-}" in
   '') ;;
   --warn) warn_only=1 ;;
-  -h | --help) sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h | --help) sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) printf 'Usage: %s [--warn]\n' "${0##*/}" >&2; exit 2 ;;
 esac
 [[ "${SANNUX_TOKEN_GUARD:-}" == allow ]] && warn_only=1
 
 : "${PROJECTS_DIR:?Set PROJECTS_DIR}"
-templates="${PROJECTS_DIR%/}/sannux/templates"
-login="$HOME/sannux-data/agent-homes/claude-code/.claude/.credentials.json"
+roots=("${PROJECTS_DIR%/}/sannux" "$HOME/sannux-data/agent-homes/claude-code")
+login="${roots[1]}/.claude/.credentials.json"
 
 findings=()
-shopt -s nullglob dotglob
-env_files=("$templates"/*/.env*)
-shopt -u nullglob dotglob
-if ((${#env_files[@]})); then
+files=()
+for root in "${roots[@]}"; do
+  [[ -e "$root" ]] || continue
+  # find reports an unreadable folder on stderr and exits non-zero; its status
+  # arrives as a last record (no temp file: nothing for sync to clean up).
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      "$root"/*) ;;
+      find-exit:0) continue ;;
+      *)
+        findings+=("$root: could not list every file (see find's message above)")
+        continue
+        ;;
+    esac
+    if [[ -r "$file" ]]; then
+      files+=("$file")
+    else
+      findings+=("$file: unreadable, so unchecked")
+    fi
+  done < <(
+    find "$root" -name .git -prune -o -type f -print0
+    printf 'find-exit:%s\0' "$?"
+  )
+done
+
+if ((${#files[@]})); then
   # Placeholders are dropped first; whatever sk-ant- token is left is real.
-  while IFS= read -r where; do
-    findings+=("$where: Claude token (store it with secret-proxy; keep the placeholder here)")
-  done < <(awk '
-    /^[[:space:]]*#/ { next }
+  # LC_ALL=C: binary files would otherwise stop BSD awk mid-scan.
+  hits="$(LC_ALL=C awk '
     {
       line = $0
       gsub(/sk-ant-proxymanaged[A-Za-z0-9_-]*/, "", line)
@@ -50,7 +74,13 @@ if ((${#env_files[@]})); then
         if (RLENGTH >= 24) { print FILENAME ":" FNR; break }
         line = substr(line, RSTART + RLENGTH)
       }
-    }' "${env_files[@]}")
+    }' "${files[@]}")"
+  status=$?
+  while IFS= read -r where; do
+    [[ -n "$where" ]] &&
+      findings+=("$where: Claude token (store it with secret-proxy; keep the placeholder here)")
+  done <<<"$hits"
+  ((status == 0)) || findings+=("scan failed (awk exit $status), so the files are unchecked")
 fi
 if [[ -s "$login" ]]; then
   findings+=("$login: Claude login file (truncate it: : > FILE)")

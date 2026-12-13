@@ -81,6 +81,12 @@ class SyncHostsTests(unittest.TestCase):
       ]:
         (home / directory).mkdir(parents=True)
       (home / ".zshrc").write_text("# isolated shell fixture\n")
+      # Peers run their own guard (pullall keeps ~/dotfiles current).
+      (home / "dotfiles/scripts").mkdir(parents=True)
+      shutil.copy2(
+        REPOSITORY / "scripts/sannux_token_guard",
+        home / "dotfiles/scripts/sannux_token_guard",
+      )
       (home / ".zsh_history").write_text(": 100:0;echo fixture\n")
       (home / "sannux-data/backups/omnews" / f"{host}.db").write_text(host)
       (home / ".pi/agent" / f"{host}.txt").write_text(host)
@@ -826,26 +832,85 @@ class SyncHostsTests(unittest.TestCase):
     self.assertIn("FAILED: pull fedoraair", result.stdout)
     self.assertIn("BLOCKED: data publication", result.stdout)
 
-  def test_plaintext_claude_token_from_a_peer_blocks_publication(self):
-    projects = self.root / "homes/fedoraair/Desktop/tutoriais_e_cursos"
-    template = projects / "sannux/templates/claude-code"
-    template.mkdir(parents=True)
-    # Synthetic token-shaped value, never a real credential.
-    (template / ".env").write_text("CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-" + "Ab1" * 30)
+  # Synthetic token-shaped value, never a real credential.
+  REAL_LINE = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-" + "Ab1" * 30 + "\n"
+  PLACEHOLDER_LINE = "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-proxymanaged-x\n"
+
+  def sannux_env(self, host: str) -> Path:
+    return (
+      self.root
+      / "homes"
+      / host
+      / "Desktop/tutoriais_e_cursos/sannux/templates/claude-code/.env"
+    )
+
+  def write_env(self, host: str, text: str, mtime: int) -> None:
+    path = self.sannux_env(host)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    os.utime(path, (mtime, mtime))
+
+  def test_peer_with_a_plaintext_token_keeps_its_sannux_files_and_the_rest_syncs(self):
+    # After restore-env on fedoraair: its .env is real and the newest.
+    for host in ("m132", "m4128"):
+      self.write_env(host, self.PLACEHOLDER_LINE, 1_000_000)
+    self.write_env("fedoraair", self.REAL_LINE, 2_000_000)
     result = self.run_sync()
     self.assertEqual(result.returncode, 1, result.stderr)
-    self.assertIn("sannux_token_guard FAIL", result.stderr)
+    self.assertIn("Failed: sannux_token_guard on fedoraair (exit 1)", result.stderr)
     self.assertIn("claude-code/.env:1:", result.stderr)
     self.assertNotIn("Ab1Ab1", result.stdout + result.stderr)
-    self.assertIn("BLOCKED: data publication to all peers: plaintext", result.stdout)
-    pushes = [c for c in self.commands() if c[0] == "rsync" and ":~/" in c[-1]]
-    self.assertEqual(
-      [c for c in pushes if "tmux/lazy" not in c[-1]], [], "nothing published"
-    )
-    # A deliberate rollback publishes on purpose.
+    self.assertIn("BLOCKED: Sannux files from fedoraair", result.stdout)
+    self.assertNotIn("BLOCKED: data publication", result.stdout)
+    # The real token stays on fedoraair only, and the rollback there survives.
+    for host in ("m132", "m4128"):
+      self.assertEqual(self.sannux_env(host).read_text(), self.PLACEHOLDER_LINE)
+    self.assertEqual(self.sannux_env("fedoraair").read_text(), self.REAL_LINE)
+    # Everything else from fedoraair still reaches the fleet.
+    for host in ("m132", "m4128"):
+      project = self.root / "homes" / host / "Desktop/tutoriais_e_cursos/project"
+      self.assertEqual((project / "fedoraair.txt").read_text(), "fedoraair")
+    # A deliberate rollback syncs everything on purpose.
     result = self.run_sync(extra_env={"SANNUX_TOKEN_GUARD": "allow"})
     self.assertIn("sannux_token_guard WARN", result.stderr)
+    self.assertNotIn("BLOCKED: Sannux", result.stdout)
+    self.assertEqual(self.sannux_env("m4128").read_text(), self.REAL_LINE)
+
+  def test_local_plaintext_token_holds_back_only_sannux_publication(self):
+    self.write_env("m132", self.REAL_LINE, 2_000_000)
+    for host in ("m4128", "fedoraair"):
+      self.write_env(host, self.PLACEHOLDER_LINE, 1_000_000)
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn("Failed: sannux_token_guard (exit 1)", result.stderr)
+    self.assertIn("BLOCKED: Sannux files to all peers", result.stdout)
     self.assertNotIn("BLOCKED: data publication", result.stdout)
+    for host in ("m4128", "fedoraair"):
+      self.assertEqual(self.sannux_env(host).read_text(), self.PLACEHOLDER_LINE)
+      project = self.root / "homes" / host / "Desktop/tutoriais_e_cursos/project"
+      self.assertEqual((project / "m132.txt").read_text(), "m132")
+
+  def test_peer_that_cannot_run_the_guard_keeps_its_sannux_files(self):
+    (self.root / "homes/m4128/dotfiles/scripts/sannux_token_guard").unlink()
+    self.write_env("m4128", self.REAL_LINE, 2_000_000)
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn("Failed: sannux_token_guard on m4128 (exit 127)", result.stderr)
+    self.assertFalse(self.sannux_env("m132").exists())
+    self.assertFalse(self.sannux_env("fedoraair").exists())
+    self.assertEqual(
+      (
+        self.root / "homes/m132/Desktop/tutoriais_e_cursos/project/m4128.txt"
+      ).read_text(),
+      "m4128",
+    )
+
+  def test_clean_fleet_syncs_sannux_without_guard_failures(self):
+    self.write_env("fedoraair", self.PLACEHOLDER_LINE, 2_000_000)
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+    self.assertNotIn("sannux_token_guard", result.stderr)
+    self.assertEqual(self.sannux_env("m4128").read_text(), self.PLACEHOLDER_LINE)
 
   def test_failed_prerequisites_and_pushes_report_and_continue_independent_work(self):
     result = self.run_sync(
