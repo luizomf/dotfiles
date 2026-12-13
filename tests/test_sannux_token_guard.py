@@ -2,6 +2,7 @@
 """sannux_token_guard flags real Claude credentials in synced Sannux files."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -106,11 +107,60 @@ class SannuxTokenGuardTests(unittest.TestCase):
     (self.template / ".env.z").write_text(f"CLAUDE_CODE_OAUTH_TOKEN={REAL}\n")
     result = self.guard()
     self.assertEqual(result.returncode, 1)
-    self.assertIn(f"{blocked}: unreadable", result.stderr)
+    self.assertIn(f"{blocked}: could not be scanned", result.stderr)
     self.assertIn(f"{self.template / '.env.z'}:1:", result.stderr)
     (self.template / ".env.z").unlink()
     result = self.guard()
     self.assertEqual(result.returncode, 1, "an unreadable file alone fails")
+
+  def failing_tools(self, *tools: str) -> str:
+    """PATH with awk/grep wrappers that fail on any file named breaker.txt
+    and run the real tool otherwise."""
+    fake = self.root / "fakebin"
+    fake.mkdir(exist_ok=True)
+    for tool in tools:
+      real = shutil.which(tool)
+      assert real
+      (fake / tool).write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do case "$a" in */breaker.txt) exit 2 ;; esac; done\n'
+        f'exec {real} "$@"\n'
+      )
+      (fake / tool).chmod(0o755)
+    return f"{fake}{os.pathsep}{os.environ['PATH']}"
+
+  def test_awk_failure_on_a_readable_file_falls_back_and_names_no_other(self):
+    # m4128 2026-12-13: a scan problem was blamed on an innocent file.
+    (self.template / ".editorconfig").write_text("root = true\n")
+    breaker = self.template / "breaker.txt"
+    breaker.write_text(f"x\nTOKEN={REAL}\n# {PLACEHOLDER}\n")
+    (self.template / "zz.env").write_text(f"CLAUDE_CODE_OAUTH_TOKEN={REAL}\n")
+    result = self.guard(PATH=self.failing_tools("awk"))
+    self.assertEqual(result.returncode, 1)
+    self.assertIn(f"{breaker}:2: Claude token", result.stderr)
+    self.assertNotIn(f"{breaker}:3:", result.stderr)
+    self.assertIn(f"{self.template / 'zz.env'}:1: Claude token", result.stderr)
+    self.assertNotIn("could not be scanned", result.stderr)
+    self.assertNotIn(".editorconfig", result.stderr)
+    self.assertNotIn(REAL, result.stderr + result.stdout)
+    (self.template / "zz.env").unlink()
+    breaker.write_text("nothing here\n")
+    result = self.guard(PATH=self.failing_tools("awk"))
+    self.assertEqual(result.returncode, 0, result.stderr)
+
+  def test_file_no_tool_can_scan_is_named_and_fails_closed(self):
+    (self.template / ".editorconfig").write_text("root = true\n")
+    breaker = self.template / "breaker.txt"
+    breaker.write_text("x\n")
+    result = self.guard(PATH=self.failing_tools("awk", "grep"))
+    self.assertEqual(result.returncode, 1)
+    self.assertIn(f"{breaker}: could not be scanned", result.stderr)
+    self.assertNotIn(".editorconfig", result.stderr)
+
+  def test_no_separate_readability_probe(self):
+    # A `[[ -r FILE ]]` while find still ran failed spuriously on macOS
+    # (m4128, 2026-12-13); the scan itself decides what it can read.
+    self.assertNotIn('-r "$file"', GUARD.read_text())
 
   @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 folders")
   def test_unreadable_folder_fails(self):

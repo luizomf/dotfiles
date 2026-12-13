@@ -13,8 +13,8 @@
 #     isn't a placeholder, commented out or not;
 #   - .claude/.credentials.json in that agent home: not empty (the container's
 #     own OAuth login; its runs use the env token);
-#   - a file or folder it can't read, or a scan that fails: it can't vouch for
-#     what it didn't read, so that's a finding too.
+#   - a file or folder it can't read (awk and a grep fallback both fail on it):
+#     it can't vouch for what it didn't read, so that's a finding too.
 #
 # Exit 1 on a finding; --warn reports and exits 0. SANNUX_TOKEN_GUARD=allow
 # turns findings into warnings for a deliberate rollback that puts a real
@@ -43,30 +43,24 @@ for root in "${roots[@]}"; do
   [[ -e "$root" ]] || continue
   # find reports an unreadable folder on stderr and exits non-zero; its status
   # arrives as a last record (no temp file: nothing for sync to clean up).
+  # Only list here: a `-r` probe while find still runs failed spuriously on
+  # macOS (m4128, 2026-12-13), so the scan below is the readability test.
   while IFS= read -r -d '' file; do
     case "$file" in
-      "$root"/*) ;;
-      find-exit:0) continue ;;
-      *)
-        findings+=("$root: could not list every file (see find's message above)")
-        continue
-        ;;
+      "$root"/*) files+=("$file") ;;
+      find-exit:0) ;;
+      *) findings+=("$root: could not list every file (see find's message above)") ;;
     esac
-    if [[ -r "$file" ]]; then
-      files+=("$file")
-    else
-      findings+=("$file: unreadable, so unchecked")
-    fi
   done < <(
     find "$root" -name .git -prune -o -type f -print0
     printf 'find-exit:%s\0' "$?"
   )
 done
 
-if ((${#files[@]})); then
-  # Placeholders are dropped first; whatever sk-ant- token is left is real.
-  # LC_ALL=C: binary files would otherwise stop BSD awk mid-scan.
-  hits="$(LC_ALL=C awk '
+# Prints FILE:LINE for each line with a real (non-placeholder) sk-ant- token.
+# LC_ALL=C: binary files would otherwise stop BSD awk mid-scan.
+scan_awk() {
+  LC_ALL=C awk '
     {
       line = $0
       gsub(/sk-ant-proxymanaged[A-Za-z0-9_-]*/, "", line)
@@ -74,14 +68,45 @@ if ((${#files[@]})); then
         if (RLENGTH >= 24) { print FILENAME ":" FNR; break }
         line = substr(line, RSTART + RLENGTH)
       }
-    }' "${files[@]}")"
+    }' "$@"
+}
+
+# The same test with grep, for a file awk can't parse (a huge line, odd
+# bytes): values stay in the pipe, only line numbers come out.
+scan_grep() {
+  local file="$1" out status
+  out="$(LC_ALL=C grep -a -n -o -E 'sk-ant-[A-Za-z0-9_-]{17,}' -- "$file")"
   status=$?
-  while IFS= read -r where; do
-    [[ -n "$where" ]] &&
-      findings+=("$where: Claude token (store it with secret-proxy; keep the placeholder here)")
-  done <<<"$hits"
-  ((status == 0)) || findings+=("scan failed (awk exit $status), so the files are unchecked")
+  ((status <= 1)) || return 2
+  printf '%s\n' "$out" | LC_ALL=C grep -v -E '^[0-9]+:sk-ant-proxymanaged' |
+    cut -d: -f1 | sort -un | while IFS= read -r n; do
+    [[ -n "$n" ]] && printf '%s:%s\n' "$file" "$n"
+  done
+  return 0
+}
+
+hits=''
+if ((${#files[@]})); then
+  if ! hits="$(scan_awk "${files[@]}")"; then
+    # One bad file stops or fails the batch (macOS awk quits at the first file
+    # it can't open): rescan each, so the failure names its file and every
+    # other file still counts.
+    hits=''
+    for file in "${files[@]}"; do
+      if out="$(scan_awk "$file")"; then
+        hits+="$out"$'\n'
+      elif out="$(scan_grep "$file")"; then
+        hits+="$out"$'\n'
+      else
+        findings+=("$file: could not be scanned (unreadable?), so unchecked")
+      fi
+    done
+  fi
 fi
+while IFS= read -r where; do
+  [[ -n "$where" ]] &&
+    findings+=("$where: Claude token (store it with secret-proxy; keep the placeholder here)")
+done <<<"$hits"
 if [[ -s "$login" ]]; then
   findings+=("$login: Claude login file (truncate it: : > FILE)")
 fi
