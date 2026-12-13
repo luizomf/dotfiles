@@ -30,7 +30,12 @@ class SyncHostsTests(unittest.TestCase):
     self.log = self.root / "commands.jsonl"
     scripts = self.root / "checkout" / "scripts"
     (scripts / "lib").mkdir(parents=True)
-    for name in ["synchosts", "run_all_hosts", "zsh_history_sync.py"]:
+    for name in [
+      "synchosts",
+      "run_all_hosts",
+      "zsh_history_sync.py",
+      "sannux_token_guard",
+    ]:
       shutil.copy2(REPOSITORY / "scripts" / name, scripts / name)
     self.script = scripts / "synchosts"
     # Run the rsync synchosts itself selects: on macOS, Homebrew's before
@@ -820,6 +825,17 @@ class SyncHostsTests(unittest.TestCase):
     self.assertIn("synchosts summary", result.stdout)
     self.assertIn("FAILED: pull fedoraair", result.stdout)
     self.assertIn("BLOCKED: data publication", result.stdout)
+
+  def test_plaintext_claude_token_from_a_peer_is_reported_before_publication(self):
+    projects = self.root / "homes/fedoraair/Desktop/tutoriais_e_cursos"
+    template = projects / "sannux/templates/claude-code"
+    template.mkdir(parents=True)
+    # Synthetic token-shaped value, never a real credential.
+    (template / ".env").write_text("CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-" + "Ab1" * 30)
+    result = self.run_sync()
+    self.assertIn("sannux_token_guard WARN", result.stderr)
+    self.assertIn("claude-code/.env:1:", result.stderr)
+    self.assertNotIn("Ab1Ab1", result.stdout + result.stderr)
 
   def test_failed_prerequisites_and_pushes_report_and_continue_independent_work(self):
     result = self.run_sync(

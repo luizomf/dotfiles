@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+#
+# sannux_token_guard — fail when a synced Sannux file holds a real Claude
+# credential. Host sync copies these files to every machine (and their
+# backups), so a token there spreads. The real token belongs in secret-proxy's
+# store; the template's .env holds only its placeholder (sk-ant-proxymanaged…).
+#
+#   sannux_token_guard [--warn]
+#
+# Checks, never printing a value (only FILE:LINE):
+#   - $PROJECTS_DIR/sannux/templates/*/.env* (.env.bak and writer temp files
+#     too): a non-comment line with an sk-ant- token that isn't a placeholder;
+#   - ~/sannux-data/agent-homes/claude-code/.claude/.credentials.json: not
+#     empty (the container's own OAuth login; its runs use the env token).
+#
+# Exit 1 on a finding; --warn reports and exits 0. SANNUX_TOKEN_GUARD=allow
+# turns findings into warnings for a deliberate rollback that puts a real
+# token back on purpose. synchosts runs this between collection and
+# publication and publishes nothing when it fails.
+
+set -uo pipefail
+
+warn_only=0
+case "${1:-}" in
+  '') ;;
+  --warn) warn_only=1 ;;
+  -h | --help) sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) printf 'Usage: %s [--warn]\n' "${0##*/}" >&2; exit 2 ;;
+esac
+[[ "${SANNUX_TOKEN_GUARD:-}" == allow ]] && warn_only=1
+
+: "${PROJECTS_DIR:?Set PROJECTS_DIR}"
+templates="${PROJECTS_DIR%/}/sannux/templates"
+login="$HOME/sannux-data/agent-homes/claude-code/.claude/.credentials.json"
+
+findings=()
+shopt -s nullglob dotglob
+env_files=("$templates"/*/.env*)
+shopt -u nullglob dotglob
+if ((${#env_files[@]})); then
+  # Placeholders are dropped first; whatever sk-ant- token is left is real.
+  while IFS= read -r where; do
+    findings+=("$where: Claude token (store it with secret-proxy; keep the placeholder here)")
+  done < <(awk '
+    /^[[:space:]]*#/ { next }
+    {
+      line = $0
+      gsub(/sk-ant-proxymanaged[A-Za-z0-9_-]*/, "", line)
+      while (match(line, /sk-ant-[A-Za-z0-9_-]+/)) {
+        if (RLENGTH >= 24) { print FILENAME ":" FNR; break }
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }' "${env_files[@]}")
+fi
+if [[ -s "$login" ]]; then
+  findings+=("$login: Claude login file (truncate it: : > FILE)")
+fi
+
+((${#findings[@]})) || exit 0
+level=FAIL
+((warn_only)) && level=WARN
+for finding in "${findings[@]}"; do
+  printf 'sannux_token_guard %s: %s\n' "$level" "$finding" >&2
+done
+((warn_only)) && exit 0
+printf '%s\n' 'sannux_token_guard: deliberate rollback? Rerun with SANNUX_TOKEN_GUARD=allow.' >&2
+exit 1
