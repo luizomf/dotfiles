@@ -43,26 +43,38 @@ class TestModelsTests(unittest.TestCase):
         executable.chmod(0o755)
       daily.write_text(fake_agent, encoding="utf-8")
       daily.chmod(0o755)
-      # Safe: copied launcher, synthetic HOME/config, all external runners fake.
-      result = subprocess.run(  # noqa: S603
-        ["/bin/bash", str(launcher)],
-        env={
-          **os.environ,
-          "HOME": str(home),
-          "OM_PATHS_FILE": str(paths),
-          "PATH": f"{scripts}{os.pathsep}{os.environ['PATH']}",
-        },
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-      )
-      self.assertNotEqual(result.returncode, 0)
-      self.assertIn("FAIL: Pi persistent home /", result.stdout)
-      self.assertIn("(exit 23)", result.stdout)
-      self.assertIn("PASS: Daily Pi ephemeral home /", result.stdout)
-      self.assertIn("PASS: Claude host / opus", result.stdout)
-      self.assertIn("Failures: 1", result.stdout)
+      for system in ("Linux", "Darwin"):
+        with self.subTest(system=system):
+          uname = scripts / "uname"
+          uname.write_text(f"#!/bin/sh\necho {system}\n", encoding="utf-8")
+          uname.chmod(0o755)
+          # Safe: copied launcher, synthetic HOME/config, all runners fake.
+          result = subprocess.run(  # noqa: S603
+            ["/bin/bash", str(launcher)],
+            env={
+              **os.environ,
+              "HOME": str(home),
+              "OM_PATHS_FILE": str(paths),
+              "PATH": f"{scripts}{os.pathsep}{os.environ['PATH']}",
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+          )
+          self.assertNotEqual(result.returncode, 0)
+          self.assertIn("FAIL: Pi persistent home /", result.stdout)
+          self.assertIn("(exit 23)", result.stdout)
+          self.assertIn("PASS: Daily Pi ephemeral home /", result.stdout)
+          self.assertIn("PASS: Claude host / opus", result.stdout)
+          self.assertIn("Failures: 1", result.stdout)
+          # macOS has no secret-proxy sandbox for Sannux Claude: skipped.
+          sannux_claude = "PASS: Claude ephemeral home / opus" in result.stdout
+          self.assertEqual(sannux_claude, system == "Linux")
+          self.assertEqual(
+            "SKIP: Claude ephemeral and persistent home / opus" in result.stdout,
+            system == "Darwin",
+          )
 
   @unittest.skipIf(sys.platform.startswith("linux"), "Linux hosts always use host.env")
   def test_daily_smoke_is_skipped_without_host_config(self):

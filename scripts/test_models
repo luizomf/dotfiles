@@ -71,6 +71,13 @@ fi
 for model in "${claude_models[@]}"; do
   check_model "Claude host / $model" \
     claude -p --model "$model" --no-session-persistence
+  # Sannux Claude's token reaches the container only through a secret-proxy
+  # sandbox, which Docker Desktop can't connect to: on macOS the container
+  # holds just the placeholder and gets a 401.
+  if [[ "$(uname -s)" == Darwin ]]; then
+    results+=("SKIP: Claude ephemeral and persistent home / $model (no secret-proxy sandbox on macOS)")
+    continue
+  fi
   check_model "Claude ephemeral home / $model" \
     sannux_ephemeral claude-code -p --model "$model" --no-session-persistence
   check_model "Claude persistent home / $model" \
