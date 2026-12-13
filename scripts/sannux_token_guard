@@ -1,122 +1,122 @@
-#!/usr/bin/env bash
-#
-# sannux_token_guard — fail when a synced Sannux file holds a real Claude
-# credential. Host sync copies these files to every machine (and their
-# backups), so a token there spreads. The real token belongs in secret-proxy's
-# store; the template's .env holds only its placeholder (sk-ant-proxymanaged…).
-#
-#   sannux_token_guard [--warn]
-#
-# Checks, never printing a value (only FILE:LINE):
-#   - every file under $PROJECTS_DIR/sannux (but .git) and
-#     ~/sannux-data/agent-homes/claude-code: a line with an sk-ant- token that
-#     isn't a placeholder, commented out or not;
-#   - .claude/.credentials.json in that agent home: not empty (the container's
-#     own OAuth login; its runs use the env token);
-#   - a file or folder it can't read (awk and a grep fallback both fail on it):
-#     it can't vouch for what it didn't read, so that's a finding too.
-#
-# Exit 1 on a finding; --warn reports and exits 0. SANNUX_TOKEN_GUARD=allow
-# turns findings into warnings for a deliberate rollback that puts a real
-# token back on purpose. synchosts runs this on each peer before pulling from
-# it and locally before publishing, and holds back only the Sannux paths
-# (sannux/ and that agent home) when it fails.
+#!/usr/bin/env python3
+# Copyright (c) 2026 Otávio Miranda
+"""sannux_token_guard — fail when a synced Sannux file holds a real Claude
+credential. Host sync copies these files to every machine (and their
+backups), so a token there spreads. The real token belongs in secret-proxy's
+store; the template's .env holds only its placeholder (sk-ant-proxymanaged…).
 
-set -uo pipefail
+  sannux_token_guard [--warn]
 
-warn_only=0
-case "${1:-}" in
-  '') ;;
-  --warn) warn_only=1 ;;
-  -h | --help) sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) printf 'Usage: %s [--warn]\n' "${0##*/}" >&2; exit 2 ;;
-esac
-[[ "${SANNUX_TOKEN_GUARD:-}" == allow ]] && warn_only=1
+Checks, never printing a value (only FILE:LINE):
+  - every regular file under $PROJECTS_DIR/sannux (but .git) and
+    ~/sannux-data/agent-homes/claude-code: a line with an sk-ant- token that
+    isn't a placeholder, commented out or not, NUL bytes and all;
+  - .claude/.credentials.json in that agent home: not empty (the container's
+    own OAuth login; its runs use the env token);
+  - a file or folder it can't read: it can't vouch for what it didn't read,
+    so that's a finding too. One that vanished mid-scan is skipped.
 
-: "${PROJECTS_DIR:?Set PROJECTS_DIR}"
-roots=("${PROJECTS_DIR%/}/sannux" "$HOME/sannux-data/agent-homes/claude-code")
-login="${roots[1]}/.claude/.credentials.json"
+Exit 1 on a finding; --warn reports and exits 0. SANNUX_TOKEN_GUARD=allow
+turns findings into warnings for a deliberate rollback that puts a real
+token back on purpose. synchosts runs this on each peer before pulling from
+it and locally before publishing, and holds back only the Sannux paths
+(sannux/ and that agent home) when it fails.
+"""
 
-findings=()
-files=()
-for root in "${roots[@]}"; do
-  [[ -e "$root" ]] || continue
-  # find reports an unreadable folder on stderr and exits non-zero; its status
-  # arrives as a last record (no temp file: nothing for sync to clean up).
-  # Only list here: a `-r` probe while find still runs failed spuriously on
-  # macOS (m4128, 2026-12-13), so the scan below is the readability test.
-  while IFS= read -r -d '' file; do
-    case "$file" in
-      "$root"/*) files+=("$file") ;;
-      find-exit:0) ;;
-      *) findings+=("$root: could not list every file (see find's message above)") ;;
-    esac
-  done < <(
-    find "$root" -name .git -prune -o -type f -print0
-    printf 'find-exit:%s\0' "$?"
+# Python, not awk over find: BSD awk stops a line at a NUL byte (a token after
+# it passed), and a `[[ -r ]]` probe racing find's exit failed spuriously on
+# macOS (m4128, 2026-12-13). Keep it 3.9-compatible (macOS /usr/bin/python3).
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+PLACEHOLDER = re.compile(rb"sk-ant-proxymanaged[A-Za-z0-9_-]*")
+TOKEN = re.compile(rb"sk-ant-[A-Za-z0-9_-]+")
+MIN_TOKEN = 24  # shorter sk-ant- strings are examples and docs
+USAGE = "Usage: sannux_token_guard [--warn]"
+
+
+def scan_file(path: Path, findings: list[str]) -> None:
+  try:
+    if not stat.S_ISREG(path.lstat().st_mode):
+      return  # symlinks, sockets, FIFOs: never followed or opened
+    with path.open("rb") as handle:
+      for number, raw in enumerate(handle, 1):
+        line = PLACEHOLDER.sub(b"", raw)
+        if any(len(m.group()) >= MIN_TOKEN for m in TOKEN.finditer(line)):
+          findings.append(
+            f"{path}:{number}: Claude token (store it with secret-proxy; "
+            "keep the placeholder here)"
+          )
+  except FileNotFoundError:
+    return  # gone since the listing (a live agent home): nothing to spread
+  except OSError as error:
+    findings.append(f"{path}: could not be scanned ({error.strerror}), so unchecked")
+
+
+def scan_tree(root: Path, findings: list[str]) -> None:
+  if not os.path.lexists(root):
+    return
+
+  def listing_failed(error: OSError) -> None:
+    if not isinstance(error, FileNotFoundError):
+      findings.append(f"{error.filename}: could not list it ({error.strerror})")
+
+  for folder, folders, files in os.walk(root, onerror=listing_failed):
+    folders[:] = sorted(f for f in folders if f != ".git")
+    for name in sorted(files):
+      scan_file(Path(folder) / name, findings)
+
+
+def check_login(login: Path, findings: list[str]) -> None:
+  try:
+    if login.stat().st_size > 0:
+      findings.append(f"{login}: Claude login file (truncate it: : > FILE)")
+  except FileNotFoundError:
+    pass
+  except OSError as error:
+    findings.append(f"{login}: could not be checked ({error.strerror})")
+
+
+def report(findings: list[str], *, warn_only: bool) -> int:
+  if not findings:
+    return 0
+  level = "WARN" if warn_only else "FAIL"
+  for finding in findings:
+    print(f"sannux_token_guard {level}: {finding}", file=sys.stderr)
+  if warn_only:
+    return 0
+  print(
+    "sannux_token_guard: deliberate rollback? Rerun with SANNUX_TOKEN_GUARD=allow.",
+    file=sys.stderr,
   )
-done
+  return 1
 
-# Prints FILE:LINE for each line with a real (non-placeholder) sk-ant- token.
-# LC_ALL=C: binary files would otherwise stop BSD awk mid-scan.
-scan_awk() {
-  LC_ALL=C awk '
-    {
-      line = $0
-      gsub(/sk-ant-proxymanaged[A-Za-z0-9_-]*/, "", line)
-      while (match(line, /sk-ant-[A-Za-z0-9_-]+/)) {
-        if (RLENGTH >= 24) { print FILENAME ":" FNR; break }
-        line = substr(line, RSTART + RLENGTH)
-      }
-    }' "$@"
-}
 
-# The same test with grep, for a file awk can't parse (a huge line, odd
-# bytes): values stay in the pipe, only line numbers come out.
-scan_grep() {
-  local file="$1" out status
-  out="$(LC_ALL=C grep -a -n -o -E 'sk-ant-[A-Za-z0-9_-]{17,}' -- "$file")"
-  status=$?
-  ((status <= 1)) || return 2
-  printf '%s\n' "$out" | LC_ALL=C grep -v -E '^[0-9]+:sk-ant-proxymanaged' |
-    cut -d: -f1 | sort -un | while IFS= read -r n; do
-    [[ -n "$n" ]] && printf '%s:%s\n' "$file" "$n"
-  done
-  return 0
-}
+def main(argv: list[str]) -> int:
+  if argv[:1] in (["-h"], ["--help"]):
+    print(__doc__)
+    return 0
+  if argv not in ([], ["--warn"]):
+    print(USAGE, file=sys.stderr)
+    return 2
+  projects = os.environ.get("PROJECTS_DIR", "")
+  if not projects:
+    print("sannux_token_guard: Set PROJECTS_DIR", file=sys.stderr)
+    return 2
+  home = Path.home() / "sannux-data/agent-homes/claude-code"
+  findings: list[str] = []
+  for root in (Path(projects) / "sannux", home):
+    scan_tree(root, findings)
+  check_login(home / ".claude/.credentials.json", findings)
+  warn_only = bool(argv) or os.environ.get("SANNUX_TOKEN_GUARD") == "allow"
+  return report(findings, warn_only=warn_only)
 
-hits=''
-if ((${#files[@]})); then
-  if ! hits="$(scan_awk "${files[@]}")"; then
-    # One bad file stops or fails the batch (macOS awk quits at the first file
-    # it can't open): rescan each, so the failure names its file and every
-    # other file still counts.
-    hits=''
-    for file in "${files[@]}"; do
-      if out="$(scan_awk "$file")"; then
-        hits+="$out"$'\n'
-      elif out="$(scan_grep "$file")"; then
-        hits+="$out"$'\n'
-      else
-        findings+=("$file: could not be scanned (unreadable?), so unchecked")
-      fi
-    done
-  fi
-fi
-while IFS= read -r where; do
-  [[ -n "$where" ]] &&
-    findings+=("$where: Claude token (store it with secret-proxy; keep the placeholder here)")
-done <<<"$hits"
-if [[ -s "$login" ]]; then
-  findings+=("$login: Claude login file (truncate it: : > FILE)")
-fi
 
-((${#findings[@]})) || exit 0
-level=FAIL
-((warn_only)) && level=WARN
-for finding in "${findings[@]}"; do
-  printf 'sannux_token_guard %s: %s\n' "$level" "$finding" >&2
-done
-((warn_only)) && exit 0
-printf '%s\n' 'sannux_token_guard: deliberate rollback? Rerun with SANNUX_TOKEN_GUARD=allow.' >&2
-exit 1
+if __name__ == "__main__":
+  sys.exit(main(sys.argv[1:]))

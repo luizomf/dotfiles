@@ -36,6 +36,7 @@ include = [
   "scripts/genimage-server",
   "scripts/omqueue_inbox_watch",
   "scripts/password_generator",
+  "scripts/sannux_token_guard",
   "scripts/termbench",
 ]
 
@@ -83,6 +84,7 @@ include = [
   "scripts/genimage-server",
   "scripts/omqueue_inbox_watch",
   "scripts/password_generator",
+  "scripts/sannux_token_guard",
   "scripts/termbench",
 ]
 exclude = ["**/__pycache__", "**/.venv", ".scratch"]

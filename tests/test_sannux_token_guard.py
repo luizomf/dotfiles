@@ -1,8 +1,11 @@
 # Copyright (c) 2026 Otávio Miranda
 """sannux_token_guard flags real Claude credentials in synced Sannux files."""
 
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -113,54 +116,53 @@ class SannuxTokenGuardTests(unittest.TestCase):
     result = self.guard()
     self.assertEqual(result.returncode, 1, "an unreadable file alone fails")
 
-  def failing_tools(self, *tools: str) -> str:
-    """PATH with awk/grep wrappers that fail on any file named breaker.txt
-    and run the real tool otherwise."""
-    fake = self.root / "fakebin"
-    fake.mkdir(exist_ok=True)
-    for tool in tools:
-      real = shutil.which(tool)
-      assert real
-      (fake / tool).write_text(
-        "#!/bin/sh\n"
-        'for a in "$@"; do case "$a" in */breaker.txt) exit 2 ;; esac; done\n'
-        f'exec {real} "$@"\n'
-      )
-      (fake / tool).chmod(0o755)
-    return f"{fake}{os.pathsep}{os.environ['PATH']}"
-
-  def test_awk_failure_on_a_readable_file_falls_back_and_names_no_other(self):
-    # m4128 2026-12-13: a scan problem was blamed on an innocent file.
-    (self.template / ".editorconfig").write_text("root = true\n")
-    breaker = self.template / "breaker.txt"
-    breaker.write_text(f"x\nTOKEN={REAL}\n# {PLACEHOLDER}\n")
-    (self.template / "zz.env").write_text(f"CLAUDE_CODE_OAUTH_TOKEN={REAL}\n")
-    result = self.guard(PATH=self.failing_tools("awk"))
+  def test_token_after_a_nul_byte_on_the_same_line_fails(self):
+    # BSD awk stopped the line at the NUL, so this passed on macOS.
+    (self.template / ".env").write_bytes(
+      b"A=1\0CLAUDE_CODE_OAUTH_TOKEN=" + REAL.encode() + b"\n"
+    )
+    result = self.guard()
     self.assertEqual(result.returncode, 1)
-    self.assertIn(f"{breaker}:2: Claude token", result.stderr)
-    self.assertNotIn(f"{breaker}:3:", result.stderr)
-    self.assertIn(f"{self.template / 'zz.env'}:1: Claude token", result.stderr)
-    self.assertNotIn("could not be scanned", result.stderr)
-    self.assertNotIn(".editorconfig", result.stderr)
-    self.assertNotIn(REAL, result.stderr + result.stdout)
-    (self.template / "zz.env").unlink()
-    breaker.write_text("nothing here\n")
-    result = self.guard(PATH=self.failing_tools("awk"))
+    self.assertIn(f"{self.template / '.env'}:1: Claude token", result.stderr)
+
+  def test_huge_line_and_binary_bytes_are_scanned(self):
+    (self.template / "blob.bin").write_bytes(
+      bytes(b for b in range(256) if b != ord("\n")) * 4000
+      + b" "
+      + REAL.encode()
+      + b"\n"
+    )
+    result = self.guard()
+    self.assertEqual(result.returncode, 1)
+    self.assertIn(f"{self.template / 'blob.bin'}:1:", result.stderr)
+
+  def test_fifo_and_symlink_are_skipped_without_blocking(self):
+    os.mkfifo(self.template / "pipe")
+    (self.template / "link").symlink_to("/nonexistent")
+    result = subprocess.run(  # noqa: S603
+      [str(GUARD)],
+      env={
+        "PATH": os.environ["PATH"],
+        "HOME": str(self.root),
+        "PROJECTS_DIR": str(self.projects),
+      },
+      capture_output=True,
+      text=True,
+      check=False,
+      timeout=20,
+    )
     self.assertEqual(result.returncode, 0, result.stderr)
 
-  def test_file_no_tool_can_scan_is_named_and_fails_closed(self):
-    (self.template / ".editorconfig").write_text("root = true\n")
-    breaker = self.template / "breaker.txt"
-    breaker.write_text("x\n")
-    result = self.guard(PATH=self.failing_tools("awk", "grep"))
-    self.assertEqual(result.returncode, 1)
-    self.assertIn(f"{breaker}: could not be scanned", result.stderr)
-    self.assertNotIn(".editorconfig", result.stderr)
-
-  def test_no_separate_readability_probe(self):
-    # A `[[ -r FILE ]]` while find still ran failed spuriously on macOS
-    # (m4128, 2026-12-13); the scan itself decides what it can read.
-    self.assertNotIn('-r "$file"', GUARD.read_text())
+  def test_file_that_vanished_since_the_listing_is_skipped(self):
+    # A live agent home loses files mid-scan; gone is not unscannable.
+    loader = importlib.machinery.SourceFileLoader("guard", str(GUARD))
+    spec = importlib.util.spec_from_loader("guard", loader)
+    assert spec
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    findings: list[str] = []
+    module.scan_file(self.template / "gone.env", findings)
+    self.assertEqual(findings, [])
 
   @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 folders")
   def test_unreadable_folder_fails(self):
@@ -170,7 +172,7 @@ class SannuxTokenGuardTests(unittest.TestCase):
     self.addCleanup(folder.chmod, 0o700)
     result = self.guard()
     self.assertEqual(result.returncode, 1)
-    self.assertIn("could not list every file", result.stderr)
+    self.assertIn(f"{folder}: could not list it", result.stderr)
 
   def test_non_empty_login_file_fails(self):
     (self.login / ".credentials.json").write_text('{"claudeAiOauth": {}}')
