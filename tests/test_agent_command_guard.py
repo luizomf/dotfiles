@@ -131,6 +131,7 @@ class SecretTests(unittest.TestCase):
       "gh auth token",
       "gh auth status --show-token",
       "cred run FAKE_TOKEN -- printenv FAKE_TOKEN",
+      "cred-keychain run FAKE_TOKEN=x -- printenv FAKE_TOKEN",
       "cred run FAKE_TOKEN -- env",
       "docker compose exec web env",
       "docker compose -f compose.prod.yml config",

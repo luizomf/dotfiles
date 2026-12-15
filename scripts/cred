@@ -7,9 +7,12 @@
 # an argument.
 #
 # Stores:
-#   macOS  the login Keychain, generic password, account $USER, service NAME
-#          (the same items `security find-generic-password -a "$USER" -s NAME`
-#          reads), through /usr/bin/security.
+#   macOS  the login Keychain, generic password, service cred:NAME, account
+#          $USER, through the signed helper cred-keychain (`cred setup`
+#          builds it once; scripts/lib/cred-keychain.c). Its items trust only
+#          that build: `security find-generic-password -w` raises a password
+#          dialog instead of printing (answer Deny). Over SSH the Keychain is
+#          locked: run cred from the GUI session (LaunchAgents, tmux, bq).
 #   Linux  one file per secret, $CRED_DIR/NAME.cred (default
 #          ${XDG_CONFIG_HOME:-~/.config}/cred), encrypted by systemd-creds
 #          (systemd 256+) with the host key for this user, under the
@@ -43,6 +46,12 @@ usage:
                              missing or empty.
   cred list                  stored names, one per line
   cred rm NAME               delete NAME
+  cred setup                 (macOS) build and sign the Keychain helper, once
+  cred migrate [-drop] NAME [ACCOUNT]
+                             (macOS) copy an old Keychain item NAME (account
+                             ACCOUNT, default $USER) that `security` made,
+                             and `security -w` prints, into cred's store;
+                             -drop deletes the old item once both match
   cred unit NAME...          (Linux) systemd unit lines that load NAME into a
                              user service: LoadCredentialEncrypted=NAME:FILE;
                              the service reads it from $CREDENTIALS_DIRECTORY/NAME
@@ -56,7 +65,8 @@ examples:
                                                              cred's full path)
 
 NAME: letters, digits, '.', '_', '-'; up to 64; starts with a letter, digit
-or '_'; not secret-proxy_* (that prefix is secret-proxy's own files). Store: macOS login Keychain (account $USER, service NAME); Linux
+or '_'; not secret-proxy_* (that prefix is secret-proxy's own files). Store: macOS login Keychain through cred-keychain (service cred:NAME,
+account $USER); Linux
 systemd-creds files in ${CRED_DIR:-~/.config/cred}.
 
 Header API keys (Authorization, X-Api-Key) belong in secret-proxy, which
@@ -111,12 +121,23 @@ refuse_proxy_name() {
   fi
 }
 
-# ---- macOS: login Keychain -------------------------------------------------
+# ---- macOS: login Keychain, through cred-keychain -------------------------
+
+# Items belong to a signed helper, not to /usr/bin/security: an item that
+# security made trusts security, so `security find-generic-password -w`
+# printed it. The helper's items raise a password dialog for any other
+# program (answer Deny), and the helper has no command that prints. It is
+# built once per Mac (`cred setup`) and left alone: the items trust that exact
+# build. Source: scripts/lib/cred-keychain.c; signed with the identity
+# secret-proxy's keychain-acl store minted (its deploy/keychain-helper/mac-sign).
 
 security=/usr/bin/security
-security_not_found=44 # errSecItemNotFound
+security_not_found=44 # errSecItemNotFound; cred-keychain uses it too
+kc_dir="$HOME/Library/Application Support/cred"
+kc_helper=${CRED_KEYCHAIN_HELPER:-$kc_dir/cred-keychain}
+kc_prefix=cred: # the items' service is cred:NAME, account $USER
 
-kc_locked_hint="can't read the login Keychain (locked? Over SSH it usually is): run this in the Mac's GUI session, or unlock it first with: security unlock-keychain"
+kc_locked_hint="can't read the login Keychain (locked? Over SSH it usually is): run this in the Mac's GUI session"
 
 # kc_security ARGS...: /usr/bin/security, killed after 15 s. A locked
 # Keychain may wait on an unlock dialog nobody sees; fail instead.
@@ -124,70 +145,41 @@ kc_security() {
   /usr/bin/perl -e 'alarm shift; exec { $ARGV[0] } @ARGV or exit 127' 15 "$security" "$@"
 }
 
-# The longest `security -i` line kc_set sends. security -i cuts its input
-# lines near 4 KB: the head is stored (overwriting the old value) and the
-# tail runs as another command.
-kc_line_max=3900
+need_helper() {
+  [[ -x "$kc_helper" ]] || die 1 "the Keychain helper isn't installed ($kc_helper); build it once, from the Mac's GUI session: cred setup"
+}
 
-kc_get() { # value to stdout (callers capture it); 1 not stored, 3 store error, 4 not text
-  local status=0 meta hex value
-  # -g shows the password on stderr, as a hex dump (0x...) when it holds
-  # bytes it won't print raw; for some of those (control bytes, non-ASCII)
-  # -w hands over that hex instead of the value. Both stay in memory.
-  meta=$(kc_security find-generic-password -a "$USER" -s "$1" -g 2>&1 >/dev/null) || status=$?
+# kc_hash NAME: sha256 of NAME's stored value, computed inside the child the
+# helper starts; the value itself never leaves it.
+kc_hash() {
+  # shellcheck disable=SC2016 # expanded by the child shell
+  "$kc_helper" run "CRED_V=$1" -- /bin/sh -c 'printf %s "$CRED_V" | /usr/bin/shasum -a 256 | cut -c1-64'
+}
+sha_of() { /usr/bin/shasum -a 256 | cut -c1-64; }
+
+kc_has() { # 0 stored, 1 not stored, 3 store error (helper says why)
+  local status=0
+  "$kc_helper" has "$1" 2>/dev/null || status=$?
   case $status in
-    0) ;;
+    0) return 0 ;;
     "$security_not_found") return 1 ;;
     *) return 3 ;;
   esac
-  value=$(kc_security find-generic-password -a "$USER" -s "$1" -w 2>/dev/null) || return 3
-  if [[ "$meta" == "password: 0x"* ]]; then
-    hex=${meta#password: 0x}
-    hex=${hex%% *}
-    shopt -s nocasematch
-    if [[ "$value" == "$hex" ]]; then
-      shopt -u nocasematch
-      return 4
-    fi
-    shopt -u nocasematch
-  fi
-  printf '%s' "$value"
-}
-
-# kc_check VALUE: refuse, before anything is written, what security -i can't
-# store as given. The message never includes the value.
-kc_check() {
-  local value=$1 LC_ALL=C # byte counts and ASCII classes
-  if [[ "$value" == *[![:print:]]* ]]; then
-    die 1 "the Keychain backend takes printable ASCII on one line (no newlines, tabs, control bytes or accents); base64-encode the value and decode it in the command. Nothing stored."
-  fi
-  local line=$((${#USER} + ${#value} + 64 + 50)) # names, quotes, escapes, command
-  local escapes=${value//[^\"]/}
-  line=$((line + ${#escapes}))
-  if ((line > kc_line_max)); then
-    die 1 "the value is too long for the Keychain backend (about $((kc_line_max - 120)) bytes at most; this one is ${#value}). Keep a large secret (a key file, a PEM) as a mode-600 file the program reads. Nothing stored."
-  fi
 }
 
 kc_set() {
-  local name=$1 value=$2 got
-  kc_check "$value"
-  # NAME is already checked (no quotes or backslashes); escape the rest.
-  local q_user=${USER//\\/\\\\} q_value=${value//\\/\\\\}
-  q_user=${q_user//\"/\\\"}
-  q_value=${q_value//\"/\\\"}
-  # `security -i` reads the command from stdin, so the value never shows in a
-  # process listing. Its output is dropped: on a parse error it echoes the line.
-  printf 'add-generic-password -U -a "%s" -s "%s" -w "%s"\n' "$q_user" "$name" "$q_value" |
-    kc_security -i >/dev/null 2>&1 || true
-  # security -i exits 0 even when the command fails: read it back.
-  got=$(kc_get "$name") || die 1 "can't read $name back after writing it ($kc_locked_hint); its old value may be gone: check with cred run, then cred set $name again"
-  [[ "$got" == "$value" ]] || die 1 "the Keychain item $name doesn't read back as written, and its old value is gone. Check it in Keychain Access (an item owned by another app may refuse updates: delete it there), then cred set $name again"
+  local name=$1 value=$2 err
+  need_helper
+  if ! err=$(printf '%s' "$value" | "$kc_helper" set "$name" 2>&1); then
+    die 1 "couldn't store $name: $err"
+  fi
+  [[ "$(kc_hash "$name" 2>/dev/null)" == "$(printf '%s' "$value" | sha_of)" ]] ||
+    die 1 "$name doesn't read back as written ($kc_locked_hint?); check it with cred run, then cred set $name again"
 }
 
 kc_rm() {
   local status=0
-  kc_security delete-generic-password -a "$USER" -s "$1" >/dev/null 2>&1 || status=$?
+  kc_security delete-generic-password -a "$USER" -s "$kc_prefix$1" >/dev/null 2>&1 || status=$?
   case $status in
     0) ;;
     "$security_not_found") die 1 "$1 is not stored (cred list shows what is)" ;;
@@ -197,14 +189,185 @@ kc_rm() {
 
 kc_list() {
   # Attributes only: dump-keychain without -d prints no secret data.
-  kc_security dump-keychain 2>/dev/null | awk -v user="$USER" '
-    function flush() { if (cls == "genp" && acct == user && svce != "") print svce }
+  kc_security dump-keychain 2>/dev/null | awk -v user="$USER" -v prefix="$kc_prefix" '
+    function flush() {
+      if (cls == "genp" && acct == user && index(svce, prefix) == 1 && length(svce) > length(prefix))
+        print substr(svce, length(prefix) + 1)
+    }
     /^keychain: / { flush(); cls = ""; acct = ""; svce = "" }
     /^class: / { cls = $2; gsub(/"/, "", cls) }
     /"acct"<blob>="/ { acct = $0; sub(/.*"acct"<blob>="/, "", acct); sub(/"$/, "", acct) }
     /"svce"<blob>="/ { svce = $0; sub(/.*"svce"<blob>="/, "", svce); sub(/"$/, "", svce) }
     END { flush() }
   ' | sort -u
+}
+
+# kc_run COMMAND...: the helper reads every item and execs COMMAND with them
+# in its environment (cmd_run fills cred_run_specs, VAR=NAME, and
+# cred_run_names). Until each Mac has run `cred migrate`, a NAME the helper
+# doesn't have is read from the legacy item `security` made (text only), so a
+# synced cred keeps working on a Mac not migrated yet. Drop this fallback once
+# both Macs' legacy items are gone.
+kc_run() {
+  local i name spec st value
+  local -a new_specs=()
+  for i in "${!cred_run_names[@]}"; do
+    name=${cred_run_names[$i]}
+    spec=${cred_run_specs[$i]}
+    st=1
+    if [[ -x "$kc_helper" ]]; then
+      st=0
+      kc_has "$name" || st=$?
+    fi
+    case $st in
+      0) new_specs+=("$spec") ;;
+      1)
+        st=0
+        value=$(legacy_text "$name") || st=$?
+        case $st in
+          0) ;;
+          1) die 1 "$name is not stored. Store it with: cred set $name (value on stdin or at the prompt)" ;;
+          4) die 1 "$name (an old Keychain item) holds bytes that aren't text; move it with: cred migrate $name" ;;
+          *) die 1 "$kc_locked_hint" ;;
+        esac
+        [[ -n "$value" ]] || die 1 "$name is empty; store it again with: cred set $name"
+        export "${spec%%=*}=$value"
+        ;;
+      *) die 1 "$kc_locked_hint" ;;
+    esac
+  done
+  umask "$caller_umask"
+  ((${#new_specs[@]})) || exec "$@"
+  exec "$kc_helper" run "${new_specs[@]}" -- "$@"
+}
+
+# The legacy store: items /usr/bin/security made (service NAME), which
+# `security -w` prints. Only cred migrate reads it.
+
+# legacy_meta NAME ACCOUNT: "hex" when security shows the value as hex,
+# "text" otherwise; 1 not stored, 3 store error.
+legacy_kind() {
+  local status=0 meta
+  meta=$(kc_security find-generic-password -a "$2" -s "$1" -g 2>&1 >/dev/null) || status=$?
+  case $status in
+    0) ;;
+    "$security_not_found") return 1 ;;
+    *) return 3 ;;
+  esac
+  if [[ "$meta" == *"password: 0x"* ]]; then echo hex; else echo text; fi
+}
+
+# legacy_bytes NAME ACCOUNT KIND: the legacy value's bytes on stdout, for a
+# pipe into the helper or a hash; never to a terminal.
+legacy_bytes() {
+  local value
+  value=$(kc_security find-generic-password -a "$2" -s "$1" -w 2>/dev/null) || return 3
+  if [[ "$3" == hex ]]; then
+    # -w may hand over the value or its hex; -g's hex is authoritative.
+    local meta hex
+    meta=$(kc_security find-generic-password -a "$2" -s "$1" -g 2>&1 >/dev/null) || return 3
+    hex=${meta#*password: 0x}
+    hex=${hex%% *}
+    hex=${hex%%$'\n'*}
+    printf '%s' "$hex" | /usr/bin/xxd -r -p
+  else
+    printf '%s' "$value"
+  fi
+}
+
+# legacy_text NAME: a legacy item's text value (account $USER) on stdout; 1
+# not stored, 3 store error, 4 not text.
+legacy_text() {
+  local kind st=0
+  kind=$(legacy_kind "$1" "$USER") || st=$?
+  ((st == 0)) || return "$st"
+  [[ "$kind" == text ]] || return 4
+  legacy_bytes "$1" "$USER" text
+}
+
+cmd_migrate() {
+  is_macos || die 2 "cred migrate is for the Macs' Keychain"
+  local drop=0
+  if [[ "${1:-}" == -drop ]]; then
+    drop=1
+    shift
+  fi
+  (($# == 1 || $# == 2)) || die 2 "usage: cred migrate [-drop] NAME [ACCOUNT]: copy the Keychain item NAME (account ACCOUNT, default \$USER) that security made into cred's store; -drop then deletes the old item"
+  local name=$1 account=${2:-$USER} kind status=0 old new
+  check_name "$name"
+  refuse_proxy_name "$name"
+  [[ "$account" =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die 2 "invalid ACCOUNT (not shown)"
+  need_helper
+  kind=$(legacy_kind "$name" "$account") || status=$?
+  case $status in
+    0) ;;
+    1) die 1 "no old Keychain item $name (account $account)" ;;
+    *) die 1 "$kc_locked_hint" ;;
+  esac
+  old=$(legacy_bytes "$name" "$account" "$kind" | sha_of) || die 1 "$kc_locked_hint"
+  [[ "$old" != "$(printf '' | sha_of)" ]] || die 1 "the old item $name is empty; nothing copied"
+  if [[ "$drop" == 0 ]]; then
+    if kc_has "$name"; then
+      die 1 "$name is already in cred's store; compare or drop with: cred migrate -drop $name${2:+ $account}"
+    fi
+    local err
+    if ! err=$(legacy_bytes "$name" "$account" "$kind" | "$kc_helper" set "$name" 2>&1); then
+      die 1 "couldn't store $name: $err"
+    fi
+  fi
+  new=$(kc_hash "$name" 2>/dev/null) || die 1 "$name isn't readable from cred's store; the old item is untouched"
+  [[ "$new" == "$old" ]] || die 1 "$name in cred's store differs from the old item; the old item is untouched (cred rm $name, then migrate again)"
+  if [[ "$drop" == 1 ]]; then
+    kc_security delete-generic-password -a "$account" -s "$name" >/dev/null 2>&1 ||
+      die 1 "couldn't delete the old item $name (account $account)"
+    printf '%s: dropped the old item %s (account %s); cred has it\n' "$prog" "$name" "$account" >&2
+  else
+    printf '%s: copied %s (account %s, %s) into cred'"'"'s store; the old item stays until: cred migrate -drop %s%s\n' \
+      "$prog" "$name" "$account" "$kind" "$name" "${2:+ $account}" >&2
+  fi
+}
+
+cmd_setup() {
+  (($# == 0)) || die 2 "usage: cred setup"
+  is_macos || {
+    printf '%s: nothing to set up off macOS\n' "$prog" >&2
+    return 0
+  }
+  local kept="$kc_dir/cred-keychain"
+  local spare="${SECRET_PROXY_SIGNING_DIR:-$HOME/Library/Application Support/secret-proxy/signing}/cred-keychain"
+  if [[ -x "$kept" ]]; then
+    printf '%s: helper already installed, left alone: %s\n' "$prog" "$kept" >&2
+    return 0
+  fi
+  if [[ -x "$spare" ]]; then # the items trust these bytes: never rebuild over them
+    if ! { mkdir -p "$kc_dir" && chmod 700 "$kc_dir" && cp "$spare" "$kept" && chmod 700 "$kept"; }; then
+      die 1 "cannot write $kept"
+    fi
+    printf '%s: put the kept helper build back: %s\n' "$prog" "$kept" >&2
+    return 0
+  fi
+  local src sign tmp
+  src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/cred-keychain.c"
+  sign=${CRED_MAC_SIGN:-${PROJECTS_DIR:-$HOME/Desktop/tutoriais_e_cursos}/secret-proxy/deploy/keychain-helper/mac-sign}
+  [[ -f "$src" ]] || die 1 "helper source not found: $src"
+  [[ -x "$sign" ]] || die 1 "secret-proxy's mac-sign not found ($sign): the helper is signed with that Mac's secret-proxy identity (CRED_MAC_SIGN=PATH to point at it)"
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # expand now
+  trap "rm -rf '$tmp'" EXIT
+  /usr/bin/clang -O2 -Wall -Wno-deprecated-declarations -o "$tmp/cred-keychain" "$src" \
+    -framework Security -framework CoreFoundation || die 1 "build failed"
+  "$sign" sign "$tmp/cred-keychain" local.cred-keychain || die 1 "signing failed (no identity? run secret-proxy's: just sign-identity)"
+  mkdir -p "$kc_dir"
+  chmod 700 "$kc_dir"
+  if ! { cp "$tmp/cred-keychain" "$kept.new" && chmod 700 "$kept.new" && mv "$kept.new" "$kept"; }; then
+    die 1 "cannot write $kept"
+  fi
+  # A second byte copy beside the signing identity: a lost helper comes back
+  # from it with the same code hash, which a rebuild never has.
+  if ! { cp "$kept" "$spare" 2>/dev/null && chmod 700 "$spare"; }; then
+    printf '%s: warning: no spare copy at %s\n' "$prog" "$spare" >&2
+  fi
+  printf '%s: installed %s. Its items trust this exact build: never replace it (a new build can read none of them)\n' "$prog" "$kept" >&2
 }
 
 # ---- Linux: systemd-creds --------------------------------------------------
@@ -263,20 +426,16 @@ sd_list() {
 
 # ---- commands --------------------------------------------------------------
 
-# get NAME: value to stdout, for capture by run only.
+# get NAME (Linux): value to stdout, for capture by run only. On macOS the
+# helper reads and exports the values itself (kc_run).
 get() {
   local status=0
-  if is_macos; then kc_get "$1" || status=$?; else
-    need_systemd_creds
-    sd_get "$1" || status=$?
-  fi
+  need_systemd_creds
+  sd_get "$1" || status=$?
   case $status in
     0) ;;
     1) die 1 "$1 is not stored. Store it with: cred set $1 (value on stdin or at the prompt)" ;;
-    4) die 1 "$1 holds bytes that aren't printable text, which the Keychain would hand over as hex; cred won't export that. Store it again, base64-encoded, with: cred set $1" ;;
-    *) if is_macos; then die 1 "$kc_locked_hint"; else
-      die 1 "can't decrypt $(sd_file "$1") (message above): it was made for another user or host, or renamed from another NAME; store it again with: cred set $1"
-    fi ;;
+    *) die 1 "can't decrypt $(sd_file "$1") (message above): it was made for another user or host, or renamed from another NAME; store it again with: cred set $1" ;;
   esac
 }
 
@@ -310,7 +469,7 @@ cmd_run() {
   fi
   shift # the --
   local -a vars=() names=() list
-  local spec item var name
+  local spec item var name i
   for spec in "${specs[@]}"; do
     IFS=, read -r -a list <<<"$spec" # names only, no value here
     ((${#list[@]})) || continue
@@ -326,10 +485,16 @@ cmd_run() {
     done
   done
   ((${#vars[@]})) || die 2 "no secret named; usage: cred run VAR[=NAME] -- COMMAND"
+  if is_macos; then
+    cred_run_names=("${names[@]}")
+    cred_run_specs=()
+    for i in "${!vars[@]}"; do cred_run_specs+=("${vars[$i]}=${names[$i]}"); done
+    kc_run "$@"
+  fi
   # Read every value before starting anything: one missing secret means the
   # command doesn't run, rather than running on a fallback.
   local -a values=()
-  local i value
+  local value
   for i in "${!vars[@]}"; do
     value=$(get "${names[$i]}") || exit 1
     [[ -n "$value" ]] || die 1 "${names[$i]} is empty; store it again with: cred set ${names[$i]}"
@@ -382,6 +547,8 @@ main() {
     list | ls) cmd_list "$@" ;;
     rm | remove | delete) cmd_rm "$@" ;;
     unit) cmd_unit "$@" ;;
+    setup) cmd_setup "$@" ;;
+    migrate) cmd_migrate "$@" ;;
     -h | --help | help) usage ;;
     get | show | print | cat)
       die 2 "cred never prints a value. Hand it to the command that needs it: cred run VAR=NAME -- COMMAND. To compare, hash inside the command: cred run V=NAME -- sh -c 'printf %s \"\$V\" | sha256sum | cut -c1-8'"

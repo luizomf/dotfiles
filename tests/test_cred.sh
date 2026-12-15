@@ -17,8 +17,11 @@ LOG="$TEMP/log"
 
 cleanup() {
   "$CRED" rm "$NAME" >/dev/null 2>&1 || true
-  if [[ "$(uname -s)" == Darwin ]]; then # a hex-only item made below
-    /usr/bin/security delete-generic-password -a "$USER" -s "$NAME-hex" >/dev/null 2>&1 || true
+  if [[ "$(uname -s)" == Darwin ]]; then # items made below
+    "$CRED" rm "$NAME-old" >/dev/null 2>&1 || true
+    "$CRED" rm "$NAME-hex" >/dev/null 2>&1 || true
+    /usr/bin/security delete-generic-password -a "$USER" -s "$NAME-old" >/dev/null 2>&1 || true
+    /usr/bin/security delete-generic-password -a smoke-acct -s "$NAME-hex" >/dev/null 2>&1 || true
   fi
   rm -rf "$TEMP"
 }
@@ -45,7 +48,7 @@ run_fails() { if "$CRED" "$@" >>"$LOG" 2>&1; then fail "cred $1 should fail"; fi
 # set, from stdin
 if ! printf '%s\n' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1; then
   if [[ "$(uname -s)" == Darwin ]]; then
-    echo "skip: can't write the login Keychain here (locked? run from the GUI session)"
+    echo "skip: can't write the login Keychain here (locked? helper missing? run cred setup from the GUI session)"
     exit 0
   fi
   fail "cred set"
@@ -77,24 +80,34 @@ env SHELLOPTS=xtrace "$CRED" run "SMOKE_V=$NAME" -- true >>"$LOG" 2>&1 || fail "
 run_fails run "V=secret-proxy_$NAME" -- true
 
 if [[ "$(uname -s)" == Darwin ]]; then
-  # Refused before writing: the old value stays, and no stray item appears
-  # (security -i cuts lines near 4 KB and runs the tail as a new command).
-  before=$("$CRED" list 2>>"$LOG" | logged)
-  long=$(printf "$CANARY%.0s" $(seq 1 140)) # 4200 bytes
-  printf '%s' "$long" | "$CRED" set "$NAME" >>"$LOG" 2>&1 && fail "a value too long for security -i should be refused"
-  printf '%s\tx' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1 && fail "a tab should be refused"
-  printf '%s\303\251' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1 && fail "non-ASCII should be refused"
-  [[ "$(stored_hash)" == "$want" ]] || fail "a refused set should keep the old value"
-  [[ "$("$CRED" list 2>>"$LOG" | logged)" == "$before" ]] || fail "a refused set should create no item"
-  # The longest value that fits is stored whole, quotes and backslashes too.
-  fits="${long:0:3700}\\\"end"
-  printf '%s' "$fits" | "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "a 3.7 KB value should fit"
-  [[ "$(stored_hash)" == "$(printf '%s' "$fits" | sha)" ]] || fail "a 3.7 KB value should read back whole"
+  # Any bytes but NUL, long values included, read back whole.
+  long=$(printf "$CANARY%.0s" $(seq 1 400))$'\t\303\251"\\end' # ~14 KB, tab, accent, quote, backslash
+  printf '%s' "$long" | "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "a long value on macOS"
+  [[ "$(stored_hash)" == "$(printf '%s' "$long" | sha)" ]] || fail "a long value should read back whole"
   printf '%s' "$CANARY" | "$CRED" set "$NAME" >>"$LOG" 2>&1 || fail "set back"
-  # An item holding non-text bytes (made by another tool) isn't exported as hex.
-  /usr/bin/security add-generic-password -a "$USER" -s "$NAME-hex" -w $'not\001text' >/dev/null 2>&1
-  run_fails run "V=$NAME-hex" -- touch "$TEMP/started"
-  [[ ! -e "$TEMP/started" ]] || fail "run started the command on a hex read-back"
+  # The item is the helper's (service cred:NAME), so security can't print it:
+  # its plain name is unknown to security, and no item with that name exists.
+  /usr/bin/security find-generic-password -a "$USER" -s "$NAME" >/dev/null 2>&1 && fail "an item under the plain name exists"
+  /usr/bin/security find-generic-password -a "$USER" -s "cred:$NAME" >/dev/null 2>&1 || fail "the item should be service cred:$NAME"
+  # Until a Mac is migrated, run falls back to an old item security made.
+  /usr/bin/security add-generic-password -a "$USER" -s "$NAME-old" -w "$CANARY-old" >/dev/null 2>&1 || fail "make an old item"
+  [[ "$("$CRED" run "SMOKE_V=$NAME-old,SMOKE_W=$NAME" -- sh -c 'printf %s "$SMOKE_V$SMOKE_W" | shasum -a 256 | cut -c1-64' 2>>"$LOG")" == "$(printf '%s' "$CANARY-old$CANARY" | sha)" ]] || fail "run should read an unmigrated old item next to a new one"
+  /usr/bin/security delete-generic-password -a "$USER" -s "$NAME-old" >/dev/null 2>&1
+  # migrate: an old item that security made is copied, then dropped.
+  /usr/bin/security add-generic-password -a "$USER" -s "$NAME-old" -w "$CANARY-old" >/dev/null 2>&1 || fail "make an old item"
+  run_ok migrate "$NAME-old"
+  [[ "$("$CRED" run "SMOKE_V=$NAME-old" -- sh -c 'printf %s "$SMOKE_V" | shasum -a 256 | cut -c1-64' 2>>"$LOG")" == "$(printf '%s' "$CANARY-old" | sha)" ]] || fail "migrate should copy the value"
+  /usr/bin/security find-generic-password -a "$USER" -s "$NAME-old" >/dev/null 2>&1 || fail "migrate should keep the old item"
+  run_fails migrate "$NAME-old" # already copied
+  run_ok migrate -drop "$NAME-old"
+  /usr/bin/security find-generic-password -a "$USER" -s "$NAME-old" >/dev/null 2>&1 && fail "migrate -drop should delete the old item"
+  run_ok rm "$NAME-old"
+  # ... under another account, and a value security shows as hex.
+  /usr/bin/security add-generic-password -a "smoke-acct" -s "$NAME-hex" -w $'not\001text' >/dev/null 2>&1 || fail "make a hex item"
+  run_ok migrate "$NAME-hex" smoke-acct
+  [[ "$("$CRED" run "SMOKE_V=$NAME-hex" -- sh -c 'printf %s "$SMOKE_V" | shasum -a 256 | cut -c1-64' 2>>"$LOG")" == "$(printf 'not\001text' | sha)" ]] || fail "migrate should copy a hex value as bytes"
+  run_ok migrate -drop "$NAME-hex" smoke-acct
+  run_ok rm "$NAME-hex"
 else
   # A long value is fine here.
   long=$(printf "$CANARY%.0s" $(seq 1 400)) # 14400 bytes

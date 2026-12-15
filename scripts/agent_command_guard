@@ -955,7 +955,7 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
         " status` (without -t) shows who is logged in; `gh` itself uses the"
         " token, so there's no need to see it."
       )
-  elif name == "cred" and args[:1] == ["run"] and "--" in args:
+  elif name in {"cred", "cred-keychain"} and args[:1] == ["run"] and "--" in args:
     return leak_of(args[args.index("--") + 1 :], cwd, ctx)
   elif name in {"docker", "podman"}:
     return docker_leak(name, args, cwd, ctx)

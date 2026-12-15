@@ -4,13 +4,13 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
-# On Linux the R2 keys live in `cred` (systemd-creds), not in the env file:
-# re-run this script under `cred run`, which exports them only to this
-# process. The cred values win over the env file below, as the Keychain does
-# on macOS.
+# The R2 keys live in `cred` (macOS Keychain through its helper, Linux
+# systemd-creds), not in the env file: re-run this script under `cred run`,
+# which exports them only to this process. The cred values win over the env
+# file below: an old shell may still carry a rotated key.
 readonly R2_CRED_ID=omnivoice-r2-access-key-id
 readonly R2_CRED_SECRET=omnivoice-r2-secret-access-key
-if [[ "$(uname -s)" == Linux && -z "${_OMNIVOICE_R2_CRED:-}" ]]; then
+if [[ -z "${_OMNIVOICE_R2_CRED:-}" ]]; then
   exec env _OMNIVOICE_R2_CRED=1 "${script_dir}/cred" run \
     "_R2_CRED_ID=${R2_CRED_ID},_R2_CRED_SECRET=${R2_CRED_SECRET}" \
     -- "${script_dir}/${0##*/}" "$@"
@@ -82,17 +82,8 @@ fi
 # shellcheck source=/dev/null
 source "$ENV_FILE"
 
-# Shells don't export the R2 keys (agents would see them). On macOS the
-# Keychain wins over the environment: an old shell may still carry a rotated
-# key, and a stale env value fails with SignatureDoesNotMatch.
-if [[ "$(uname -s)" == Darwin ]]; then
-  kc_id="$(security find-generic-password -a "${USER:-$(id -un)}" -s omnivoice-r2-access-key-id -w 2>/dev/null || true)"
-  kc_secret="$(security find-generic-password -a "${USER:-$(id -un)}" -s omnivoice-r2-secret-access-key -w 2>/dev/null || true)"
-  [[ -n "$kc_id" ]] && R2_ACCESS_KEY_ID="$kc_id"
-  [[ -n "$kc_secret" ]] && R2_SECRET_ACCESS_KEY="$kc_secret"
-  unset kc_id kc_secret
-  export R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
-elif [[ -n "${_R2_CRED_ID:-}" ]]; then
+# Shells don't export the R2 keys (agents would see them).
+if [[ -n "${_R2_CRED_ID:-}" ]]; then
   R2_ACCESS_KEY_ID="$_R2_CRED_ID"
   R2_SECRET_ACCESS_KEY="${_R2_CRED_SECRET:-}"
   unset _R2_CRED_ID _R2_CRED_SECRET
