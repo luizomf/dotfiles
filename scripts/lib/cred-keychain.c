@@ -168,8 +168,10 @@ static int cmd_set(const char *name) {
     CFRelease(label);
     st = SecItemAdd(q, NULL);
   } else if (st == errSecAuthFailed) {
-    fprintf(stderr, "%s: %s exists but isn't this helper's (another build, or made by another program); nothing changed. "
-                    "Remove it (security delete-generic-password -a \"$USER\" -s %s never asks), then set it again\n", prog, service, service);
+    fprintf(stderr, "%s: %s didn't answer; nothing changed. Over SSH this is the locked Keychain, and the item is "
+                    "fine: run it from the GUI session and delete nothing. Only if the GUI session says the same does the "
+                    "item belong to another build or program; it may hold the only copy, so get the value from its backup "
+                    "before removing it\n", prog, service);
     CFRelease(q);
     CFRelease(data);
     return 1;

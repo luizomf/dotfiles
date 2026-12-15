@@ -171,6 +171,9 @@ kc_set() {
   local name=$1 value=$2 err
   need_helper
   if ! err=$(printf '%s' "$value" | "$kc_helper" set "$name" 2>&1); then
+    # Helpers built before 2026-12-15 16:30 suggest deleting the item here;
+    # over SSH that is the locked Keychain and the item is fine.
+    [[ -z "${SSH_CONNECTION:-}" ]] || err="$kc_locked_hint (delete nothing: the item is fine)"
     die 1 "couldn't store $name: $err"
   fi
   [[ "$(kc_hash "$name" 2>/dev/null)" == "$(printf '%s' "$value" | sha_of)" ]] ||

@@ -183,5 +183,15 @@ run_ok rm "$NAME"
 run_fails rm "$NAME"
 if grep -qx "$NAME" < <("$CRED" list 2>>"$LOG" | logged); then fail "rm should remove $NAME"; fi
 
+if [[ "$(uname -s)" == Darwin ]]; then
+  # Over SSH a failed set never passes on an older helper's "remove it" advice:
+  # the Keychain is locked there and the item is fine.
+  printf '#!/bin/sh\necho "remove it, then set it again" >&2\nexit 1\n' >"$TEMP/old-helper"
+  chmod +x "$TEMP/old-helper"
+  out=$(printf x | SSH_CONNECTION="1 2 3 4" CRED_KEYCHAIN_HELPER="$TEMP/old-helper" "$CRED" set "$NAME" 2>&1) &&
+    fail "set should fail when the helper does"
+  [[ "$out" == *"delete nothing"* && "$out" != *"remove it"* ]] || fail "over SSH set should say delete nothing: $out"
+fi
+
 if grep -qF "$CANARY" "$LOG"; then fail "the value appeared in cred's output"; fi
 echo "ok: cred smoke ($(uname -s))"
