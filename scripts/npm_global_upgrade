@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+#
+# npm_global_upgrade PKG... — upgrade global npm packages, never downgrading.
+#
+# Under the release cooldown (min-release-age, see release_cooldown) plain
+# `npm -g upgrade` moves a package newer than the cutoff back to the newest
+# mature version, which would undo an urgent fix installed with
+# --min-release-age=0. This installs only versions newer than the installed
+# one and says which packages it keeps.
+#
+# Test: python3 -m unittest tests.test_npm_global_upgrade
+
+set -euo pipefail
+
+if (($# == 0)); then
+  printf 'usage: npm_global_upgrade PKG...\n' >&2
+  exit 2
+fi
+
+upgrades=()
+# --parseable lines: path:name@wanted:name@current:name@latest:dependent.
+# npm outdated exits 1 when anything is outdated.
+while IFS=: read -r _path wanted current _rest; do
+  [[ -n "$wanted" && -n "$current" ]] || continue
+  new=${wanted##*@}
+  old=${current##*@}
+  [[ "$new" != "$old" ]] || continue
+  if [[ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" == "$new" ]]; then
+    upgrades+=("$wanted")
+  else
+    printf 'npm_global_upgrade: keeping %s (the cooldown allows only %s)\n' \
+      "$current" "$new"
+  fi
+done < <(cd / && npm outdated -g --parseable "$@" || true)
+
+if ((${#upgrades[@]} == 0)); then
+  printf 'npm_global_upgrade: nothing to upgrade\n'
+  exit 0
+fi
+(cd / && npm install -g "${upgrades[@]}")

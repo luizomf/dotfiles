@@ -52,7 +52,8 @@ echo "Running uv python upgrade"
 uv python upgrade
 
 echo "Running npm upgrade for global packages: gemini npm prettier corepack"
-npm -g upgrade @google/gemini-cli npm prettier corepack
+# Not `npm -g upgrade`: under the release cooldown it downgrades fresh versions.
+"${HOME}/dotfiles/scripts/npm_global_upgrade" @google/gemini-cli npm prettier corepack
 
 echo "Sleeping for 1 sec..."
 sleep 1
