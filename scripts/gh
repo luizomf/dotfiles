@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+#
+# gh: GitHub's CLI with this host's token from secret-proxy.
+#
+# Where the proxy holds HOST_GH_TOKEN (bound to api.github.com and
+# uploads.github.com), gh gets its placeholder as GH_TOKEN and the proxy's
+# variables, so the real token is swapped in on the wire and no file here
+# holds it. Interactive shells already carry those variables (.env.proxy);
+# bq jobs, units and plain `ssh host gh ...` don't, so this adds them for gh
+# alone. A GH_TOKEN or GITHUB_TOKEN the caller set is left alone, and where
+# the proxy has no HOST_GH_TOKEN this is a plain pass-through.
+#
+# It sits first in PATH (dotfiles scripts/) and runs the next gh in PATH.
+# Tools that call gh by its full path (git's credential helper) bypass it.
+
+self=$(realpath "${BASH_SOURCE[0]}")
+real=
+IFS=: read -r -a dirs <<<"$PATH"
+for d in "${dirs[@]}" /opt/homebrew/bin /home/linuxbrew/.linuxbrew/bin /usr/bin; do
+  [[ -n "$d" && -f "$d/gh" && -x "$d/gh" ]] || continue
+  [[ "$(realpath "$d/gh" 2>/dev/null)" == "$self" ]] && continue
+  real="$d/gh"
+  break
+done
+[[ -n "$real" ]] || {
+  echo "gh (dotfiles wrapper): no gh found in PATH" >&2
+  exit 127
+}
+
+if [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
+  if [[ -z "${HOST_GH_TOKEN:-}" || -z "${HTTPS_PROXY:-}" ]]; then
+    sp="$HOME/.local/bin/secret-proxy"
+    # Only where the proxy carries HOST_GH_TOKEN: elsewhere gh keeps going
+    # direct, and works with the proxy down.
+    if [[ -x "$sp" ]] && proxy_env=$("$sp" env 2>/dev/null) && [[ "$proxy_env" == *"HOST_GH_TOKEN="* ]]; then
+      eval "$proxy_env"
+    fi
+  fi
+  if [[ -n "${HOST_GH_TOKEN:-}" ]]; then
+    export GH_TOKEN="$HOST_GH_TOKEN"
+  fi
+fi
+exec "$real" "$@"
