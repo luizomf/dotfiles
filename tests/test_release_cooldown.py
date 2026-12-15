@@ -101,6 +101,26 @@ class ReleaseCooldownTests(unittest.TestCase):
     self.assertTrue((xdg / ".bunfig.toml").is_symlink())
     self.assertTrue((xdg / "pnpm/config.yaml").is_file())
 
+  def test_pnpm_config_link_stays_a_link_and_quoted_keys_go(self):
+    real = self.home / "pnpm-real.yaml"
+    real.write_text('"minimumReleaseAge": 1\nstoreDir: /tmp/store\n')
+    self.pnpm.parent.mkdir(parents=True)
+    self.pnpm.symlink_to(real)
+    self.assertEqual(self.run_script("apply").returncode, 0)
+    self.assertTrue(self.pnpm.is_symlink())
+    self.assertEqual(
+      real.read_text(), "storeDir: /tmp/store\nminimumReleaseAge: 10080\n"
+    )
+
+  def test_check_reports_a_dangling_uv_link(self):
+    self.run_script("apply")
+    uv = self.home / ".config/uv/uv.toml"
+    uv.unlink()
+    uv.symlink_to(self.home / "missing" / "uv.toml")
+    result = self.run_script("check")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("uv    DRIFT", result.stdout)
+
   def test_check_reports_drift_and_exempt_uv_tools(self):
     self.run_script("apply")
     (self.home / ".npmrc").write_text("min-release-age=0\n")

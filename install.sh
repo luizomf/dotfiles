@@ -408,7 +408,8 @@ loginfo "Configuring repository-local Git hooks (preserving existing setups)..."
 # After the Mason bootstrap: Mason installs exact npm versions, which the
 # cooldown refuses while they are under 7 days old.
 loginfo "Configurando o release cooldown dos gerenciadores de pacotes..."
-"$REPO_DIR/scripts/release_cooldown" apply
+"$REPO_DIR/scripts/release_cooldown" apply ||
+  logerror "Release cooldown incompleto: veja release_cooldown check."
 
 if [[ -n "$python_failure" ]]; then
   loginfo "Independent installation steps completed. Open a new terminal to load the configuration."

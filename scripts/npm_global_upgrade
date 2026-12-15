@@ -17,21 +17,41 @@ if (($# == 0)); then
   exit 2
 fi
 
-upgrades=()
+# True when version $2 is newer than $1. sort -V ranks 1.0.0-rc.1 above 1.0.0,
+# so release cores are compared first; a release beats its own prerelease.
+is_newer() {
+  local old=$1 new=$2 old_core=${1%%-*} new_core=${2%%-*}
+  if [[ "$old_core" == "$new_core" ]]; then
+    [[ "$old" == *-* && "$new" != *-* ]]
+    return
+  fi
+  [[ "$(printf '%s\n' "$old_core" "$new_core" | sort -V | tail -n 1)" == "$new_core" ]]
+}
+
 # --parseable lines: path:name@wanted:name@current:name@latest:dependent.
-# npm outdated exits 1 when anything is outdated.
+# npm outdated exits 1 both when something is outdated and on a registry
+# error; only the first prints lines.
+outdated_status=0
+outdated=$(cd / && npm outdated -g --parseable "$@") || outdated_status=$?
+if ((outdated_status != 0)) && [[ -z "$outdated" ]]; then
+  printf 'npm_global_upgrade: npm outdated failed (exit %s)\n' \
+    "$outdated_status" >&2
+  exit 1
+fi
+
+upgrades=()
 while IFS=: read -r _path wanted current _rest; do
   [[ -n "$wanted" && -n "$current" ]] || continue
   new=${wanted##*@}
   old=${current##*@}
   [[ "$new" != "$old" ]] || continue
-  if [[ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" == "$new" ]]; then
+  if is_newer "$old" "$new"; then
     upgrades+=("$wanted")
   else
     printf 'npm_global_upgrade: keeping %s (the cooldown allows only %s)\n' \
       "$current" "$new"
   fi
-done < <(cd / && npm outdated -g --parseable "$@" || true)
+done <<< "$outdated"
 
 if ((${#upgrades[@]} == 0)); then
   printf 'npm_global_upgrade: nothing to upgrade\n'

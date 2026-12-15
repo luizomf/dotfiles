@@ -31,10 +31,16 @@
 #               the next plain `uv sync`. The exemption isn't transitive: list
 #               the fresh dependencies the fix needs too.
 #   uv tool     uv tool upgrade PKG --exclude-newer-package PKG=false
-#               (it stays in the tool's receipt and `check` reports it until
-#               `uv tool install --reinstall PKG`)
+#               (it stays in the tool's receipt and `check` reports it; once
+#               the version is 7 days old, `uv tool install --reinstall PKG`
+#               clears it; earlier, it would downgrade)
 #   npm         npm install PKG@VERSION --min-release-age=0
-#   pnpm        pnpm add PKG@VERSION --config.minimum-release-age=0
+#               (a later `npm update` there fails with ETARGET until the
+#               version is 7 days old)
+#   pnpm        add `minimumReleaseAgeExclude: [PKG@VERSION]` to the project's
+#               pnpm-workspace.yaml, then `pnpm add PKG@VERSION`; the
+#               --config.minimum-release-age=0 flag alone leaves every later
+#               pnpm install in that project failing
 #   bun         bun add PKG@VERSION --minimum-release-age=0
 #
 # Test: python3 -m unittest tests.test_release_cooldown
@@ -81,7 +87,8 @@ link_config() {
 
 check_link() {
   local name=$1 source=$2 target=$3
-  if [[ -L "$target" && "$(readlink "$target")" == "$source" ]]; then
+  # -e too: a tool silently ignores a dangling config link.
+  if [[ -L "$target" && -e "$target" && "$(readlink "$target")" == "$source" ]]; then
     report "$name" ok "$target"
   else
     drift "$name" "$target isn't a link to $source (run: release_cooldown apply)"
@@ -128,10 +135,12 @@ apply_pnpm() {
   local updated
   updated=$(mktemp "${pnpm_config}.XXXXXX")
   if [[ -f "$pnpm_config" ]]; then
-    grep -v '^minimumReleaseAge:' "$pnpm_config" > "$updated" || true
+    grep -Ev "^[\"']?minimumReleaseAge[\"']?[[:space:]]*:" "$pnpm_config" > "$updated" || true
   fi
   printf '%s\n' "$pnpm_line" >> "$updated"
-  mv "$updated" "$pnpm_config"
+  # Through cat, not mv: a linked config.yaml stays a link.
+  cat "$updated" > "$pnpm_config"
+  rm -f "$updated"
   report pnpm set "$pnpm_config"
 }
 
