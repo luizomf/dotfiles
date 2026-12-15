@@ -2,8 +2,8 @@
 # Copyright (c) 2026 Otávio Miranda
 """PreToolUse hook: stop a recursive delete that would hit / or a home.
 
-Wired into Claude Code (and Codex, and Pi through an extension) as a Bash
-PreToolUse hook. It reads the hook JSON on stdin and, when the command would
+Wired into Claude Code (and Pi through an extension) as a Bash PreToolUse
+hook. It reads the hook JSON on stdin and, when the command would
 recursively delete (`rm -r`, `find -delete`, `trash`) a protected path, or a
 broad glob directly inside `/`, a home, its parent, a system directory or a
 mounted volume, prints a deny decision whose reason tells the agent what to do

@@ -24,25 +24,19 @@ class SannuxEphemeralTests(unittest.TestCase):
     self.projects = self.root / "projects"
     self.sannux = self.projects / "sannux"
     self.pi_home = self.root / "agent-homes" / "pi"
-    self.codex_home = self.root / "agent-homes" / "codex"
     self.workspace = self.root / "workspace"
     self.docker_log = self.root / "docker.jsonl"
 
     for path in (
       self.home,
       self.pi_home,
-      self.codex_home,
       self.workspace,
       self.sannux / "templates" / "pi",
-      self.sannux / "templates" / "codex",
     ):
       path.mkdir(parents=True)
 
     (self.sannux / "templates" / "pi" / ".env").write_text(
       f"AGENT_HOME_PATH={self.pi_home}\n", encoding="utf-8"
-    )
-    (self.sannux / "templates" / "codex" / ".env").write_text(
-      f"AGENT_HOME_PATH={self.codex_home}\n", encoding="utf-8"
     )
 
     self.fake_bin = self.root / "bin"
@@ -62,7 +56,7 @@ class SannuxEphemeralTests(unittest.TestCase):
                 for arg in sys.argv[1:]:
                     if arg.endswith(":/home/agent"):
                         home = Path(arg.removesuffix(":/home/agent"))
-                        auth = home / ".codex/auth.json"
+                        auth = home / ".pi/agent/auth.json"
                         snapshot = auth.read_text() if auth.exists() else None
                         Path(os.environ["AUTH_SNAPSHOT"]).write_text(json.dumps(snapshot))
                         files = [str(p.relative_to(home)) for p in home.rglob("*")]
@@ -138,29 +132,25 @@ class SannuxEphemeralTests(unittest.TestCase):
     self.assertEqual(stat.S_IMODE(ephemeral_root.stat().st_mode), 0o700)
     self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
-  def test_pi_ephemeral_uses_only_its_own_nested_codex_login(self) -> None:
-    (self.codex_home / ".codex").mkdir()
-    (self.codex_home / ".codex/auth.json").write_text(
-      "standalone-codex-login", encoding="utf-8"
-    )
-    (self.pi_home / ".codex").mkdir()
-    nested_auth = self.pi_home / ".codex/auth.json"
-    for credential in ("nested-codex-login", None):
+  def test_pi_ephemeral_uses_its_own_login(self) -> None:
+    (self.pi_home / ".pi/agent").mkdir(parents=True)
+    auth = self.pi_home / ".pi/agent/auth.json"
+    for credential in ("pi-login", None):
       with self.subTest(credential=credential):
         if credential is not None:
-          nested_auth.write_text(credential, encoding="utf-8")
+          auth.write_text(credential, encoding="utf-8")
         else:
-          nested_auth.unlink()
-        result = self.run_script("pi", "--shell", "-c", "codex login status")
+          auth.unlink()
+        result = self.run_script("pi", "--shell", "-c", "true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
           json.loads((self.root / "auth-snapshot.json").read_text(encoding="utf-8")),
           credential,
         )
         if credential is not None:
-          self.assertEqual(nested_auth.read_text(encoding="utf-8"), credential)
+          self.assertEqual(auth.read_text(encoding="utf-8"), credential)
         else:
-          self.assertFalse(nested_auth.exists())
+          self.assertFalse(auth.exists())
 
   def test_claude_code_and_agy_runs_copy_their_whole_persistent_home(self) -> None:
     for template in ("claude-code", "agy"):
@@ -336,19 +326,16 @@ class SannuxEphemeralTests(unittest.TestCase):
     linked_source.write_text("export const linked = true;\n", encoding="utf-8")
     (extensions / "linked.ts").symlink_to(linked_source)
 
-    for home, credential in (
-      (self.codex_home, "standalone-codex-login"),
-      (self.pi_home, "nested-codex-login"),
-    ):
-      (home / ".codex").mkdir()
-      (home / ".codex" / "auth.json").write_text(credential, encoding="utf-8")
+    pi_auth = self.pi_home / ".pi" / "agent" / "auth.json"
+    pi_auth.parent.mkdir(parents=True, exist_ok=True)
+    pi_auth.write_text("pi-login", encoding="utf-8")
 
     result = self.run_script("--refresh-pi-resources")
 
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(
-      (self.pi_home / ".codex" / "auth.json").read_text(encoding="utf-8"),
-      "nested-codex-login",
+      pi_auth.read_text(encoding="utf-8"),
+      "pi-login",
     )
     snapshot = self.pi_home / ".pi" / "agent"
     self.assertEqual(

@@ -148,8 +148,8 @@ run_ping() {
   check_ownership
   local out err rc errfile
   # Keep stdout (the agent's answer) and stderr (banners, progress, container
-  # noise) apart: codex dumps a verbose, ANSI-colored banner on stderr that
-  # would otherwise pollute every successful ping. We only want the answer on
+  # noise) apart: a CLI's banner on stderr would otherwise pollute every
+  # successful ping. We only want the answer on
   # success, and the diagnostics only when something actually fails.
   errfile="$(mktemp)"
   out="$(printf '%s\n' "$PING_PROMPT" | "$@" 2>"$errfile")"
@@ -229,23 +229,6 @@ ping_agents() {
     # shellcheck disable=SC2016 # $(cat) must expand on the remote host.
     run_ping "$host/agy-sannux" remote_command "$host" bash -c \
       'mkdir -p ~/.cache/keepwarm-agy && cd ~/.cache/keepwarm-agy && exec sannux_ephemeral agy --model gemini-4-neon-low --dangerously-skip-permissions --print-timeout 120s --print "$(cat)"'
-
-    # OpenAI logins paused on 2026-11-10 (back on Claude). Uncomment to resume.
-    # # Preserve the maintenance model unless the owner overrides it.
-    # run_ping "$host/codex-host" remote_command "$host" \
-    #   codex exec --skip-git-repo-check - --ephemeral --model "${KEEPWARM_CODEX_MODEL:-gpt-6-luna}" -c model_reasoning_effort=low --color never
-    #
-    # run_ping "$host/pi-host" remote_command "$host" \
-    #   pi -p --no-session --model openai-codex/gpt-6-luna:low
-    #
-    # run_ping "$host/codex-sannux" remote_command "$host" sannux run \
-    #   codex exec --skip-git-repo-check - --ephemeral --model "${KEEPWARM_CODEX_MODEL:-gpt-6-luna}" -c model_reasoning_effort=low --color never
-    #
-    # run_ping "$host/pi-sannux" remote_command "$host" sannux run \
-    #   pi -p --no-session --model openai-codex/gpt-6-luna:low
-    #
-    # run_ping "$host/codex-in-pi" remote_command "$host" sannux compose pi run --rm -T --entrypoint codex agent \
-    #   exec --skip-git-repo-check - --ephemeral --model "${KEEPWARM_CODEX_MODEL:-gpt-6-luna}" -c model_reasoning_effort=low --color never
   done
   log "keepwarm round: $cycle_successes successful, $cycle_failures failed."
   (( cycle_failures == 0 ))

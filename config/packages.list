@@ -259,7 +259,6 @@ darwin brew zlib
 # cask
 darwin cask alt-tab
 darwin cask capcut
-darwin cask codex
 darwin cask docker-desktop
 darwin cask docker/tap/sbx
 darwin cask font-fira-code

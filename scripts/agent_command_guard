@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Otávio Miranda
 """PreToolUse hook: stop commands that leak secrets or step on other agents.
 
-Wired next to agent_delete_guard (Claude Code, Codex, and Pi through an
+Wired next to agent_delete_guard (Claude Code, and Pi through an
 extension). It reads the hook JSON on stdin and, when a Bash command or a file
 read matches one of these rules, prints a deny decision whose reason says what
 to run instead:
@@ -1540,7 +1540,7 @@ def decide(data: dict[str, Any]) -> str | None:
     cwd: Path | None = Path(str(data.get("cwd") or Path.cwd()))
   except OSError:  # the process cwd is gone
     cwd = None
-  workdir: object = fields.get("workdir")  # Codex runs a call in its own dir
+  workdir: object = fields.get("workdir")  # Codex-style argv calls run in their own dir
   if isinstance(workdir, str) and workdir and cwd is not None:
     cwd = cwd / os.path.expanduser(workdir)  # noqa: PTH111
   command: object = fields.get("command") or fields.get("cmd")

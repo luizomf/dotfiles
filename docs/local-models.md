@@ -22,10 +22,10 @@ shells. For an existing terminal, explicitly export the new value and refresh
 `translate_ptbr_clean` consume `MODEL`; `test_models` consumes `LOCAL_MODEL`.
 `OMNIVOICE_MODEL` is a separate TTS model.
 
-Literal Pi/Codex model IDs, Omnews runner argv, named profiles, and fallback
-chains do not expand `${LOCAL_MODEL}`; change them explicitly. Queue jobs, Bash
-scripts, and containers do not load the Zsh environment, so pass `--model`
-explicitly there.
+Literal Pi model IDs, Omnews runner argv, named profiles, and fallback chains do
+not expand `${LOCAL_MODEL}`; change them explicitly. Queue jobs, Bash scripts,
+and containers do not load the Zsh environment, so pass `--model` explicitly
+there.
 
 ## Consumer map
 
@@ -38,8 +38,7 @@ overrides before editing.
 | `~/.ollama/service/homebrew.mxcl.ollama.plist` and actual service overrides | Context and parallelism policy                                                      | Template values alone do not prove the running daemon's environment; Linux has its own service configuration           |
 | `~/.pi/agent/models.json`                                                   | Host Pi model catalog, transport compatibility, reasoning, modalities, token limits | Pi reloads the catalog when opening `/model`; it does not automatically select the new model                           |
 | `~/.pi/agent/settings.json`                                                 | Host Pi default provider/model                                                      | Separate from the Ollama shell default; do not replace a cloud default incidentally                                    |
-| `~/.ollama/service/ollama_models.json`                                      | Codex/Ollama catalog                                                                | Referenced by Codex configuration and optionally mounted read-only into Sannux                                         |
-| `~/.codex/config.toml`, `~/.codex/ollama-launch.config.toml`                | Host Codex provider, default/profile selections, catalog path                       | Inspect root and profiles; a named Qwen profile is not a generic default                                               |
+| `~/.ollama/service/ollama_models.json`                                      | Ollama catalog (built for Codex, removed 2026-12-15)                                | Optionally mounted read-only into Sannux                                                                               |
 | `~/.ollama/config.json` → `integrations`                                    | Model selections for `ollama launch` integrations                                   | Separate from catalog generation and shell defaults                                                                    |
 | `$PROJECTS_DIR/sannux/templates/pi/.env` → `AGENT_HOME_PATH`                | Actual persistent Pi home                                                           | Default: `~/sannux-data/agent-homes/pi`; inspect the configured override without dumping secrets                       |
 | `$AGENT_HOME_PATH/.pi/agent/models.json` and `settings.json`                | Sannux Pi catalog and defaults                                                      | `sannux_ephemeral pi` copies the persistent home into a private per-run home; editing host Pi alone does not update it |
@@ -55,19 +54,11 @@ refreshes extensions, skills, helpers, and the home's `AGENTS.md` (a copy of the
 host's global agent instructions); it does not touch credentials or model
 catalogs.
 
-### Independent Sannux logins
+### Sannux Pi login
 
-The Pi container has two independent credentials: Pi's `.pi/agent/auth.json` and
-the nested Codex helper's `.codex/auth.json`, logged in separately from the
-standalone Codex container:
-
-```sh
-sannux compose pi run --rm --entrypoint codex agent login --device-auth
-sannux compose pi run --rm -T --entrypoint codex agent login status
-```
-
-Ephemeral runs copy the persistent home, so a token refreshed during a run is
-discarded with it. This is an accepted limitation.
+Pi keeps its own `.pi/agent/auth.json` in the persistent home. Ephemeral runs
+copy that home, so a token refreshed during a run is discarded with it. This is
+an accepted limitation.
 
 `test_models` first runs `sannux_ephemeral --refresh-pi-resources`, then makes
 real model requests on the host and in the Sannux homes (local Ollama models and
@@ -80,8 +71,7 @@ with consumers idle. It does not log in.
 `m4128`, and `fedoraair` over SSH: host Claude Code (skipped on the daily
 driver, whose macOS Keychain login is unreachable over SSH), Sannux Claude Code
 (`haiku`, override with `KEEPWARM_CLAUDE_MODEL`), and Sannux Antigravity
-(`gemini-4-neon-low`, 120-second print timeout). The OpenAI targets are
-commented out in the script.
+(`gemini-4-neon-low`, 120-second print timeout).
 
 The `agy` ping passes its prompt in argv, not through `sannux_agy_stdin`: Gemini
 may spend minutes on tools before a one-word reply, which stalls the serial
@@ -155,10 +145,9 @@ map. Omnews `has_tool_access` describes the runner contract, not `/api/show`.
 6. **Change selections separately:** `LOCAL_MODEL` for the shell default; for
    Omnews, the Settings runner's literal model argument (renaming a runner ID
    means updating every chain that references it).
-7. **Verify propagation** in host Pi, Codex, and the actual Sannux home, then in
-   a fresh container. Do not trigger Daily editorial work, publication, or
-   scheduling as validation. Existing sessions and ephemeral homes keep old
-   settings.
+7. **Verify propagation** in host Pi and the actual Sannux home, then in a fresh
+   container. Do not trigger Daily editorial work, publication, or scheduling as
+   validation. Existing sessions and ephemeral homes keep old settings.
 
 ### Generator limits
 

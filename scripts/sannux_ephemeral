@@ -3,7 +3,6 @@
 set -euo pipefail
 
 # Examples
-# echo "Testing. Please, answer: 'OK'" | sannux_ephemeral codex exec --ephemeral --yolo 2>/dev/null
 # echo "Testing. Please, answer: 'OK'" | sannux_ephemeral claude-code --no-session-persistence --dangerously-skip-permissions -p - 2>/dev/null
 # sannux_ephemeral --refresh-pi-resources  # Sync host Pi extensions, skills, AGENTS.md
 # sannux_ephemeral pi --shell              # Open Bash with the same ephemeral mounts
@@ -102,22 +101,11 @@ refresh_pi_resources() (
   # The host file links to the global agent instructions; copy its content.
   install -m 0644 "$host_agent_dir/AGENTS.md" "${agent_dir}/AGENTS.md"
 
-  mkdir -p "${persistent_home}/.local/bin" "${persistent_home}/.codex"
-  install -m 0755 "$dotfiles_dir/scripts/codex_search" \
-    "${persistent_home}/.local/bin/codex_search"
+  mkdir -p "${persistent_home}/.local/bin"
   install -m 0755 "$dotfiles_dir/scripts/bq" \
     "${persistent_home}/.local/bin/bq"
 
-  # Codex now ships in the Sannux Pi image. Remove the legacy per-home package
-  # once so it cannot shadow the image-managed binary on future runs.
-  if [[ -f "${persistent_home}/.local/package.json" ]] \
-    && grep -q '"@openai/codex"' "${persistent_home}/.local/package.json"; then
-    docker compose run --rm -T --entrypoint npm agent \
-      uninstall --prefix /home/agent/.local @openai/codex
-  fi
-
-  # Resource refresh never replaces credentials. Nested Codex has its own
-  # login in the persistent Pi home, separate from the standalone Codex home.
+  # Resource refresh never replaces credentials.
 
   printf 'extensions_source=%s\nrefreshed_at=%s\n' \
     "${host_agent_dir}/extensions" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -205,22 +193,8 @@ if [[ -n "$host_git_name" && -n "$host_git_email" ]]; then
 fi
 
 case $template in
-  codex)
-    mkdir -p "${tmp_home}/.codex"
-    cp "$persistent_home/.codex/config.toml" "$tmp_home/.codex/config.toml"
-
-    if [[ -f "$persistent_home/.codex/auth.json" ]]; then
-      cp "$persistent_home/.codex/auth.json" "$tmp_home/.codex/auth.json"
-    fi
-
-    if [[ -f "$persistent_home/.codex/AGENTS.md" ]]; then
-      cp "$persistent_home/.codex/AGENTS.md" "$tmp_home/.codex/AGENTS.md"
-    fi
-    shift
-    ;;
   claude-code|agy|pi)
-    # Pi's copy carries its own nested Codex login, separate from the
-    # standalone Codex home. Token refreshes in the copy are discarded.
+    # Token refreshes in the copy are discarded.
     cp -a "$persistent_home"/. "$tmp_home"/
     if [[ "$template" == claude-code ]]; then
       install_claude_delete_guard "$tmp_home"

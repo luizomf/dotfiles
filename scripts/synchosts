@@ -32,7 +32,7 @@ if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
   print -r -- "Usage: ${0:t} [--skip-pull] [--sync-auth] [--additional-hosts HOST [HOST ...]]"
   print -r -- 'Merge the main fleet, then publish to it and any receive-only additional hosts.'
   print -r -- '--skip-pull skips Git repository updates (pullall), not main-host file collection.'
-  print -r -- '--sync-auth also publishes Pi/Codex auth files from this caller to trusted peers.'
+  print -r -- '--sync-auth also publishes Pi auth files from this caller to trusted peers.'
   print -r -- 'Keep consumers idle. Auth is never collected; absent files do not log peers out.'
   exit 0
 fi
@@ -429,11 +429,9 @@ else
     blocked+=('additional-host history publication: history merge failed')
   fi
   if (( sync_auth )); then
-    print -r -- 'Publishing caller-owned Pi/Codex credentials; consumers must remain idle.'
-    auth_directories=('.codex/' '.pi/agent/')
-    for auth_file in \
-      "$HOME"/sannux-data/agent-homes/*/.codex/auth.json(N.) \
-      "$HOME"/sannux-data/agent-homes/*/.pi/agent/auth.json(N.); do
+    print -r -- 'Publishing caller-owned Pi credentials; consumers must remain idle.'
+    auth_directories=('.pi/agent/')
+    for auth_file in "$HOME"/sannux-data/agent-homes/*/.pi/agent/auth.json(N.); do
       [[ "$auth_file" == */*.ephemeral-runs/* ]] && continue
       auth_directory="${auth_file:h}"
       auth_directories+=("${auth_directory#"$HOME"/}/")

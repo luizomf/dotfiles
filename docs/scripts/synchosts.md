@@ -45,7 +45,6 @@ not write its old state back, and keep backups for recovery.
 | `~/sannux-data/`                | Whole directory except `workspaces/`, `worktrees/`, `WIP/`, `services/`, `backups/fedora-network/`, `backups/pi-hole/` and `backups/pihole/` |
 | `~/.ollama/service/`            | Whole directory                                                                                                                              |
 | `~/.config/omxterm/`            | Whole directory                                                                                                                              |
-| `~/.codex/`                     | **Only `auth.json`, with `--sync-auth`**                                                                                                     |
 | `~/.local/share/tmux/lazy/`     | Only the caller's exported `state.json`                                                                                                      |
 | `~/.zsh_history`                | Merged from the main fleet, then sent to every destination                                                                                   |
 
@@ -100,9 +99,7 @@ synchosts --sync-auth
 These files are excluded from normal collection and only pushed, from the
 caller, with `--sync-auth`:
 
-- `~/.codex/auth.json`;
 - `~/.pi/agent/auth.json`;
-- `~/sannux-data/agent-homes/*/.codex/auth.json`;
 - `~/sannux-data/agent-homes/*/.pi/agent/auth.json`.
 
 The caller's copy wins even if a peer's is newer, and auth is never pulled. Each

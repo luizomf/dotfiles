@@ -433,9 +433,7 @@ class SyncHostsTests(unittest.TestCase):
 
   def test_auth_sync_uses_caller_not_newer_peer_credentials(self):
     paths = [
-      ".codex/auth.json",
       ".pi/agent/auth.json",
-      "sannux-data/agent-homes/codex/.codex/auth.json",
       "sannux-data/agent-homes/pi/.pi/agent/auth.json",
     ]
     for host in ["m132", "m4128", "fedoraair"]:
@@ -463,7 +461,8 @@ class SyncHostsTests(unittest.TestCase):
       "#!/bin/sh\nprintf 'old system rsync selected\\n' >&2\nexit 1\n"
     )
     legacy_rsync.chmod(0o755)
-    source = self.home / ".codex/auth.json"
+    source = self.home / ".pi/agent/auth.json"
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text("synthetic caller credentials")
     source.chmod(0o644)
     result = self.run_sync(
@@ -475,26 +474,27 @@ class SyncHostsTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(source.stat().st_mode & 0o777, 0o644)
     for host in ["m4128", "fedoraair"]:
-      target = self.root / "homes" / host / ".codex/auth.json"
+      target = self.root / "homes" / host / ".pi/agent/auth.json"
       self.assertEqual(target.read_text(), "synthetic caller credentials")
       self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
   def test_auth_sync_keeps_machine_identity_and_absent_or_failed_auth(self):
+    # Per-host Pi files that never travel (its managed install).
     identity_paths = [
-      ".codex/installation-id",
-      ".codex/config.toml",
-      ".codex/state.sqlite3",
-      ".codex/sessions/conversation.jsonl",
+      ".pi/agent/install/current-version",
+      ".pi/agent/install/managed-install.json",
     ]
+    agent_home_auth = "sannux-data/agent-homes/pi/.pi/agent/auth.json"
     for host in ["m132", "m4128", "fedoraair"]:
       home = self.root / "homes" / host
       for relative in identity_paths:
         path = home / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(host)
-      (home / ".codex/auth.json").write_text("synthetic-" + host)
+      (home / ".pi/agent/auth.json").write_text("synthetic-" + host)
       if host != "m132":
-        (home / ".pi/agent/auth.json").write_text("synthetic-" + host)
+        (home / agent_home_auth).parent.mkdir(parents=True, exist_ok=True)
+        (home / agent_home_auth).write_text("synthetic-" + host)
     result = self.run_sync("--sync-auth", extra_env={"FAIL_PUSH": "m4128"})
     self.assertEqual(result.returncode, 1, result.stderr)
     self.assertIn("FAILED: auth push m4128", result.stdout)
@@ -503,11 +503,11 @@ class SyncHostsTests(unittest.TestCase):
       for relative in identity_paths:
         self.assertEqual((home / relative).read_text(), host, relative)
       expected = "m4128" if host == "m4128" else "m132"
-      self.assertEqual((home / ".codex/auth.json").read_text(), "synthetic-" + expected)
+      self.assertEqual(
+        (home / ".pi/agent/auth.json").read_text(), "synthetic-" + expected
+      )
       if host != "m132":
-        self.assertEqual(
-          (home / ".pi/agent/auth.json").read_text(), "synthetic-" + host
-        )
+        self.assertEqual((home / agent_home_auth).read_text(), "synthetic-" + host)
 
   def test_git_metadata_stays_on_its_host_including_worktree_files(self):
     for host in ["m132", "m4128", "fedoraair"]:
@@ -818,7 +818,8 @@ class SyncHostsTests(unittest.TestCase):
     self.assertTrue(any(c[0] == "rsync" for c in self.commands()))
 
   def test_failed_collection_does_not_distribute_partial_data(self):
-    (self.home / ".codex/auth.json").write_text("synthetic-caller")
+    (self.home / ".pi/agent").mkdir(parents=True, exist_ok=True)
+    (self.home / ".pi/agent/auth.json").write_text("synthetic-caller")
     result = self.run_sync("--sync-auth", extra_env={"FAIL_PULL": "fedoraair"})
     self.assertEqual(result.returncode, 1, result.stderr)
     copies = [

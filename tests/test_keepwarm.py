@@ -78,7 +78,6 @@ class KeepwarmTests(unittest.TestCase):
       for name, body in (
         ("pkill", 'touch "$HOME/unexpected-kill"'),
         ("sleep", "exec /bin/sleep 300"),
-        ("codex", "exit 91"),
         ("pi", "exit 92"),
         ("sannux", "exit 93"),
       ):

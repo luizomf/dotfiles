@@ -20,9 +20,9 @@ Options:
   -h, --help            Show this help
 
 Models:
-  haiku, sonnet, opus, codex, gemini, or any Ollama model
-  Use provider/model to pick a specific model: claude/<model>, codex/<model>,
-  gemini/<model>, ollama/<model>
+  haiku, sonnet, opus, gemini, or any Ollama model
+  Use provider/model to pick a specific model: claude/<model>, gemini/<model>,
+  ollama/<model>
 
 Passthrough:
   Everything after -- is forwarded to the selected command.
@@ -72,9 +72,6 @@ main() {
     gemini
     -s
     -m auto
-  )
-  local -a codex_cmd=(
-    codex
   )
   local -a ollama_cmd=(
     ollama
@@ -174,10 +171,6 @@ main() {
       ;;
     claude)
       cmd=("${claude_cmd[@]}" --model "$model_name" -p - "${extra_args[@]}")
-      ;;
-    codex)
-      [[ -n "$model_name" ]] && codex_cmd[2]="$model_name"
-      cmd=("${codex_cmd[@]}" -m "${model_name}" "${extra_args[@]}" "exec")
       ;;
     gemini)
       [[ -n "$model_name" ]] && gemini_cmd[4]="$model_name"
