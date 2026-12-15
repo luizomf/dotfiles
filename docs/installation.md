@@ -60,6 +60,10 @@ the core installation contract. Runtime bootstrap (nvm, pyenv, uv), Prettier,
 Python development tools, and editor plugins keep their own setup code and
 lockfiles.
 
+The installer ends with `scripts/release_cooldown apply`: package managers skip
+versions under 7 days old. It runs after the Mason bootstrap because Mason
+installs exact npm versions; rerun it by hand on an existing host.
+
 `homebrew/Brewfile` is a small Ruby reader of the catalog, so
 `brew bundle --file=~/dotfiles/homebrew/Brewfile` works on macOS. Never run
 `brew bundle dump --force` over it.
