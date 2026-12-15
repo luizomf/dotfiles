@@ -8,9 +8,10 @@ read matches one of these rules, prints a deny decision whose reason says what
 to run instead:
 
 - secrets: output that would put a secret value in the transcript (`printenv
-  KEY`, bare `env`, `security ... -w`, `tmux show-environment`, `docker
-  inspect`, `gh auth token`, reading `auth.json`, or an env file whose settings
-  look secret or can't be checked). Output that never reaches the screen
+  KEY`, bare `env`, `security ... -w`, `systemd-creds decrypt`, `tmux
+  show-environment`, `docker inspect`, `gh auth token`, reading `auth.json`, or
+  an env file whose settings look secret or can't be checked). Output that
+  never reaches the screen
   passes: `X=$(security ... -w)`, `> file`, `| cut -d= -f1`, `| wc`.
 - shared checkouts (SHARED_CHECKOUTS): `git add -A`/`.`, `git commit -a`, a
   `git commit` without `-- <files>`, and `git stash`/`reset --hard`/`clean`/
@@ -921,6 +922,18 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
         " exists, drop -w: `security find-generic-password -s NAME >/dev/null"
         " && echo found`.",
         stream,
+      )
+  elif name == "systemd-creds" and "decrypt" in args:
+    # decrypt INPUT [OUTPUT]: the plaintext goes to stdout unless OUTPUT
+    # names a file.
+    files = [w for w in args[args.index("decrypt") + 1 :] if not w.startswith("--")]
+    if files[1:2] in ([], ["-"]):
+      return Leak(
+        "Blocked: `systemd-creds decrypt` prints the secret into the"
+        " transcript. Hand it to the command that needs it: `cred run NAME"
+        " -- COMMAND` (a cred secret), or `secret-proxy check NAME` to test a"
+        " proxy key. Its size only: `systemd-creds ... decrypt FILE - | wc -c`.",
+        "stdout",
       )
   elif name == "security" and args[:1] == ["dump-keychain"] and "-d" in args:
     return Leak("Blocked: `security dump-keychain -d` prints every password.")
