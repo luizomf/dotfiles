@@ -157,7 +157,7 @@ esac
 install_platform_packages "$OP_SYSTEM"
 
 if [[ "$OP_SYSTEM" == "ubuntu" ]]; then
-  if ! locale -a | grep -Eqi '^en_US\.utf-?8$'; then
+  if ! grep -Eqi '^en_US\.utf-?8$' < <(locale -a); then
     sudo locale-gen en_US.UTF-8
   fi
   sudo update-locale LANG=en_US.UTF-8
@@ -404,6 +404,11 @@ fi
 
 loginfo "Configuring repository-local Git hooks (preserving existing setups)..."
 "$REPO_DIR/scripts/setup_git_hooks"
+
+# After the Mason bootstrap: Mason installs exact npm versions, which the
+# cooldown refuses while they are under 7 days old.
+loginfo "Configurando o release cooldown dos gerenciadores de pacotes..."
+"$REPO_DIR/scripts/release_cooldown" apply
 
 if [[ -n "$python_failure" ]]; then
   loginfo "Independent installation steps completed. Open a new terminal to load the configuration."

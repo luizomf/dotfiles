@@ -1,0 +1,4 @@
+# uv user config, linked from ~/.config/uv/uv.toml by scripts/release_cooldown.
+# Release cooldown: resolve only versions published at least 7 days ago.
+# A project's own [tool.uv] exclude-newer wins over this.
+exclude-newer = "7 days"

@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+#
+# release_cooldown — hold back package versions published in the last 7 days,
+# so a hijacked release is usually caught and pulled before it lands here.
+#
+#   release_cooldown apply   set it for this user (idempotent; install.sh runs it)
+#   release_cooldown check   print each manager's state; exit 1 on drift or on
+#                            a uv tool whose receipt skips the cooldown
+#
+# Where each setting lives:
+#   uv    ~/.config/uv/uv.toml  link to config/release-cooldown/uv.toml
+#   bun   ~/.bunfig.toml        link to config/release-cooldown/bunfig.toml
+#   npm   ~/.npmrc              min-release-age=7 through `npm config set`: the
+#                               file holds auth tokens, so it is never a link
+#   pnpm  global config.yaml    minimumReleaseAge: 10080 (minutes)
+# XDG_CONFIG_HOME moves the uv, bun and pnpm files, as the tools themselves do.
+#
+# A project's own setting wins over these, so this guards against a bad
+# release on the registry, not against a hostile checkout. Locked installs
+# (npm ci, uv sync --locked, bun install --frozen-lockfile) keep their locked
+# versions; pnpm also refuses fresh versions already in a lockfile. Owned uv
+# projects pin `exclude-newer = "7 days"` in [tool.uv], so their uv.lock is the
+# same with or without this user setting. A uv repo without that pin gets its
+# lock rewritten by a plain `uv run` and fails `--locked`; use --frozen there.
+# Not covered: pip (pip 26.0 rejects a relative date: use `uv pip`), Homebrew,
+# Go and Corepack (no setting), cargo (min-publish-age needs cargo 1.100).
+#
+# Urgent fix for one package (keep it per package, not a global off switch):
+#   uv project  add [tool.uv] exclude-newer-package = { PKG = false } and run
+#               `uv lock --upgrade-package PKG`. A CLI flag alone is undone by
+#               the next plain `uv sync`. The exemption isn't transitive: list
+#               the fresh dependencies the fix needs too.
+#   uv tool     uv tool upgrade PKG --exclude-newer-package PKG=false
+#               (it stays in the tool's receipt and `check` reports it until
+#               `uv tool install --reinstall PKG`)
+#   npm         npm install PKG@VERSION --min-release-age=0
+#   pnpm        pnpm add PKG@VERSION --config.minimum-release-age=0
+#   bun         bun add PKG@VERSION --minimum-release-age=0
+#
+# Test: python3 -m unittest tests.test_release_cooldown
+
+set -euo pipefail
+
+readonly days=7
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo_dir=$(dirname -- "$script_dir")
+readonly source_dir="$repo_dir/config/release-cooldown"
+readonly config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+readonly uv_target="$config_home/uv/uv.toml"
+# bun reads $XDG_CONFIG_HOME/.bunfig.toml instead of ~/.bunfig.toml when set.
+readonly bun_target="${XDG_CONFIG_HOME:-$HOME}/.bunfig.toml"
+if [[ "$(uname -s)" == Darwin && -z "${XDG_CONFIG_HOME:-}" ]]; then
+  readonly pnpm_config="$HOME/Library/Preferences/pnpm/config.yaml"
+else
+  readonly pnpm_config="$config_home/pnpm/config.yaml"
+fi
+readonly pnpm_line="minimumReleaseAge: $((days * 24 * 60))"
+readonly uv_tool_dir="${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}"
+
+status=0
+
+report() { printf '%-5s %-4s %s\n' "$1" "$2" "$3"; }
+drift() {
+  report "$1" DRIFT "$2"
+  status=1
+}
+
+link_config() {
+  local name=$1 source=$2 target=$3
+  if [[ -L "$target" && "$(readlink "$target")" == "$source" ]]; then
+    report "$name" ok "$target"
+  elif [[ -e "$target" || -L "$target" ]]; then
+    drift "$name" "$target exists and isn't the dotfiles link; merge $source into it by hand"
+  else
+    mkdir -p "$(dirname "$target")"
+    ln -s "$source" "$target"
+    report "$name" set "$target -> $source"
+  fi
+}
+
+check_link() {
+  local name=$1 source=$2 target=$3
+  if [[ -L "$target" && "$(readlink "$target")" == "$source" ]]; then
+    report "$name" ok "$target"
+  else
+    drift "$name" "$target isn't a link to $source (run: release_cooldown apply)"
+  fi
+}
+
+npm_value() {
+  # From / so a project .npmrc can't answer instead of the user one.
+  (cd / && npm config get min-release-age 2> /dev/null) || true
+}
+
+apply_npm() {
+  if ! command -v npm > /dev/null 2>&1; then
+    report npm skip "npm not found"
+  elif [[ "$(npm_value)" == "$days" ]]; then
+    report npm ok "min-release-age=$days"
+  else
+    (cd / && npm config set "min-release-age=$days" --location=user)
+    report npm set "min-release-age=$days"
+  fi
+}
+
+check_npm() {
+  if ! command -v npm > /dev/null 2>&1; then
+    report npm skip "npm not found"
+    return
+  fi
+  local value
+  value=$(npm_value)
+  if [[ "$value" == "$days" ]]; then
+    report npm ok "min-release-age=$days"
+  else
+    drift npm "min-release-age is ${value:-unset}, want $days"
+  fi
+}
+
+apply_pnpm() {
+  # Written directly: `pnpm config set` may make Corepack download pnpm.
+  if [[ -f "$pnpm_config" ]] && grep -qx "$pnpm_line" "$pnpm_config"; then
+    report pnpm ok "$pnpm_config"
+    return
+  fi
+  mkdir -p "$(dirname "$pnpm_config")"
+  local updated
+  updated=$(mktemp "${pnpm_config}.XXXXXX")
+  if [[ -f "$pnpm_config" ]]; then
+    grep -v '^minimumReleaseAge:' "$pnpm_config" > "$updated" || true
+  fi
+  printf '%s\n' "$pnpm_line" >> "$updated"
+  mv "$updated" "$pnpm_config"
+  report pnpm set "$pnpm_config"
+}
+
+check_pnpm() {
+  if [[ -f "$pnpm_config" ]] && grep -qx "$pnpm_line" "$pnpm_config"; then
+    report pnpm ok "$pnpm_config"
+  else
+    drift pnpm "$pnpm_config lacks '$pnpm_line'"
+  fi
+}
+
+check_uv_tools() {
+  local receipt
+  for receipt in "$uv_tool_dir"/*/uv-receipt.toml; do
+    [[ -f "$receipt" ]] || continue
+    if grep -Eq '^exclude-newer = false|^exclude-newer-package' "$receipt"; then
+      drift uv "tool $(basename "$(dirname "$receipt")") skips the cooldown (undo: uv tool install --reinstall)"
+    fi
+  done
+}
+
+case "${1:-}" in
+  apply)
+    link_config uv "$source_dir/uv.toml" "$uv_target"
+    link_config bun "$source_dir/bunfig.toml" "$bun_target"
+    apply_npm
+    apply_pnpm
+    ;;
+  check)
+    check_link uv "$source_dir/uv.toml" "$uv_target"
+    check_uv_tools
+    check_link bun "$source_dir/bunfig.toml" "$bun_target"
+    check_npm
+    check_pnpm
+    ;;
+  -h | --help)
+    sed -n '3,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+  *)
+    printf 'usage: release_cooldown apply|check|--help\n' >&2
+    exit 2
+    ;;
+esac
+exit "$status"
