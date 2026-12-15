@@ -968,6 +968,56 @@ def skip_options(rest: list[str], takes: set[str]) -> list[str]:
   return rest
 
 
+# A volume's whole .Options, or its `o`: cifs/nfs mount options hold the password.
+VOLUME_DUMP_RE = re.compile(
+  r"\.Options(\s*\}\}|\.o\b|\s)|index\s+\.Options|\{\{\s*(json\s+)?\.\s*\}\}"
+)
+
+
+def volume_inspect_leak(name: str, args: list[str]) -> Leak | None:
+  """`docker volume inspect` unless the format names safe fields."""
+  formats = [
+    w.split("=", 1)[1] if "=" in w else args[n + 1] if n + 1 < len(args) else ""
+    for n, w in enumerate(args)
+    if w in {"-f", "--format"} or w.startswith("--format=")
+  ]
+  if formats and not any(VOLUME_DUMP_RE.search(f) for f in formats):
+    return None
+  return Leak(
+    f"Blocked: `{name} volume inspect` prints the volume's options, a"
+    " cifs/nfs password included. Ask for the fields you need:"
+    f" `{name} volume inspect -f '{{{{.Name}}}} {{{{.Options.device}}}}' NAME`."
+  )
+
+
+def inspect_leak(name: str, args: list[str]) -> Leak | None:
+  """`docker inspect ARGS`: a container's env, or a volume's options."""
+  kinds = [
+    w.split("=", 1)[1] if "=" in w else args[n + 1] if n + 1 < len(args) else ""
+    for n, w in enumerate(args)
+    if w == "--type" or w.startswith("--type=")
+  ]
+  if kinds and kinds[0] == "volume":
+    return volume_inspect_leak(name, args)
+  if kinds and kinds[0] != "container":
+    return None  # a network or image
+  formats = [
+    w.split("=", 1)[1] if "=" in w else args[n + 1] if n + 1 < len(args) else ""
+    for n, w in enumerate(args)
+    if w in {"-f", "--format"} or w.startswith("--format=")
+  ]
+  dumps = r"Env|\{\{\s*(json\s+)?\.\s*(Config)?\s*\}\}"
+  if not formats or any(re.search(dumps, f) for f in formats):
+    return Leak(
+      f"Blocked: `{name} inspect` prints the container's environment"
+      " (Config.Env), secrets included. Ask for the field you need:"
+      f" `{name} inspect -f '{{{{.State.Status}}}}' NAME`; env names only:"
+      f" `{name} inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}'"
+      " NAME | cut -d= -f1`."
+    )
+  return None
+
+
 def docker_leak(
   name: str,
   args: list[str],
@@ -976,28 +1026,12 @@ def docker_leak(
 ) -> Leak | None:
   if args[:1] == ["container"]:
     args = args[1:]
+  if args[:2] == ["volume", "inspect"]:
+    return volume_inspect_leak(name, args[2:])
   if args[:1] == ["inspect"]:
-    kinds = [
-      w.split("=", 1)[1] if "=" in w else args[n + 1] if n + 1 < len(args) else ""
-      for n, w in enumerate(args)
-      if w == "--type" or w.startswith("--type=")
-    ]
-    if kinds and kinds[0] != "container":
-      return None  # a network, volume or image
-    formats = [
-      w.split("=", 1)[1] if "=" in w else args[n + 1] if n + 1 < len(args) else ""
-      for n, w in enumerate(args)
-      if w in {"-f", "--format"} or w.startswith("--format=")
-    ]
-    dumps = r"Env|\{\{\s*(json\s+)?\.\s*(Config)?\s*\}\}"
-    if not formats or any(re.search(dumps, f) for f in formats):
-      return Leak(
-        f"Blocked: `{name} inspect` prints the container's environment"
-        " (Config.Env), secrets included. Ask for the field you need:"
-        f" `{name} inspect -f '{{{{.State.Status}}}}' NAME`; env names only:"
-        f" `{name} inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}'"
-        " NAME | cut -d= -f1`."
-      )
+    leak = inspect_leak(name, args[1:])
+    if leak:
+      return leak
   if args[:1] == ["compose"]:
     rest = skip_options(args[1:], COMPOSE_VALUE_OPTIONS)
     if rest[:1] == ["config"]:
