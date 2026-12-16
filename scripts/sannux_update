@@ -94,8 +94,8 @@ step() {
   [[ "$status" != 130 && "$status" != 143 ]] || exit "$status"
   [[ "$status" -eq 0 ]] && return 0
   failures+=("$name (exit $status)")
-  details+="$(printf '\n### %s (exit %s)\n\n```\n%s\n```\n' "$name" "$status" \
-    "$(grep -E '^(FAIL|Smoke|Site|Report)' "$out" || tail -n 15 "$out")")"
+  details+="$(printf '== %s (exit %s)\n%s' "$name" "$status" \
+    "$(grep -E '^(FAIL|Smoke|Site|Report)' "$out" || tail -n 15 "$out")")"$'\n'
   return "$status"
 }
 
@@ -219,12 +219,18 @@ rollback_command() {
 post_alert() {
   local title="$1" body="$2"
   [[ "$inbox" != none ]] || return 0
+  # The failing steps' output goes in context, one line per item, so the body
+  # stays a phone read (infra#11); the newest lines win the inbox's 16 KiB.
   python3 -c '
 import json, sys
+lines = [line[:400] for line in sys.argv[6].splitlines()]
+while lines and len(json.dumps(lines)) > 12000:
+    lines = lines[1:]
 print(json.dumps({"author": sys.argv[1], "host": sys.argv[2], "project": "sannux",
   "category": "alert", "priority": "high", "tags": ["sannux-update"],
-  "title": sys.argv[3], "body": sys.argv[4], "context": {"log": sys.argv[5]}}))' \
-    "sannux-update-$host" "$host" "$title" "$body" "$log" |
+  "title": sys.argv[3], "body": sys.argv[4],
+  "context": {"log": sys.argv[5], "step_output": lines}}))' \
+    "sannux-update-$host" "$host" "$title" "$body" "$log" "$details" |
     curl -sS -o /dev/null --fail-with-body --connect-timeout 5 --max-time 30 \
       -H 'Content-Type: application/json' -d @- "$inbox/api/messages" ||
     echo "Could not post the alert to $inbox; see $log." >&2
@@ -282,8 +288,7 @@ Why it won't fix itself: $why.
 
 $rollback_text
 
-Log: \`less $log\`
-$details"
+Log: \`less $log\` (the failing steps' output is in \`context.step_output\`)"
 title="sannux_update failed on $host: ${failures[0]}"
 [[ "$omnews_only" == false ]] || title="sannux_update on $host: Omnews is down, images are fine (no rollback)"
 post_alert "$title" "$body"

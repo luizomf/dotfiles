@@ -6,8 +6,9 @@ Usage: omqueue_inbox_watch
 
 Meant to run every few minutes from OMQueue itself. Each run lists Jobs in the
 failed or unknown state, skips the ones it already saw, and posts one high
-alert per new failure: label, outcome, exit code, the last stderr lines, and
-the commands to inspect it. A Job cancelled by a person is not a failure.
+alert per new failure: label, outcome, exit code and the commands to inspect
+it in the body, the last stderr lines in context.stderr_tail (one per item).
+A Job cancelled by a person is not a failure.
 
 The dedupe_key is per host and label, so a Job failing every hour is one inbox
 message with a repeat count until it is marked done.
@@ -164,18 +165,20 @@ def preview_text(chunk: Json) -> str:
   return str(chunk.get("text", ""))
 
 
-def stderr_tail(output: Json) -> str:
+def stderr_tail(output: Json) -> list[str]:
+  """The last stderr lines, masked, or one line saying why there are none."""
   if not output:
-    return "(sem stderr registrado)"
+    return ["(sem stderr registrado)"]
   if output.get("availability") != "available":
-    return f"(stderr indisponível: {output.get('availability')})"
+    return [f"(stderr indisponível: {output.get('availability')})"]
   text = preview_text(obj(output.get("first")))
   if output.get("omittedBytes"):
     text += f"\n[... {output['omittedBytes']} bytes omitidos ...]\n"
     text += preview_text(obj(output.get("tail")))
-  lines = [one_cut(line, MAX_LINE) for line in text.splitlines()[-STDERR_LINES:]]
-  # Keep the Markdown code fence intact.
-  return "\n".join(lines).replace("```", "'''") if lines else "(stderr vazio)"
+  lines = [
+    mask_secrets(one_cut(line, MAX_LINE)) for line in text.splitlines()[-STDERR_LINES:]
+  ]
+  return lines or ["(stderr vazio)"]
 
 
 def one_cut(text: str, limit: int) -> str:
@@ -227,8 +230,10 @@ def build_alert(job: Json, detail: Json, host: str) -> Json:
     f"- Diagnóstico: {outcome.get('diagnostic') or '-'}",
     f"- Terminou: {local_time(attempt.get('finishedAt'))}",
   ]
+  # The tail goes in context, so the body stays a phone read (infra#11).
+  tail = stderr_tail(stderr_output)
   body = "\n".join(lines)
-  body += f"\n\nÚltimas linhas do stderr:\n\n```\n{stderr_tail(stderr_output)}\n```\n"
+  body += f"\n\nÚltimas {len(tail)} linhas do stderr em `context.stderr_tail`."
   body += f"\nInspecionar no {host}: `omqueue job inspect {job_id}`"
   if stderr_output.get("artifactId"):
     body += f"; stderr completo: `omqueue output read {stderr_output['artifactId']}`"
@@ -254,6 +259,7 @@ def build_alert(job: Json, detail: Json, host: str) -> Json:
       "outcome_code": code,
       "exit_code": exit_code,
       "schedule_id": origin.get("scheduleId"),
+      "stderr_tail": tail,
     },
     "dedupe_key": dedupe_key(host, label, digest),
   }

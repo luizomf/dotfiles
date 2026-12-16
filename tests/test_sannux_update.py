@@ -12,6 +12,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SANNUX_UPDATE = REPOSITORY / "scripts" / "sannux_update"
@@ -22,7 +23,11 @@ JOB_JSON = json.dumps(
 START_HINT = "Start Omnews with the OMNEWS-START-HINT"
 
 
-def serve(status: int, posts: list[tuple[str, str]] | None = None) -> HTTPServer:
+def serve(
+  status: int,
+  posts: list[tuple[str, str]] | None = None,
+  contexts: list[dict[str, Any]] | None = None,
+) -> HTTPServer:
   class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
       self.send_response(status)
@@ -34,6 +39,8 @@ def serve(status: int, posts: list[tuple[str, str]] | None = None) -> HTTPServer
       if posts is not None:
         message = json.loads(body)
         posts.append((str(message["title"]), str(message["body"])))
+        if contexts is not None:
+          contexts.append(message.get("context") or {})
       self.send_response(201)
       self.send_header("Content-Length", "0")
       self.end_headers()
@@ -105,7 +112,8 @@ class SannuxUpdateTests(unittest.TestCase):
 
   def run_update(self) -> tuple[str, str]:
     posts: list[tuple[str, str]] = []
-    inbox = serve(201, posts)
+    self.contexts: list[dict[str, Any]] = []
+    inbox = serve(201, posts, self.contexts)
     self.addCleanup(inbox.server_close)
     self.addCleanup(inbox.shutdown)
     env = {
@@ -177,6 +185,11 @@ class SannuxUpdateTests(unittest.TestCase):
 
     self.assertNotIn("Omnews is down", title)
     self.assertIn("docker tag sannux/agy:rollback sannux/agy:latest", body)
+    # The step output goes to context, one line per item (infra#11).
+    step_output: list[str] = self.contexts[0]["step_output"]
+    self.assertTrue(step_output[0].startswith("== "), step_output)
+    self.assertNotIn(step_output[0], body)
+    self.assertTrue(body.rstrip().endswith("`context.step_output`)"), body)
 
 
 if __name__ == "__main__":

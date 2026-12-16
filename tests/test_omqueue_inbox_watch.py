@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.machinery
 import importlib.util
+import json
 import os
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/omqueue_inbox_watch"
@@ -56,3 +59,38 @@ class CheckInTests(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class AlertTests(unittest.TestCase):
+  def alert(self, stderr_text: str) -> dict[str, Any]:
+    watch = load_watch()
+    chunk = {
+      "encoding": "base64",
+      "base64": base64.b64encode(stderr_text.encode()).decode(),
+    }
+    stderr = {"availability": "available", "first": chunk, "artifactId": "art-1"}
+    detail = {
+      "attempts": [
+        {
+          "attemptNumber": 1,
+          "state": "failed",
+          "outcome": {"code": "EXIT_NONZERO", "exitCode": 2},
+          "output": {"stderr": stderr},
+        }
+      ]
+    }
+    job = {"jobId": "job-1", "label": "nightly", "state": "failed"}
+    return cast("dict[str, Any]", watch.build_alert(job, detail, "host1"))
+
+  def test_stderr_tail_goes_to_context_not_body(self):
+    lines = [f"Traceback line {i} " + "x" * 150 for i in range(40)] + [
+      "token=abc123secret"
+    ]
+    alert = self.alert("\n".join(lines))
+    self.assertNotIn("Traceback line", alert["body"])
+    self.assertLess(len(alert["body"]), 800)
+    tail: list[str] = alert["context"]["stderr_tail"]
+    self.assertEqual(len(tail), 20)
+    self.assertEqual(tail[-1], "token=***")
+    self.assertIn("omqueue output read art-1", alert["body"])
+    self.assertLess(len(json.dumps(alert["context"])), 16 * 1024)
