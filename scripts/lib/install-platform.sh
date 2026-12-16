@@ -121,15 +121,33 @@ configure_install_compilers() {
 }
 
 install_platform_packages() {
-  local platform=$1 platforms provider package _option manager
+  local platform=$1 platforms provider package _option manager tap
   manager=$(install_package_manager "$platform") || return $?
   local native_packages=() brew_packages=() pacman_options=(-S --needed)
-  local runtime_only=0
+  local runtime_only=0 taps=()
 
   case "$manager" in
     brew)
       install_homebrew
       brew update
+      # A first tap can clone and still fail Homebrew's validation of a broken
+      # upstream cask; tapping the clone again succeeds. Tap before brew bundle,
+      # retrying once, so bundle finds the taps installed. Collect first: brew
+      # must not read the catalog from the loop's stdin.
+      while read -r platforms provider package _option || [[ -n "$platforms" ]]; do
+        [[ -n "$platforms" && "$platforms" != \#* && "$provider" == tap ]] || continue
+        case ",$platforms," in
+          *",$platform,"*) taps+=("$package") ;;
+        esac
+      done < "$REPO_DIR/config/packages.list"
+      if (( ${#taps[@]} )); then
+        for tap in "${taps[@]}"; do
+          brew tap "$tap" || {
+            loginfo "Retrying brew tap $tap once..."
+            brew tap "$tap"
+          } || return $?
+        done
+      fi
       brew bundle --file="$REPO_DIR/homebrew/Brewfile"
       return
       ;;

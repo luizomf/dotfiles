@@ -1071,9 +1071,80 @@ class InstallPlatformTests(unittest.TestCase):
             [
               "load-homebrew",
               "brew update",
+              "brew tap docker/tap",
               f"brew bundle --file={ROOT}/homebrew/Brewfile",
             ],
           )
+
+  def test_macos_retries_a_cloned_but_failed_first_tap_before_bundle(self):
+    # Fake brew, as Homebrew behaves when a tap clones but fails cask validation:
+    # the first tap fails, retapping the existing clone succeeds, and bundle
+    # fails on any tap it has to install itself. "never" fails every tap of
+    # broken/tap, as a failed clone does, and must stop before bundle.
+    for mode in ("cloned", "never"):
+      with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "config").mkdir()
+        shutil.copyfile(
+          ROOT / "config/install-platforms.list", root / "config/install-platforms.list"
+        )
+        (root / "config/packages.list").write_text(
+          "# tap\n"
+          "darwin tap broken/tap trusted\n"
+          "ubuntu tap linux/only\n"
+          "darwin brew bat\n"
+          "darwin tap good/tap"
+        )
+        result = self.shell(
+          """
+          set -Eeuo pipefail
+          REPO_DIR=$2
+          mode=$3
+          loginfo() { printf 'INFO %s\\n' "$*"; }
+          install_homebrew() { :; }
+          brew() {
+            printf 'brew %s\\n' "$*"
+            case "$1" in
+              tap)
+                local marker="$REPO_DIR/tapped-${2//\\//-}"
+                [[ ! -e "$marker" ]] || return 0
+                if [[ "$2" == broken/tap ]]; then
+                  [[ "$mode" == cloned ]] && : > "$marker"
+                  printf 'Tapping %s has failed!\\n' "$2" >&2
+                  return 1
+                fi
+                : > "$marker"
+                ;;
+              bundle)
+                [[ -e "$REPO_DIR/tapped-broken-tap" && -e "$REPO_DIR/tapped-good-tap" ]]
+                ;;
+            esac
+          }
+          install_platform_packages darwin
+          """,
+          tmp,
+          mode,
+        )
+        retry = [
+          "brew tap broken/tap",
+          "INFO Retrying brew tap broken/tap once...",
+          "brew tap broken/tap",
+        ]
+        if mode == "cloned":
+          self.assertEqual(result.returncode, 0, result.stderr)
+          self.assertEqual(
+            result.stdout.splitlines(),
+            [
+              "brew update",
+              *retry,
+              "brew tap good/tap",
+              f"brew bundle --file={tmp}/homebrew/Brewfile",
+            ],
+          )
+        else:
+          self.assertEqual(result.returncode, 1, result.stderr)
+          self.assertEqual(result.stdout.splitlines(), ["brew update", *retry])
+          self.assertIn("Tapping broken/tap has failed!", result.stderr)
 
   @unittest.skipUnless(shutil.which("ruby"), "Ruby is required for the Brewfile DSL")
   def test_brewfile_reads_only_macos_entries_from_the_shared_catalog(self):
