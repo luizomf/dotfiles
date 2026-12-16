@@ -94,3 +94,11 @@ class AlertTests(unittest.TestCase):
     self.assertEqual(tail[-1], "token=***")
     self.assertIn("omqueue output read art-1", alert["body"])
     self.assertLess(len(json.dumps(alert["context"])), 16 * 1024)
+
+  def test_non_ascii_stderr_fits_the_inbox_context_in_bytes(self):
+    lines = [f"{i:02d} " + "日本語" * 130 for i in range(25)]
+    alert = self.alert("\n".join(lines))
+    tail: list[str] = alert["context"]["stderr_tail"]
+    self.assertTrue(tail[-1].startswith("24 "))
+    size = len(json.dumps(alert["context"], ensure_ascii=False).encode())
+    self.assertLess(size, 16 * 1024)

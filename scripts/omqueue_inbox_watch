@@ -63,6 +63,7 @@ MAX_BACKLOG_LABELS = 30
 MAX_DEDUPE_NAME = 150
 STDERR_LINES = 20
 MAX_LINE = 400
+TAIL_BUDGET = 12000  # UTF-8 bytes; the inbox takes 16 KiB of context in all
 OMQUEUE_TIMEOUT = 30
 POST_TIMEOUT = 5
 POST_DEADLINE = 10  # The whole post; the socket timeout bounds each read only.
@@ -178,6 +179,8 @@ def stderr_tail(output: Json) -> list[str]:
   lines = [
     mask_secrets(one_cut(line, MAX_LINE)) for line in text.splitlines()[-STDERR_LINES:]
   ]
+  while lines and len(json.dumps(lines, ensure_ascii=False).encode()) > TAIL_BUDGET:
+    lines = lines[1:]  # the newest lines matter most
   return lines or ["(stderr vazio)"]
 
 
