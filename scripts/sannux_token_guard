@@ -37,9 +37,10 @@ import stat
 import sys
 from pathlib import Path
 
+# secret-proxy's placeholders are letters and digits after the mark; '-' or
+# '_' would let the exemption swallow a real token glued on behind it.
 PLACEHOLDER = re.compile(
-  rb"sk-ant-proxymanaged[A-Za-z0-9_-]*"
-  rb"|(?:gh[pousr]_|github_pat_)proxymanaged[A-Za-z0-9_]*"
+  rb"sk-ant-proxymanaged[A-Za-z0-9]*|(?:gh[pousr]_|github_pat_)proxymanaged[A-Za-z0-9]*"
 )
 TOKEN = re.compile(rb"sk-ant-[A-Za-z0-9_-]+")
 MIN_TOKEN = 24  # shorter sk-ant- strings are examples and docs

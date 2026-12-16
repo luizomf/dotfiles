@@ -122,11 +122,19 @@ class SannuxTokenGuardTests(unittest.TestCase):
     )
     result = self.guard()
     self.assertEqual(result.returncode, 0, result.stderr)
-    # A real token beside a placeholder on the same line still counts.
-    hosts.write_text(f"{GH_PLACEHOLDER} {GH_REAL}\n")
+    # A real token beside or glued onto a placeholder still counts.
+    for line in (f"{GH_PLACEHOLDER} {GH_REAL}", f"{GH_PLACEHOLDER}_{GH_REAL}"):
+      with self.subTest(line=line[:44]):
+        hosts.write_text(f"{line}\n")
+        result = self.guard()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{hosts}:1: GitHub token", result.stderr)
+
+  def test_claude_token_glued_onto_a_placeholder_fails(self):
+    (self.template / ".env").write_text(f"T=sk-ant-proxymanagedX-{REAL}\n")
     result = self.guard()
     self.assertEqual(result.returncode, 1)
-    self.assertIn(f"{hosts}:1: GitHub token", result.stderr)
+    self.assertIn(f"{self.template / '.env'}:1: Claude token", result.stderr)
 
   def test_git_objects_are_not_scanned(self):
     git = self.projects / "sannux/.git"
