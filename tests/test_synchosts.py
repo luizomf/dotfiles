@@ -906,6 +906,22 @@ class SyncHostsTests(unittest.TestCase):
       "m4128",
     )
 
+  def test_peer_with_a_github_token_in_an_agent_home_keeps_agent_homes(self):
+    # Synthetic token-shaped value, never a real credential.
+    real = "gho_" + "Qw7E" * 9
+    hosts = "sannux-data/agent-homes/pi/.config/gh/hosts.yml"
+    path = self.root / "homes/m4128" / hosts
+    path.parent.mkdir(parents=True)
+    path.write_text(f"github.com:\n    oauth_token: {real}\n")
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn("Failed: sannux_token_guard on m4128 (exit 1)", result.stderr)
+    self.assertIn("pi/.config/gh/hosts.yml:2: GitHub token", result.stderr)
+    self.assertNotIn(real, result.stdout + result.stderr)
+    self.assertIn("BLOCKED: Sannux files from m4128", result.stdout)
+    for host in ("m132", "fedoraair"):
+      self.assertFalse((self.root / "homes" / host / hosts).exists())
+
   def test_clean_fleet_syncs_sannux_without_guard_failures(self):
     self.write_env("fedoraair", self.PLACEHOLDER_LINE, 2_000_000)
     result = self.run_sync()

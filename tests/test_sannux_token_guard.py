@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Otávio Miranda
-"""sannux_token_guard flags real Claude credentials in synced Sannux files."""
+"""sannux_token_guard flags real Claude and GitHub tokens in synced Sannux files."""
 
 from __future__ import annotations
 
@@ -16,6 +16,9 @@ GUARD = REPOSITORY / "scripts" / "sannux_token_guard"
 # Synthetic, token-shaped values: never a real credential.
 REAL = "sk-ant-oat01-" + "A1b2C3d4E5f6G7h8" * 5
 PLACEHOLDER = "sk-ant-proxymanaged-" + "x9" * 30
+GH_REAL = "gho_" + "Zy9X" * 9
+GH_PAT = "github_pat_" + "11AbC_dE2f" * 8
+GH_PLACEHOLDER = "gho_proxymanagedSANNUXGHTOKEN00000000000"
 
 
 class SannuxTokenGuardTests(unittest.TestCase):
@@ -91,6 +94,39 @@ class SannuxTokenGuardTests(unittest.TestCase):
         self.assertIn(f"{path}:1:", result.stderr)
         self.assertNotIn(REAL, result.stderr + result.stdout)
         path.unlink()
+
+  def test_github_token_in_any_agent_home_or_run_copy_fails(self):
+    homes = self.root / "sannux-data/agent-homes"
+    for path, token in (
+      (homes / "pi/.config/gh/hosts.yml", GH_REAL),
+      (homes / "claude-code/.config/gh/hosts.yml", GH_REAL),
+      (homes / "pi.ephemeral-runs/run.ABC/.config/gh/hosts.yml", GH_REAL),
+      (homes / "agy/notes.md", GH_PAT),
+      (self.template / ".env", GH_PAT),
+    ):
+      with self.subTest(path=str(path.relative_to(self.root))):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"github.com:\n    oauth_token: {token}\n")
+        result = self.guard()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{path}:2: GitHub token", result.stderr)
+        self.assertNotIn(token, result.stderr + result.stdout)
+        path.unlink()
+
+  def test_github_placeholder_and_short_examples_pass(self):
+    hosts = self.root / "sannux-data/agent-homes/pi/.config/gh/hosts.yml"
+    hosts.parent.mkdir(parents=True)
+    hosts.write_text(
+      f"github.com:\n    oauth_token: {GH_PLACEHOLDER}\n"
+      "# e.g. ghp_xxxxxxxx or github_pat_11ABC\n"
+    )
+    result = self.guard()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    # A real token beside a placeholder on the same line still counts.
+    hosts.write_text(f"{GH_PLACEHOLDER} {GH_REAL}\n")
+    result = self.guard()
+    self.assertEqual(result.returncode, 1)
+    self.assertIn(f"{hosts}:1: GitHub token", result.stderr)
 
   def test_git_objects_are_not_scanned(self):
     git = self.projects / "sannux/.git"

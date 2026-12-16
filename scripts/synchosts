@@ -288,7 +288,7 @@ sannux_excludes() {
   if [[ "$directory" == "$projects_directory" ]]; then
     print -r -- --exclude=/sannux/
   elif [[ "$directory" == 'sannux-data/' ]]; then
-    print -r -- --exclude=/agent-homes/claude-code/
+    print -r -- --exclude=/agent-homes/
   fi
 }
 
@@ -369,10 +369,10 @@ sync_auth_home() {
 # Keep a global barrier: projects and skills can depend on one another. The
 # caller-only tmux export below is independent of this collection.
 #
-# A real Claude token in a synced Sannux file would spread to every peer and
-# its backups, and a peer's copy would land here first. So each peer runs the
-# guard before anything is pulled from it; a finding there (or no answer)
-# leaves its sannux/ checkout and claude-code agent home where they are, and
+# A real Claude or GitHub token in a synced Sannux file would spread to every
+# peer and its backups, and a peer's copy would land here first. So each peer
+# runs the guard before anything is pulled from it; a finding there (or no
+# answer) leaves its sannux/ checkout and agent-homes/ where they are, and
 # the rest still syncs. After a deliberate rollback (infra
 # fedoraair/claude-token) sync with SANNUX_TOKEN_GUARD=allow.
 for host in "${main_peers[@]}"; do
@@ -384,7 +384,7 @@ for host in "${main_peers[@]}"; do
   fi
   sannux_held_peers+=("$host")
   report_failure "sannux_token_guard on $host" "$guard_status"
-  blocked+=("Sannux files from $host (sannux/, agent-homes/claude-code/): plaintext Claude credential or unchecked there")
+  blocked+=("Sannux files from $host (sannux/, agent-homes/): plaintext Claude or GitHub credential or unchecked there")
 done
 collection_failed=0
 for directory in "${data_directories[@]}"; do
@@ -403,7 +403,7 @@ if (( ! collection_failed )) &&
   ! PROJECTS_DIR="$HOME/$projects_directory" "$script_dir/sannux_token_guard"; then
   sannux_held_local=1
   report_failure 'sannux_token_guard' 1
-  blocked+=('Sannux files to all peers (sannux/, agent-homes/claude-code/): plaintext Claude credential here')
+  blocked+=('Sannux files to all peers (sannux/, agent-homes/): plaintext Claude or GitHub credential here')
 fi
 if (( collection_failed )); then
   blocked+=('data publication to all peers: collection incomplete; local data may be partial')

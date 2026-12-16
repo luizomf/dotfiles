@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Otávio Miranda
 """sannux_token_guard — fail when a synced Sannux file holds a real Claude
-credential. Host sync copies these files to every machine (and their
-backups), so a token there spreads. The real token belongs in secret-proxy's
-store; the template's .env holds only its placeholder (sk-ant-proxymanaged…).
+or GitHub credential. Host sync copies these files to every machine (and
+their backups), so a token there spreads. The real tokens belong in
+secret-proxy's store; the files hold only placeholders: the template's .env
+sk-ant-proxymanaged…, the agent homes' gh hosts.yml gho_proxymanaged….
 
   sannux_token_guard [--warn]
 
 Checks, never printing a value (only FILE:LINE):
   - every regular file under $PROJECTS_DIR/sannux (but .git) and
-    ~/sannux-data/agent-homes/claude-code: a line with an sk-ant- token that
-    isn't a placeholder, commented out or not, NUL bytes and all;
+    ~/sannux-data/agent-homes (every agent home and run copy): a line with
+    an sk-ant- token or a GitHub token (gh?_…, github_pat_…) that isn't a
+    placeholder, commented out or not, NUL bytes and all;
   - .claude/.credentials.json in that agent home: not empty (the container's
     own OAuth login; its runs use the env token);
   - a file or folder it can't read: it can't vouch for what it didn't read,
@@ -20,7 +22,7 @@ Exit 1 on a finding; --warn reports and exits 0. SANNUX_TOKEN_GUARD=allow
 turns findings into warnings for a deliberate rollback that puts a real
 token back on purpose. synchosts runs this on each peer before pulling from
 it and locally before publishing, and holds back only the Sannux paths
-(sannux/ and that agent home) when it fails.
+(sannux/ and agent-homes/) when it fails.
 """
 
 # Python, not awk over find: BSD awk stops a line at a NUL byte (a token after
@@ -35,9 +37,15 @@ import stat
 import sys
 from pathlib import Path
 
-PLACEHOLDER = re.compile(rb"sk-ant-proxymanaged[A-Za-z0-9_-]*")
+PLACEHOLDER = re.compile(
+  rb"sk-ant-proxymanaged[A-Za-z0-9_-]*"
+  rb"|(?:gh[pousr]_|github_pat_)proxymanaged[A-Za-z0-9_]*"
+)
 TOKEN = re.compile(rb"sk-ant-[A-Za-z0-9_-]+")
 MIN_TOKEN = 24  # shorter sk-ant- strings are examples and docs
+# Classic GitHub tokens carry 36 characters after the tag, fine-grained ones
+# 82; shorter strings are examples (ghp_xxxx).
+GITHUB = re.compile(rb"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}")
 USAGE = "Usage: sannux_token_guard [--warn]"
 
 
@@ -48,11 +56,16 @@ def scan_file(path: Path, findings: list[str]) -> None:
     with path.open("rb") as handle:
       for number, raw in enumerate(handle, 1):
         line = PLACEHOLDER.sub(b"", raw)
+        kinds: list[str] = []
         if any(len(m.group()) >= MIN_TOKEN for m in TOKEN.finditer(line)):
-          findings.append(
-            f"{path}:{number}: Claude token (store it with secret-proxy; "
-            "keep the placeholder here)"
-          )
+          kinds.append("Claude")
+        if GITHUB.search(line):
+          kinds.append("GitHub")
+        findings.extend(
+          f"{path}:{number}: {kind} token (store it with secret-proxy; "
+          "keep the placeholder here)"
+          for kind in kinds
+        )
   except FileNotFoundError:
     return  # gone since the listing (a live agent home): nothing to spread
   except OSError as error:
@@ -116,11 +129,11 @@ def main(argv: list[str]) -> int:
   if not projects:
     print("sannux_token_guard: Set PROJECTS_DIR", file=sys.stderr)
     return 2
-  home = Path.home() / "sannux-data/agent-homes/claude-code"
+  homes = Path.home() / "sannux-data/agent-homes"
   findings: list[str] = []
-  for root in (Path(projects) / "sannux", home):
+  for root in (Path(projects) / "sannux", homes):
     scan_tree(root, findings)
-  check_login(home / ".claude/.credentials.json", findings)
+  check_login(homes / "claude-code/.claude/.credentials.json", findings)
   warn_only = bool(argv) or os.environ.get("SANNUX_TOKEN_GUARD") == "allow"
   return report(findings, warn_only=warn_only)
 
