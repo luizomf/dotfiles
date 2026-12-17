@@ -7,10 +7,11 @@
 #   sudo_for --revoke remove it now
 #
 # The grant is its own drop-in file, so other sudoers files stay untouched.
-# It is validated with visudo before going live. A background root timer
-# removes it; each grant carries a token, so an older timer never cuts a
-# newer grant short. If the machine reboots before expiry the timer is lost
-# and the grant stays: run `sudo_for --revoke`.
+# It is validated with visudo before going live. The rule carries sudo's own
+# NOTAFTER (UTC), so it stops working at expiry even if a reboot kills the
+# timer. A background root timer then removes the file; each grant carries a
+# token, so an older timer never cuts a newer grant short. A file the timer
+# missed is inert, and `sudo_for --status` says so.
 
 set -euo pipefail
 
@@ -26,10 +27,24 @@ usage() {
 
 case "${1:-}" in
   --status)
-    if line="$(sudo cat "$file" 2>/dev/null | grep '^# expires ')"; then
-      printf 'Temporary grant for %s %s\n' "$user" "${line#\# }"
-    else
+    grant="$(sudo cat "$file" 2>/dev/null)" || grant=
+    line="$(printf '%s\n' "$grant" | grep '^# expires ')" || {
       printf 'No temporary grant.\n'
+      exit 0
+    }
+    when="${line#\# expires }"
+    when="${when% token *}"
+    if [[ "$grant" =~ NOTAFTER=([0-9]{14}Z) ]]; then
+      # Same fixed-width UTC form on both sides: a string compare orders them.
+      if [[ "$(date -u '+%Y%m%d%H%M%SZ')" > "${BASH_REMATCH[1]}" ]]; then
+        printf 'Expired grant for %s (expired %s): sudo no longer honors it. Remove the file: sudo_for --revoke\n' \
+          "$user" "$when"
+      else
+        printf 'Temporary grant for %s expires %s\n' "$user" "$when"
+      fi
+    else
+      printf 'Temporary grant for %s expires %s, but sudo does not enforce it (no NOTAFTER): only its timer ends it, and a reboot loses the timer. Revoke it: sudo_for --revoke\n' \
+        "$user" "$when"
     fi
     exit 0
     ;;
@@ -49,13 +64,17 @@ case "${BASH_REMATCH[2]}" in
   *) seconds="$amount" ;;
 esac
 
-token="$(date +%s)-$$-$RANDOM"
-expires="$(date -r $(($(date +%s) + seconds)) '+%F %T' 2>/dev/null ||
-  date -d "@$(($(date +%s) + seconds))" '+%F %T')"
+now="$(date +%s)"
+token="$now-$$-$RANDOM"
+end=$((now + seconds))
+expires="$(date -r "$end" '+%F %T' 2>/dev/null || date -d "@$end" '+%F %T')"
+# sudoers Generalized Time, in UTC whatever the local timezone.
+notafter="$(date -u -r "$end" '+%Y%m%d%H%M%SZ' 2>/dev/null ||
+  date -u -d "@$end" '+%Y%m%d%H%M%SZ')"
 tmp="$file.tmp-$token"
 
-printf '# expires %s token %s\n%s ALL=(ALL) NOPASSWD: ALL\n' \
-  "$expires" "$token" "$user" | sudo tee "$tmp" >/dev/null
+printf '# expires %s token %s\n%s ALL=(ALL) NOTAFTER=%s NOPASSWD: ALL\n' \
+  "$expires" "$token" "$user" "$notafter" | sudo tee "$tmp" >/dev/null
 if ! sudo visudo -cf "$tmp" >/dev/null; then
   sudo rm -f -- "$tmp"
   printf 'sudo_for: validation failed; nothing installed.\n' >&2

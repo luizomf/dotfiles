@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Otávio Miranda
 
+import calendar
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -59,7 +62,8 @@ class SudoForTests(unittest.TestCase):
   def test_grants_then_expires_without_touching_own_file(self):
     result = self.run_script("1s")
     self.assertEqual(result.returncode, 0, result.stderr)
-    self.assertIn(f"{USER} ALL=(ALL) NOPASSWD: ALL", self.grant.read_text())
+    rule = rf"\n{USER} ALL=\(ALL\) NOTAFTER=\d{{14}}Z NOPASSWD: ALL\n"
+    self.assertRegex(self.grant.read_text(), rule)
     self.assertTrue(self.wait_gone(self.grant, 5))
     self.assertEqual(
       self.own.read_text(), f"{USER} ALL=(ALL) NOPASSWD: /usr/bin/true\n"
@@ -90,10 +94,49 @@ class SudoForTests(unittest.TestCase):
       self.assertNotEqual(result.returncode, 0, bad)
     self.assertFalse(self.grant.exists())
 
+  def test_grant_carries_notafter_in_utc(self):
+    # sudo itself ends the grant at expiry, so a reboot that kills the
+    # timer can't leave it in place (dotfiles#37).
+    start = time.time()
+    self.assertEqual(self.run_script("1h", TZ="America/Sao_Paulo").returncode, 0)
+    stamp = re.search(r"NOTAFTER=(\d{14})Z", self.grant.read_text())
+    if stamp is None:
+      self.fail(f"no NOTAFTER in {self.grant.read_text()!r}")
+    end = calendar.timegm(time.strptime(stamp.group(1), "%Y%m%d%H%M%S"))
+    self.assertLessEqual(abs(end - (start + 3600)), 5)
+    self.run_script("--revoke")
+
+  @unittest.skipUnless(shutil.which("visudo"), "no visudo")
+  def test_real_visudo_accepts_the_grant(self):
+    visudo = shutil.which("visudo")
+    real = Path(self.tmp.name) / "bin" / "visudo"
+    real.write_text(f'#!/bin/sh\nexec {visudo} "$@"\n')
+    self.assertEqual(self.run_script("1m").returncode, 0)
+    self.assertTrue(self.grant.exists())
+    self.run_script("--revoke")
+
+  def write_grant(self, notafter: str = "") -> None:
+    rule = f"NOTAFTER={notafter} NOPASSWD: ALL" if notafter else "NOPASSWD: ALL"
+    self.grant.write_text(
+      f"# expires 2026-01-01 10:00:00 token 1-2-3\n{USER} ALL=(ALL) {rule}\n"
+    )
+
+  def test_status_says_expired(self):
+    self.write_grant("20260101130000Z")
+    out = self.run_script("--status").stdout
+    self.assertIn("Expired grant", out)
+    self.assertIn("2026-01-01 10:00:00", out)
+
+  def test_status_flags_grant_without_notafter(self):
+    self.write_grant()
+    self.assertIn("does not enforce", self.run_script("--status").stdout)
+
   def test_status_reports_grant(self):
     self.assertEqual(self.run_script("--status").stdout.strip(), "No temporary grant.")
     self.run_script("1m")
-    self.assertIn("expires", self.run_script("--status").stdout)
+    out = self.run_script("--status").stdout
+    self.assertIn("Temporary grant", out)
+    self.assertNotIn("does not enforce", out)
     self.run_script("--revoke")
 
 
