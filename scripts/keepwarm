@@ -210,6 +210,9 @@ ping_agents() {
           claude -p --model "${KEEPWARM_CLAUDE_MODEL:-haiku}" --no-session-persistence \
           "$PING_PROMPT"
       else
+        # No stored login on the Linux host: its ~/.env exports a
+        # secret-proxy placeholder token, so this ping proves that token and
+        # the proxy path (nothing to refresh there).
         run_ping "$host/claude-host" remote_command "$host" \
           claude -p --model "${KEEPWARM_CLAUDE_MODEL:-haiku}" --no-session-persistence
       fi

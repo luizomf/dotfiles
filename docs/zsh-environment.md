@@ -36,7 +36,8 @@ changes it again.
   executable PATH.
 - **`~/.env/.env.*`**: private service configuration, sourced by the interactive
   loader in `config/use_this_to_load` (a single legacy `~/.env` file also
-  works). Do not move these files or their Keychain lookups into `.zshenv`.
+  works). Do not move these files or their Keychain lookups into `.zshenv`. Only
+  `.env.NAME` loads: a backup there (`.env.x.bak`, `.env.x~`) is skipped.
 
 The Docker Desktop block in `.zprofile` stays; the shared PATH is applied after
 it. None of this reaches GUI applications, services, or containers, and running

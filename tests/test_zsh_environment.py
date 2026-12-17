@@ -193,6 +193,34 @@ class ZshEnvironmentTests(unittest.TestCase):
     )
     self.assertEqual(result.stdout.strip(), "1:unset")
 
+  def test_env_loader_skips_backups(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      home = Path(temporary)
+      config = home / "dotfiles/zsh/config"
+      config.mkdir(parents=True)
+      for name in ("config", "functions", "exports", "aliases", "keybinds"):
+        (config / name).write_text("")
+      env = home / ".env"
+      env.mkdir()
+      (env / ".env.proxy").write_text("LOADED=new\n")
+      (env / ".env.r2").write_text("ALSO=yes\n")
+      for backup in (".env.proxy.bak-20261217", ".env.proxy.old", ".env.proxy~"):
+        (env / backup).write_text("LOADED=backup\n")
+      result = subprocess.run(  # noqa: S603
+        [
+          str(ZSH),
+          "-df",
+          "-c",
+          f'source "{REPO}/zsh/config/use_this_to_load"; print -r -- "$LOADED$ALSO"',
+        ],
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin", "TERM": "dumb"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+      )
+      self.assertEqual(result.returncode, 0, result.stderr)
+      self.assertEqual(result.stdout, b"newyes\n")
+
   def test_startup_title_requires_interactive_terminal_input_and_output(self):
     for interactive, input_tty, output_tty in (
       (True, False, False),
