@@ -1,0 +1,13 @@
+# Zsh history entries to forget, one pattern per line.
+#
+# Each pattern is a plain substring (no regex, no glob), matched byte for byte
+# against the whole entry, so a multi-line command is dropped whole. Blank
+# lines and lines starting with "#" are ignored.
+# zsh_history_sync.py applies this list after merging every host and before
+# writing locally or sending anywhere; zsh/config/config also feeds it to
+# HISTORY_IGNORE so new matching commands are not recorded.
+#
+# Put NAMES here (variable names, tool names), never secret values: this file
+# is committed and shared with every host.
+NAS_SMB_PASSWORD=
+UPSTREAM_DEPLOY_TOKEN=

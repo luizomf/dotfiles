@@ -50,6 +50,17 @@ shells keep their environment until reopened.
 own retention afterward, so keep the limits the same on every synced machine: a
 shell with a lower limit trims the merged history.
 
+## Forgetting history entries
+
+An entry deleted by hand comes back from any host that still has it, or from a
+shell that rewrites its in-memory history. To remove one for good, add a plain
+substring (a name, never a secret value) to `scripts/zsh_history_forget`, one
+per line. `scripts/zsh_history_sync.py` drops every whole entry (multi-line
+included) containing one, from the local file and from every host's history,
+before writing locally and before `synchosts` pushes the result.
+`zsh/config/config` turns the same list into `HISTORY_IGNORE`, so new matching
+commands are not recorded. Run `synchosts` once to clean every host.
+
 ## Terminal-only startup
 
 The interactive loader requests a window title through `scripts/title`, and

@@ -46,7 +46,7 @@ not write its old state back, and keep backups for recovery.
 | `~/.ollama/service/`            | Whole directory                                                                                                                              |
 | `~/.config/omxterm/`            | Whole directory                                                                                                                              |
 | `~/.local/share/tmux/lazy/`     | Only the caller's exported `state.json`                                                                                                      |
-| `~/.zsh_history`                | Merged from the main fleet, then sent to every destination                                                                                   |
+| `~/.zsh_history`                | Merged from the main fleet minus `scripts/zsh_history_forget` matches, then sent to every destination                                        |
 
 Shared exclusions apply everywhere. The Sannux tree includes its nested agent
 homes, so private SSH, browser, and config files stored there travel too.

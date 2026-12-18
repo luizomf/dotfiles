@@ -4,6 +4,18 @@
 SAVEHIST=1000000                 # Save history
 HISTSIZE=1000000                 # History size
 
+# Never record commands matching scripts/zsh_history_forget (the same list the
+# history sync applies). Substrings become *pattern* globs; names only.
+_forget_file="${HOME}/dotfiles/scripts/zsh_history_forget"
+if [[ -r "$_forget_file" ]]; then
+  _forget=(${(f)"$(<"$_forget_file")"})
+  _forget=(${_forget:#(\#*|[[:space:]]#)})
+  _forget=(${(b)_forget})
+  (( ${#_forget} )) && HISTORY_IGNORE="*(${(j:|:)_forget})*"
+  unset _forget
+fi
+unset _forget_file
+
 setopt BANG_HIST                 # Treat the '!' character specially during expansion.
 setopt EXTENDED_HISTORY          # Write the history file in the ":start:elapsed;command" format.
 setopt APPEND_HISTORY            # Append to the history.

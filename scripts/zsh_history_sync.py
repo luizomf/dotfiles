@@ -4,7 +4,8 @@
 
 Hosts that are offline are skipped, never fatal: their entries simply arrive on
 a later run. The local history is always part of the merge, so the result is a
-superset of what is already on disk.
+superset of what is already on disk, minus the entries matching the forget list
+(`zsh_history_forget`, next to this script), which never survive a sync.
 """
 
 import argparse
@@ -31,6 +32,8 @@ HOST_RUNNER = Path(__file__).resolve().with_name("run_all_hosts")
 REMOTE_HISTORY_PATH = "~/.zsh_history"
 HOST_LIST_TIMEOUT = 5
 SSH_READ_TIMEOUT = 120
+
+FORGET_LIST = Path(__file__).resolve().with_name("zsh_history_forget")
 
 ENTRY_START = b": "
 META_SPLITTER = b":"
@@ -106,6 +109,24 @@ def history_to_entries(raw_bytes: bytes) -> set[ZshHistoryEntry]:
       entries.add(entry)
 
   return entries
+
+
+def load_forget_patterns(path: Path = FORGET_LIST) -> list[bytes]:
+  """Read the plain-substring patterns; a missing file forgets nothing."""
+  try:
+    lines = path.read_bytes().splitlines()
+  except FileNotFoundError:
+    return []
+  return [line.strip() for line in lines if line.strip() and not line.startswith(b"#")]
+
+
+def drop_forgotten(
+  entries: set[ZshHistoryEntry], patterns: Sequence[bytes]
+) -> set[ZshHistoryEntry]:
+  """Drop whole entries (continuation lines included) containing a pattern."""
+  if not patterns:
+    return entries
+  return {e for e in entries if not any(p in e.raw for p in patterns)}
 
 
 def sort_entries(entries: set[ZshHistoryEntry]) -> Sequence[ZshHistoryEntry]:
@@ -238,10 +259,14 @@ def merge_and_overwrite_histories(
     print(f"ABORT: {curr_history_path} does not exist")
     return 1
 
-  local_entries = history_to_entries(curr_history_path.read_bytes())
-  print(f"  local: {len(local_entries)} entries")
+  patterns = load_forget_patterns()
+  disk_entries = history_to_entries(curr_history_path.read_bytes())
+  local_entries = drop_forgotten(disk_entries, patterns)
+  forgotten = len(disk_entries) - len(local_entries)
+  print(f"  local: {len(disk_entries)} entries, {forgotten} forgotten")
 
-  all_entries = collect_entries(local_entries, hosts)
+  # Remote entries are filtered too, so a forgotten one never comes back.
+  all_entries = drop_forgotten(collect_entries(local_entries, hosts), patterns)
 
   if len(all_entries) < len(local_entries):
     # The merge is a superset of the local history by construction, so this
@@ -249,7 +274,7 @@ def merge_and_overwrite_histories(
     print("ABORT: merged history is smaller than the local one, nothing written")
     return 1
 
-  if all_entries == local_entries:
+  if all_entries == disk_entries:
     print("Nothing new, local history left untouched")
     return 0
 
@@ -260,7 +285,7 @@ def merge_and_overwrite_histories(
   backup_path = backup_history(curr_history_path)
   write_history(curr_history_path, sort_entries(all_entries))
   print(f"Backup: {backup_path}")
-  print(f"Merged: {len(all_entries)} entries (+{len(all_entries - local_entries)})")
+  print(f"Merged: {len(all_entries)} entries (+{len(all_entries - disk_entries)})")
 
   return 0
 

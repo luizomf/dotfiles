@@ -658,6 +658,29 @@ class SyncHostsTests(unittest.TestCase):
         ]
         self.assertCountEqual(history_reads, [h for h in main_hosts if h != caller])
 
+  def test_forgotten_history_entries_never_survive_a_sync(self):
+    forget = self.root / "checkout" / "scripts" / "zsh_history_forget"
+    forget.write_text("# names only\n\nFORGET_ME=\n")
+    keep = ": 100:0;echo keep\n: 400:0;echo also keep\\\nsecond line\n"
+    multi = ": 200:0;echo one\\\nexport FORGET_ME=x\\\necho three\n"
+    single = ": 300:0;FORGET_ME=y run\n"
+    contents = {
+      "m132": keep.split("\n", 1)[0] + "\n" + single,
+      "m4128": multi + keep,
+      "fedoraair": single + multi,
+      "extra": multi,
+    }
+    for host, content in contents.items():
+      (self.root / "homes" / host / ".zsh_history").write_text(content)
+    result = self.run_sync("--additional-hosts", "extra")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    expected = keep
+    # Main hosts clean their own file when they run the sync; the caller's
+    # merge and what it pushes to additional hosts must be clean.
+    for host in ("m132", "extra"):
+      history = (self.root / "homes" / host / ".zsh_history").read_text()
+      self.assertEqual(history, expected, host)
+
   def test_additional_destination_is_corrected_even_with_identical_size_and_mtime(self):
     for host in ("m132", "m4128", "fedoraair", "extra"):
       path = self.root / "homes" / host / ".pi/agent/settings.json"
