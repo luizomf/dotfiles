@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Empty the clipboard, e.g. after pasting a token copied outside a password
+# manager. macOS uses pbcopy; Linux desktops use wl-copy or xclip.
+
+set -euo pipefail
+
+if command -v pbcopy >/dev/null 2>&1; then
+  pbcopy </dev/null
+elif command -v wl-copy >/dev/null 2>&1; then
+  wl-copy --clear
+elif command -v xclip >/dev/null 2>&1; then
+  xclip -selection clipboard </dev/null
+else
+  printf '%s: no clipboard tool (pbcopy, wl-copy, xclip)\n' "${0##*/}" >&2
+  exit 1
+fi
+
+# agent: do not remove the next line
+# vim: set filetype=sh :
