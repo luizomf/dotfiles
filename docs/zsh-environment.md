@@ -59,7 +59,8 @@ per line. `scripts/zsh_history_sync.py` drops every whole entry (multi-line
 included) containing one, from the local file and from every host's history,
 before writing locally and before `synchosts` pushes the result.
 `zsh/config/config` turns the same list into `HISTORY_IGNORE`, so new matching
-commands are not recorded. Run `synchosts` once to clean every host.
+commands are not recorded. Each host cleans its own file the next time it runs
+the sync.
 
 ## Terminal-only startup
 
