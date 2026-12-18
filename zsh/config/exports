@@ -128,6 +128,10 @@ if [[ "$OSTYPE" == linux* ]] && {
   PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 fi
 
+# secret-proxy: `just check` fails instead of skipping when the private
+# leak deny list (.leak-denylist, outside git) is missing.
+export LEAK_REQUIRE=1
+
 # Restore shared user-path and nvm priority after toolchain initialization.
 source "$HOME/dotfiles/zsh/config/path" --refresh
 
