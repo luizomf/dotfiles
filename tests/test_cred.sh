@@ -89,25 +89,12 @@ if [[ "$(uname -s)" == Darwin ]]; then
   # its plain name is unknown to security, and no item with that name exists.
   /usr/bin/security find-generic-password -a "$USER" -s "$NAME" >/dev/null 2>&1 && fail "an item under the plain name exists"
   /usr/bin/security find-generic-password -a "$USER" -s "cred:$NAME" >/dev/null 2>&1 || fail "the item should be service cred:$NAME"
-  # Until a Mac is migrated, run falls back to an old item security made.
+  # No fallback: an item security made is not read; run says to cred set it.
   /usr/bin/security add-generic-password -a "$USER" -s "$NAME-old" -w "$CANARY-old" >/dev/null 2>&1 || fail "make an old item"
-  [[ "$("$CRED" run "SMOKE_V=$NAME-old,SMOKE_W=$NAME" -- sh -c 'printf %s "$SMOKE_V$SMOKE_W" | shasum -a 256 | cut -c1-64' 2>>"$LOG")" == "$(printf '%s' "$CANARY-old$CANARY" | sha)" ]] || fail "run should read an unmigrated old item next to a new one"
+  run_fails run "SMOKE_V=$NAME-old" -- true
+  msg=$("$CRED" run "SMOKE_V=$NAME-old" -- true 2>&1 || true)
+  [[ "$msg" == *"cred set $NAME-old"* ]] || fail "run should name the fix for a name only security holds"
   /usr/bin/security delete-generic-password -a "$USER" -s "$NAME-old" >/dev/null 2>&1
-  # migrate: an old item that security made is copied, then dropped.
-  /usr/bin/security add-generic-password -a "$USER" -s "$NAME-old" -w "$CANARY-old" >/dev/null 2>&1 || fail "make an old item"
-  run_ok migrate "$NAME-old"
-  [[ "$("$CRED" run "SMOKE_V=$NAME-old" -- sh -c 'printf %s "$SMOKE_V" | shasum -a 256 | cut -c1-64' 2>>"$LOG")" == "$(printf '%s' "$CANARY-old" | sha)" ]] || fail "migrate should copy the value"
-  /usr/bin/security find-generic-password -a "$USER" -s "$NAME-old" >/dev/null 2>&1 || fail "migrate should keep the old item"
-  run_fails migrate "$NAME-old" # already copied
-  run_ok migrate -drop "$NAME-old"
-  /usr/bin/security find-generic-password -a "$USER" -s "$NAME-old" >/dev/null 2>&1 && fail "migrate -drop should delete the old item"
-  run_ok rm "$NAME-old"
-  # ... under another account, and a value security shows as hex.
-  /usr/bin/security add-generic-password -a "smoke-acct" -s "$NAME-hex" -w $'not\001text' >/dev/null 2>&1 || fail "make a hex item"
-  run_ok migrate "$NAME-hex" smoke-acct
-  [[ "$("$CRED" run "SMOKE_V=$NAME-hex" -- sh -c 'printf %s "$SMOKE_V" | shasum -a 256 | cut -c1-64' 2>>"$LOG")" == "$(printf 'not\001text' | sha)" ]] || fail "migrate should copy a hex value as bytes"
-  run_ok migrate -drop "$NAME-hex" smoke-acct
-  run_ok rm "$NAME-hex"
 else
   # A long value is fine here.
   long=$(printf "$CANARY%.0s" $(seq 1 400)) # 14400 bytes

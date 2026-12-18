@@ -47,11 +47,6 @@ usage:
   cred list                  stored names, one per line
   cred rm NAME               delete NAME
   cred setup                 (macOS) build and sign the Keychain helper, once
-  cred migrate [-drop] NAME [ACCOUNT]
-                             (macOS) copy an old Keychain item NAME (account
-                             ACCOUNT, default $USER) that `security` made,
-                             and `security -w` prints, into cred's store;
-                             -drop deletes the old item once both match
   cred unit NAME...          (Linux) systemd unit lines that load NAME into a
                              user service: LoadCredentialEncrypted=NAME:FILE;
                              the service reads it from $CREDENTIALS_DIRECTORY/NAME
@@ -207,12 +202,9 @@ kc_list() {
 
 # kc_run COMMAND...: the helper reads every item and execs COMMAND with them
 # in its environment (cmd_run fills cred_run_specs, VAR=NAME, and
-# cred_run_names). Until each Mac has run `cred migrate`, a NAME the helper
-# doesn't have is read from the legacy item `security` made (text only), so a
-# synced cred keeps working on a Mac not migrated yet. Drop this fallback once
-# both Macs' legacy items are gone.
+# cred_run_names).
 kc_run() {
-  local i name spec st value
+  local i name spec st
   local -a new_specs=()
   for i in "${!cred_run_names[@]}"; do
     name=${cred_run_names[$i]}
@@ -224,110 +216,13 @@ kc_run() {
     fi
     case $st in
       0) new_specs+=("$spec") ;;
-      1)
-        st=0
-        value=$(legacy_text "$name") || st=$?
-        case $st in
-          0) ;;
-          1) die 1 "$name is not stored. Store it with: cred set $name (value on stdin or at the prompt)" ;;
-          4) die 1 "$name (an old Keychain item) holds bytes that aren't text; move it with: cred migrate $name" ;;
-          *) die 1 "$kc_locked_hint" ;;
-        esac
-        [[ -n "$value" ]] || die 1 "$name is empty; store it again with: cred set $name"
-        export "${spec%%=*}=$value"
-        ;;
+      1) die 1 "$name is not stored. Store it with: cred set $name (value on stdin or at the prompt)" ;;
       *) die 1 "$kc_locked_hint" ;;
     esac
   done
   umask "$caller_umask"
   ((${#new_specs[@]})) || exec "$@"
   exec "$kc_helper" run "${new_specs[@]}" -- "$@"
-}
-
-# The legacy store: items /usr/bin/security made (service NAME), which
-# `security -w` prints. Only cred migrate reads it.
-
-# legacy_meta NAME ACCOUNT: "hex" when security shows the value as hex,
-# "text" otherwise; 1 not stored, 3 store error.
-legacy_kind() {
-  local status=0 meta
-  meta=$(kc_security find-generic-password -a "$2" -s "$1" -g 2>&1 >/dev/null) || status=$?
-  case $status in
-    0) ;;
-    "$security_not_found") return 1 ;;
-    *) return 3 ;;
-  esac
-  if [[ "$meta" == *"password: 0x"* ]]; then echo hex; else echo text; fi
-}
-
-# legacy_bytes NAME ACCOUNT KIND: the legacy value's bytes on stdout, for a
-# pipe into the helper or a hash; never to a terminal.
-legacy_bytes() {
-  local value
-  value=$(kc_security find-generic-password -a "$2" -s "$1" -w 2>/dev/null) || return 3
-  if [[ "$3" == hex ]]; then
-    # -w may hand over the value or its hex; -g's hex is authoritative.
-    local meta hex
-    meta=$(kc_security find-generic-password -a "$2" -s "$1" -g 2>&1 >/dev/null) || return 3
-    hex=${meta#*password: 0x}
-    hex=${hex%% *}
-    hex=${hex%%$'\n'*}
-    printf '%s' "$hex" | /usr/bin/xxd -r -p
-  else
-    printf '%s' "$value"
-  fi
-}
-
-# legacy_text NAME: a legacy item's text value (account $USER) on stdout; 1
-# not stored, 3 store error, 4 not text.
-legacy_text() {
-  local kind st=0
-  kind=$(legacy_kind "$1" "$USER") || st=$?
-  ((st == 0)) || return "$st"
-  [[ "$kind" == text ]] || return 4
-  legacy_bytes "$1" "$USER" text
-}
-
-cmd_migrate() {
-  is_macos || die 2 "cred migrate is for the Macs' Keychain"
-  local drop=0
-  if [[ "${1:-}" == -drop ]]; then
-    drop=1
-    shift
-  fi
-  (($# == 1 || $# == 2)) || die 2 "usage: cred migrate [-drop] NAME [ACCOUNT]: copy the Keychain item NAME (account ACCOUNT, default \$USER) that security made into cred's store; -drop then deletes the old item"
-  local name=$1 account=${2:-$USER} kind status=0 old new
-  check_name "$name"
-  refuse_proxy_name "$name"
-  [[ "$account" =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die 2 "invalid ACCOUNT (not shown)"
-  need_helper
-  kind=$(legacy_kind "$name" "$account") || status=$?
-  case $status in
-    0) ;;
-    1) die 1 "no old Keychain item $name (account $account)" ;;
-    *) die 1 "$kc_locked_hint" ;;
-  esac
-  old=$(legacy_bytes "$name" "$account" "$kind" | sha_of) || die 1 "$kc_locked_hint"
-  [[ "$old" != "$(printf '' | sha_of)" ]] || die 1 "the old item $name is empty; nothing copied"
-  if [[ "$drop" == 0 ]]; then
-    if kc_has "$name"; then
-      die 1 "$name is already in cred's store; compare or drop with: cred migrate -drop $name${2:+ $account}"
-    fi
-    local err
-    if ! err=$(legacy_bytes "$name" "$account" "$kind" | "$kc_helper" set "$name" 2>&1); then
-      die 1 "couldn't store $name: $err"
-    fi
-  fi
-  new=$(kc_hash "$name" 2>/dev/null) || die 1 "$name isn't readable from cred's store; the old item is untouched"
-  [[ "$new" == "$old" ]] || die 1 "$name in cred's store differs from the old item; the old item is untouched (cred rm $name, then migrate again)"
-  if [[ "$drop" == 1 ]]; then
-    kc_security delete-generic-password -a "$account" -s "$name" >/dev/null 2>&1 ||
-      die 1 "couldn't delete the old item $name (account $account)"
-    printf '%s: dropped the old item %s (account %s); cred has it\n' "$prog" "$name" "$account" >&2
-  else
-    printf '%s: copied %s (account %s, %s) into cred'"'"'s store; the old item stays until: cred migrate -drop %s%s\n' \
-      "$prog" "$name" "$account" "$kind" "$name" "${2:+ $account}" >&2
-  fi
 }
 
 cmd_setup() {
@@ -551,7 +446,6 @@ main() {
     rm | remove | delete) cmd_rm "$@" ;;
     unit) cmd_unit "$@" ;;
     setup) cmd_setup "$@" ;;
-    migrate) cmd_migrate "$@" ;;
     -h | --help | help) usage ;;
     get | show | print | cat)
       die 2 "cred never prints a value. Hand it to the command that needs it: cred run VAR=NAME -- COMMAND. To compare, hash inside the command: cred run V=NAME -- sh -c 'printf %s \"\$V\" | sha256sum | cut -c1-8'"
