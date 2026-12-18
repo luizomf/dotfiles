@@ -341,6 +341,14 @@ def explain(error):
         raise SystemExit(77)
     raise error
 
+
+def stored_sha256(head):
+    """The sha256 user metadata, whatever case its key comes back in: a proxy
+    that re-sends headers canonicalizes x-amz-meta-sha256 to X-Amz-Meta-Sha256,
+    and botocore keeps that case in the key ("Sha256")."""
+    return {k.lower(): v for k, v in head.get("Metadata", {}).items()}.get("sha256")
+
+
 existing = None
 try:
     existing = s3.head_object(Bucket=bucket, Key=object_key)
@@ -352,7 +360,7 @@ except ClientError as error:
         explain(error)
 
 if existing:
-    existing_hash = existing.get("Metadata", {}).get("sha256")
+    existing_hash = stored_sha256(existing)
     existing_size = existing.get("ContentLength")
     if existing_hash == sha256 and existing_size == size:
         verify_public_audio()
@@ -379,7 +387,7 @@ except (ClientError, ProxyConnectionError) as error:
 verified = s3.head_object(Bucket=bucket, Key=object_key)
 if (
     verified.get("ContentLength") != size or
-    verified.get("Metadata", {}).get("sha256") != sha256
+    stored_sha256(verified) != sha256
 ):
     print("Uploaded object identity does not match the local audio.", file=sys.stderr)
     raise SystemExit(74)

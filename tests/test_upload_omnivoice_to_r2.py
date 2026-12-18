@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Otávio Miranda
 
+import ast
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -75,6 +77,29 @@ class UploadOmnivoiceToR2KeyTests(unittest.TestCase):
     # Past the keys, it stops at the missing post (66), not at a key (78).
     self.assertEqual(result.returncode, 66, result.stderr)
     self.assertIn("Expected exactly one local post", result.stderr)
+
+
+class StoredSha256Tests(unittest.TestCase):
+  """Through secret-proxy, R2's x-amz-meta-sha256 comes back as
+  X-Amz-Meta-Sha256 and botocore keeps that case: the "already uploaded" and
+  post-upload checks must read the key in any case."""
+
+  def test_reads_metadata_key_in_any_case(self):
+    block = re.search(r"<<'PY'\n(.*?)\nPY\n", SCRIPT.read_text(), re.DOTALL)
+    assert block
+    tree = ast.parse(block[1])
+    func = next(
+      n
+      for n in tree.body
+      if isinstance(n, ast.FunctionDef) and n.name == "stored_sha256"
+    )
+    scope: dict[str, object] = {}
+    exec(compile(ast.Module([func], []), str(SCRIPT), "exec"), scope)  # noqa: S102
+    stored = scope["stored_sha256"]
+    assert callable(stored)
+    for key in ("sha256", "Sha256", "SHA256"):
+      self.assertEqual(stored({"Metadata": {key: "abc"}}), "abc")
+    self.assertIsNone(stored({}))
 
 
 if __name__ == "__main__":
