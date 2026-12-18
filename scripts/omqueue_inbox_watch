@@ -8,7 +8,9 @@ Meant to run every few minutes from OMQueue itself. Each run lists Jobs in the
 failed or unknown state, skips the ones it already saw, and posts one high
 alert per new failure: label, outcome, exit code and the commands to inspect
 it in the body, the last stderr lines in context.stderr_tail (one per item).
-A Job cancelled by a person is not a failure.
+A Job cancelled by a person is not a failure. Labels starting with "try-" are
+an agent's own trial runs (bq --label try-foo -- just check): never posted, the
+agent reads the result with omqueue_follow.
 
 The dedupe_key is per host and label, so a Job failing every hour is one inbox
 message with a repeat count until it is marked done.
@@ -18,7 +20,8 @@ Environment:
                        turns posting off (state still advances).
   OMQUEUE_WATCH_SKIP   Comma-separated labels to ignore (default none). The
                        watcher's own label and sannux-update-smoke (sannux_update
-                       posts its own alert, with the rollback) are always ignored.
+                       posts its own alert, with the rollback) and any label
+                       starting with "try-" are always ignored.
   OMQUEUE_WATCH_STATE  State file (default
                        ${XDG_STATE_HOME:-~/.local/state}/omqueue-inbox-watch/seen).
 
@@ -54,6 +57,8 @@ from typing import Any, cast
 OWN_LABEL = "omqueue-inbox-watch"
 # Jobs whose submitter posts its own, more useful alert.
 ALWAYS_SKIP = {OWN_LABEL, "sannux-update-smoke"}
+# Labels with this prefix are an agent's own trial runs, never alerted.
+TRIAL_PREFIX = "try-"
 DEFAULT_SKIP = ""
 STATES = "failed,unknown"
 PAGE_LIMIT = 200
@@ -364,6 +369,12 @@ def first_run(inbox: str | None, host: str, path: Path) -> None:
   )
 
 
+def is_skipped(label: object, skip: set[str]) -> bool:
+  if not isinstance(label, str):
+    return False
+  return label in skip or label.startswith(TRIAL_PREFIX)
+
+
 def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
   seen = load_seen(path)
   if seen is None:
@@ -378,7 +389,7 @@ def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
   posted = 0
   try:
     for job in new:
-      if job.get("label") in skip or not inbox:
+      if is_skipped(job.get("label"), skip) or not inbox:
         seen.add(job_key(job))
         continue
       if posted >= MAX_POSTS or time.monotonic() - started > RUN_BUDGET:

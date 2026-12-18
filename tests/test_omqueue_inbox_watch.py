@@ -56,9 +56,14 @@ class CheckInTests(unittest.TestCase):
   def test_crashed_watch_does_not_check_in(self):
     self.assertEqual(self.run_main(RuntimeError("omqueue job list broke")), [])
 
-
-if __name__ == "__main__":
-  unittest.main()
+  def test_trial_labels_never_alert(self):
+    module = load_watch()
+    skip = {"exact-label"}
+    self.assertTrue(module.is_skipped("try-sp-ed25519-check6", skip))
+    self.assertTrue(module.is_skipped("exact-label", skip))
+    self.assertFalse(module.is_skipped("nightly", skip))
+    self.assertFalse(module.is_skipped("retry-nightly", skip))
+    self.assertFalse(module.is_skipped(None, skip))
 
 
 class AlertTests(unittest.TestCase):
@@ -102,3 +107,7 @@ class AlertTests(unittest.TestCase):
     self.assertTrue(tail[-1].startswith("24 "))
     size = len(json.dumps(alert["context"], ensure_ascii=False).encode())
     self.assertLess(size, 16 * 1024)
+
+
+if __name__ == "__main__":
+  unittest.main()
