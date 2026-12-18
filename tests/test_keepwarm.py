@@ -223,7 +223,7 @@ class KeepwarmTests(unittest.TestCase):
       home = root / "home"
       (home / "dotfiles/scripts").mkdir(parents=True)
       log = home / "dotfiles/scripts/keepwarm.log"
-      log.write_text("".join(f"old line {n}\n" for n in range(2500)))
+      log.write_text("".join(f"old line {n}\n" for n in range(4500)))
       bin_dir = root / "bin"
       bin_dir.mkdir()
       calls = root / "calls"
@@ -279,8 +279,8 @@ class KeepwarmTests(unittest.TestCase):
           os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=5)
       lines = text.splitlines()
-      self.assertNotIn("old line 499", text)
-      self.assertIn("old line 500", text)
+      self.assertNotIn("old line 2499", text)
+      self.assertIn("old line 2500", text)
       rounds = [line.split(" ", 1)[1] for line in lines if "keepwarm round:" in line]
       failed = "keepwarm round: 4 successful, 2 failed"
       failed += " (m4128/claude-host m4128/agy-sannux)."

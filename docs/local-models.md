@@ -95,7 +95,7 @@ prefix, so keep it. A new loop publishes an ownership token in
 request. Run the loop on one machine only, and restart it after updating the
 script: a running worker keeps its old functions. Do not use
 `pkill -f keepwarm`. The log is `~/dotfiles/scripts/keepwarm.log` on that
-machine; a starting worker trims it to its last 2000 lines.
+machine; a starting worker trims it to its last 2000 lines once it passes 4000.
 
 Failures go to the log at once, and to the local inbox only after a hold-down: a
 target posts a high alert when a ping still fails 90 minutes after its first

@@ -180,7 +180,9 @@ run_ping() {
     (( cycle_failures += 1 ))
     failed_targets+=("$label")
     log "$label ping FAILED (rc=$rc): $(printf '%s' "$err" | tr '\n' ' ')"
-    inbox_ping_failed "$label" "$rc" "${err:0:2000}"
+    # Retries only clear the round line: posting from them would repeat a
+    # held alert up to three more times an hour.
+    [[ -n "$retry_note" ]] || inbox_ping_failed "$label" "$rc" "${err:0:2000}"
   fi
 }
 
@@ -310,9 +312,11 @@ fi
 # A new worker starts every hold afresh: after a reboot, hosts still waking
 # up shouldn't inherit a hold from before it. Posted alerts stay open.
 rm -f "$state_dir"/since-*
-# Keep the recent log across restarts (its history explains a red tile). Rewrite
-# in place, not mv: a `tail -f` on the log keeps following the same file.
-if [[ -s "$LOG_FILE" ]] && kept="$(tail -n "$LOG_KEEP" "$LOG_FILE")"; then
+# Keep the recent log across restarts (its history explains a red tile). Only
+# rewrite it once it outgrows LOG_KEEP, since the rewrite races with appends
+# from a worker still running. In place, not mv: a `tail -f` keeps following.
+if [[ -f "$LOG_FILE" ]] && (( $(wc -l < "$LOG_FILE") > LOG_KEEP * 2 )) &&
+  kept="$(tail -n "$LOG_KEEP" "$LOG_FILE")"; then
   printf '%s\n' "$kept" > "$LOG_FILE"
 fi
 log "keepwarm started (hosts=${hosts[*]}, interval=$INTERVAL, initial_run=$INITIAL_RUN, initial_delay=$INITIAL_DELAY)"
