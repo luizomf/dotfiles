@@ -70,7 +70,8 @@ with consumers idle. It does not log in.
 `keepwarm` is a single central worker. Every round pings each target on `m132`,
 `m4128`, and `fedoraair` over SSH: host Claude Code (skipped on the daily
 driver, whose macOS Keychain login is unreachable over SSH), Sannux Claude Code
-(`haiku`, override with `KEEPWARM_CLAUDE_MODEL`), and Sannux Antigravity
+on Linux only, where its token reaches the container through a secret-proxy
+sandbox (`haiku`, override with `KEEPWARM_CLAUDE_MODEL`), and Sannux Antigravity
 (`gemini-4-neon-low`, 120-second print timeout).
 
 The `agy` ping passes its prompt in argv, not through `sannux_agy_stdin`: Gemini
@@ -84,20 +85,25 @@ keepwarm --once  # Foreground round over all targets; nonzero if any request fai
 keepwarm         # Replace the worker on this machine and start the hourly loop
 ```
 
-Each hourly cycle runs two rounds 30 seconds apart. A new loop publishes an
-ownership token in `~/.cache/keepwarm/current`; the previous worker exits after
-its in-flight request. Run the loop on one machine only, and restart it after
-updating the script: a running worker keeps its old functions. Do not use
+Each hourly cycle runs two rounds 30 seconds apart, then retries only the
+targets still failing at +2, +5 and +10 minutes (`KEEPWARM_RETRY_DELAYS`): most
+failures are a host still booting (its tmux server or Docker not up yet) or a
+network blip. Every round, retries included, logs
+`keepwarm round: N successful, M failed (targets).`; the status tile parses that
+prefix, so keep it. A new loop publishes an ownership token in
+`~/.cache/keepwarm/current`; the previous worker exits after its in-flight
+request. Run the loop on one machine only, and restart it after updating the
+script: a running worker keeps its old functions. Do not use
 `pkill -f keepwarm`. The log is `~/dotfiles/scripts/keepwarm.log` on that
-machine.
+machine; a starting worker trims it to its last 2000 lines.
 
 Failures go to the log at once, and to the local inbox only after a hold-down: a
 target posts a high alert when a ping still fails 90 minutes after its first
-failure (`KEEPWARM_HOLD_SEC`, default 5400). Rounds are hourly, so in practice
-that is the third failed round, about 2 hours in. Each ping calls the real
-agent, so one failed call is often transient. A failure that heals inside the
-hold posts nothing. The next good ping closes a posted alert with a low note.
-State per target in `~/.cache/keepwarm/`: `since-<target>` (first failure,
+failure (`KEEPWARM_HOLD_SEC`, default 5400): in practice the third hourly cycle
+in a row that fails, retries included, about 2 hours in. Each ping calls the
+real agent, so one failed call is often transient. A failure that heals inside
+the hold posts nothing. The next good ping closes a posted alert with a low
+note. State per target in `~/.cache/keepwarm/`: `since-<target>` (first failure,
 cleared when a worker starts, so a reboot restarts every hold) and
 `failing-<target>` (posted alert id).
 

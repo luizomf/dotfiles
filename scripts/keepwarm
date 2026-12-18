@@ -16,17 +16,25 @@ set -uo pipefail
 LOG_FILE="$HOME/dotfiles/scripts/keepwarm.log"
 state_dir="$HOME/.cache/keepwarm"
 
-INTERVAL=3600        # Seconds between ping pairs
-INITIAL_RUN=1        # 1 = ping once shortly after starting
-INITIAL_DELAY=10     # Seconds before the first ping
+INTERVAL="${KEEPWARM_INTERVAL:-3600}"            # Seconds between ping pairs
+INITIAL_RUN=1                                   # 1 = ping once shortly after starting
+INITIAL_DELAY="${KEEPWARM_INITIAL_DELAY:-10}"   # Seconds before the first ping
+PAIR_GAP="${KEEPWARM_PAIR_GAP:-30}"             # Seconds between a pair's two rounds
+# After a round with failures, ping only the failed targets again after these
+# waits (seconds, cumulative: +2, +5, +10 min). Most failures are a host still
+# booting (its tmux server or Docker not up yet) or a network blip, healed
+# within minutes; without this the round line (and the status tile reading
+# it) stayed red until the next hourly round.
+read -r -a RETRY_DELAYS <<< "${KEEPWARM_RETRY_DELAYS:-120 180 300}"
+LOG_KEEP=2000        # Lines of log kept when a worker starts
 
 # Local inbox (best effort): failures are posted as alerts, in addition to the
 # log. Set KEEPWARM_INBOX to another URL, or to "" or "none" to disable.
 INBOX_URL="${KEEPWARM_INBOX-http://127.0.0.1:3788}"
 # Hold down before the high alert: most failures heal by the next hourly round
 # (61 alerts in a week, 2026-12, each gone within ~1 h). Post only when a ping
-# still fails this long after the target's first failure; rounds are hourly, so
-# in practice that's the third failed round, ~2 h in. Healed blips post nothing.
+# still fails this long after the target's first failure; cycles are hourly, so
+# in practice that's the third failing cycle, ~2 h in. Healed blips post nothing.
 HOLD_SEC="${KEEPWARM_HOLD_SEC:-5400}"
 
 hosts=(m132 m4128 fedoraair)
@@ -34,6 +42,9 @@ daily_driver=m132
 mac_hosts=(m132 m4128)   # host logins in the login Keychain
 PING_PROMPT='Reply with exactly: Oi. Do not use tools.'
 once=0
+only_targets=""   # " label label " during a retry round, else empty (all)
+retry_note=""
+failed_targets=()
 if (( $# > 1 )); then
   printf 'Usage: %s [--once]\n' "${0##*/}" >&2
   exit 2
@@ -145,6 +156,10 @@ print(json.dumps({"author": "keepwarm-" + sys.argv[2], "host": sys.argv[2],
 run_ping() {
   # $1 = label for the log; remaining args = the command to pipe the prompt to.
   local label="$1"; shift
+  # A retry round pings only the targets that failed the round before.
+  if [[ -n "$only_targets" && "$only_targets" != *" $label "* ]]; then
+    return 0
+  fi
   check_ownership
   local out err rc errfile
   # Keep stdout (the agent's answer) and stderr (banners, progress, container
@@ -163,6 +178,7 @@ run_ping() {
     inbox_ping_ok "$label"
   else
     (( cycle_failures += 1 ))
+    failed_targets+=("$label")
     log "$label ping FAILED (rc=$rc): $(printf '%s' "$err" | tr '\n' ' ')"
     inbox_ping_failed "$label" "$rc" "${err:0:2000}"
   fi
@@ -201,6 +217,7 @@ ping_agents() {
   local host
   cycle_successes=0
   cycle_failures=0
+  failed_targets=()
   for host in "${hosts[@]}"; do
     # The daily driver keeps its host login fresh by use, and its macOS
     # Keychain login is unreachable over SSH.
@@ -233,25 +250,42 @@ ping_agents() {
     run_ping "$host/agy-sannux" remote_command "$host" bash -c \
       'mkdir -p ~/.cache/keepwarm-agy && cd ~/.cache/keepwarm-agy && exec sannux_ephemeral agy --model gemini-4-neon-low --dangerously-skip-permissions --print-timeout 120s --print "$(cat)"'
   done
-  log "keepwarm round: $cycle_successes successful, $cycle_failures failed."
+  # The status tile parses "keepwarm round: N successful, M failed"; keep that
+  # prefix when changing this line.
+  local failed_list=""
+  (( cycle_failures )) && failed_list=" (${failed_targets[*]})"
+  log "keepwarm round: $cycle_successes successful, $cycle_failures failed${failed_list}.${retry_note}"
   (( cycle_failures == 0 ))
+}
+
+# A ping pair, then retries of whatever still fails, each with its own round
+# line. Capped: past the inbox hold, every failed retry repeats the alert.
+ping_pair_and_retry() {
+  local attempt=0 delay
+  ping_agents
+  maybe_sleep "$PAIR_GAP"
+  ping_agents
+  for delay in "${RETRY_DELAYS[@]}"; do
+    (( ${#failed_targets[@]} )) || break
+    maybe_sleep "$delay"
+    (( attempt += 1 ))
+    only_targets=" ${failed_targets[*]} "
+    retry_note=" Retry $attempt of the failed targets."
+    ping_agents
+    only_targets=""
+    retry_note=""
+  done
 }
 
 reload_loop() {
   if [ "$INITIAL_RUN" -eq 1 ]; then
     maybe_sleep "$INITIAL_DELAY"
-
-    ping_agents
-    maybe_sleep 30
-    ping_agents
+    ping_pair_and_retry
   fi
 
   while :; do
     maybe_sleep "$INTERVAL"
-
-    ping_agents
-    maybe_sleep 30
-    ping_agents
+    ping_pair_and_retry
   done
 }
 
@@ -276,6 +310,11 @@ fi
 # A new worker starts every hold afresh: after a reboot, hosts still waking
 # up shouldn't inherit a hold from before it. Posted alerts stay open.
 rm -f "$state_dir"/since-*
+# Keep the recent log across restarts (its history explains a red tile). Rewrite
+# in place, not mv: a `tail -f` on the log keeps following the same file.
+if [[ -s "$LOG_FILE" ]] && kept="$(tail -n "$LOG_KEEP" "$LOG_FILE")"; then
+  printf '%s\n' "$kept" > "$LOG_FILE"
+fi
 log "keepwarm started (hosts=${hosts[*]}, interval=$INTERVAL, initial_run=$INITIAL_RUN, initial_delay=$INITIAL_DELAY)"
 reload_loop </dev/null >/dev/null 2>&1 &
 disown

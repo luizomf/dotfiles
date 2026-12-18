@@ -214,6 +214,81 @@ class KeepwarmTests(unittest.TestCase):
       self.assertEqual(once(""), ["PATCH done"] * 2 + ["POST note:low"] * 2)
       self.assertEqual(list(state.glob("*-m4128_*")), [])
 
+  def test_loop_retries_only_failed_targets_and_keeps_recent_log(self):
+    """After a reboot a Mac's tmux server or Docker comes up minutes late: the
+    worker retries just the failed targets soon, naming them, instead of
+    leaving the round line red for an hour."""
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      home = root / "home"
+      (home / "dotfiles/scripts").mkdir(parents=True)
+      log = home / "dotfiles/scripts/keepwarm.log"
+      log.write_text("".join(f"old line {n}\n" for n in range(2500)))
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      calls = root / "calls"
+      # m4128 fails its first four pings (the pair's two rounds), then heals.
+      sleep = bin_dir / "sleep"
+      sleep.write_text("#!/bin/sh\nexec /bin/sleep 0.001\n", encoding="utf-8")
+      sleep.chmod(0o755)
+      ssh = bin_dir / "ssh"
+      ssh.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "host = sys.argv[-2]\n"
+        f"with open({str(calls)!r}, 'a+') as log:\n"
+        "    log.write(host + '\\n')\n"
+        "    log.seek(0)\n"
+        "    seen = log.read().split().count(host)\n"
+        "if host == 'm4128' and seen <= 4:\n"
+        "    print('not up yet', file=sys.stderr)\n"
+        "    sys.exit(255)\n"
+        "print('Oi')\n",
+        encoding="utf-8",
+      )
+      ssh.chmod(0o755)
+      process = subprocess.Popen(  # noqa: S603
+        ["/bin/bash", str(REPOSITORY / "scripts/keepwarm")],
+        env={
+          **os.environ,
+          "HOME": str(home),
+          "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+          "KEEPWARM_INBOX": "none",
+          "KEEPWARM_INITIAL_DELAY": "0",
+          "KEEPWARM_PAIR_GAP": "0",
+          "KEEPWARM_RETRY_DELAYS": "1 1 1",
+          "KEEPWARM_INTERVAL": "100000",
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+      )
+      try:
+        self.assertEqual(process.wait(timeout=5), 0)
+        deadline = time.monotonic() + 10
+        while "Retry 1" not in log.read_text():
+          self.assertLess(time.monotonic(), deadline, "no retry round")
+          time.sleep(0.05)
+        time.sleep(0.5)  # a second retry would show up by now
+        text = log.read_text()
+      finally:
+        (home / ".cache/keepwarm/current").write_text("retired\n")
+        with suppress(ProcessLookupError):
+          os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+      lines = text.splitlines()
+      self.assertNotIn("old line 499", text)
+      self.assertIn("old line 500", text)
+      rounds = [line.split(" ", 1)[1] for line in lines if "keepwarm round:" in line]
+      failed = "keepwarm round: 4 successful, 2 failed"
+      failed += " (m4128/claude-host m4128/agy-sannux)."
+      healed = "keepwarm round: 2 successful, 0 failed. Retry 1 of the failed targets."
+      self.assertEqual(rounds, [failed, failed, healed])
+      # The retry pinged only m4128's two targets: 6 + 6 + 2 calls.
+      self.assertEqual(len(calls.read_text().splitlines()), 14)
+
   def prepare_replacement_fixture(self, root: Path) -> tuple[Path, Path]:
     bin_dir = root / "bin"
     bin_dir.mkdir()
