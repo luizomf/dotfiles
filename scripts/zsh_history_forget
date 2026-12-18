@@ -11,3 +11,5 @@
 # is committed and shared with every host.
 NAS_SMB_PASSWORD=
 UPSTREAM_DEPLOY_TOKEN=
+docker swarm join --token
+Foxfire/60.0
