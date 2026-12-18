@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 #
 # cred — keep a secret in the OS store and hand it only to the command that
-# needs it. For secrets an HTTPS header proxy can't carry: SMTP passwords,
-# signing keys (S3/R2 SigV4), passwords a service checks itself, tokens a
-# daemon reads from a file. No command prints a value, and none takes one as
+# needs it. For secrets an HTTPS proxy can't carry: SMTP passwords, passwords
+# a service checks itself, tokens a daemon reads from a file. No command prints a value, and none takes one as
 # an argument.
 #
 # Stores:
@@ -55,7 +54,7 @@ usage:
 examples:
   printf '%s' "$value" | cred set SMTP_PASSWORD
   cred run SMTP_PASSWORD -- ./send-report
-  cred run AWS_SECRET_ACCESS_KEY=r2-secret,AWS_ACCESS_KEY_ID=r2-key-id -- rclone ls r2:
+  cred run PGUSER=db-user,PGPASSWORD=db-password -- psql -h db.example.com app
   ExecStart=/path/to/cred run DB_PASSWORD -- /usr/bin/myservice   (a unit needs
                                                              cred's full path)
 
@@ -64,8 +63,8 @@ or '_'; not secret-proxy_* (that prefix is secret-proxy's own files). Store: mac
 account $USER); Linux
 systemd-creds files in ${CRED_DIR:-~/.config/cred}.
 
-Header API keys (Authorization, X-Api-Key) belong in secret-proxy, which
-keeps them out of every process; cred refuses names secret-proxy manages.
+Header API keys (Authorization, X-Api-Key) and SigV4 pairs (S3, R2) belong
+in secret-proxy, which keeps them out of every process; cred refuses names secret-proxy manages.
 EOF
 }
 

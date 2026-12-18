@@ -4,17 +4,13 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
-# The R2 keys live in `cred` (macOS Keychain through its helper, Linux
-# systemd-creds), not in the env file: re-run this script under `cred run`,
-# which exports them only to this process. The cred values win over the env
-# file below: an old shell may still carry a rotated key.
-readonly R2_CRED_ID=omnivoice-r2-access-key-id
-readonly R2_CRED_SECRET=omnivoice-r2-secret-access-key
-if [[ -z "${_OMNIVOICE_R2_CRED:-}" ]]; then
-  exec env _OMNIVOICE_R2_CRED=1 "${script_dir}/cred" run \
-    "_R2_CRED_ID=${R2_CRED_ID},_R2_CRED_SECRET=${R2_CRED_SECRET}" \
-    -- "${script_dir}/${0##*/}" "$@"
-fi
+# The R2 keys live only in secret-proxy, as a SigV4 pair (R2_ACCESS_KEY_ID,
+# R2_SECRET_ACCESS_KEY): boto3 signs with their placeholders and the proxy signs
+# again with the real pair on the way out, so no process here holds them. Bind
+# the pair once per host (two hidden prompts: key id, then secret; on a Mac from
+# its GUI session, since the Keychain doesn't answer over SSH):
+readonly R2_BIND="secret-proxy add -sigv4 R2_SECRET_ACCESS_KEY -host '*.r2.cloudflarestorage.com' -region auto -service s3 -explicit-only R2_ACCESS_KEY_ID"
+readonly SECRET_PROXY_BIN="${SECRET_PROXY_BIN:-$(command -v secret-proxy || echo "${HOME}/.local/bin/secret-proxy")}"
 # shellcheck source=/dev/null
 source "${OM_PATHS_FILE:-${script_dir}/../config/paths.sh}"
 if [[ -n "${OMNIVOICE_ENV_FILE:-}" ]]; then
@@ -82,25 +78,28 @@ fi
 # shellcheck source=/dev/null
 source "$ENV_FILE"
 
-# Shells don't export the R2 keys (agents would see them).
-if [[ -n "${_R2_CRED_ID:-}" ]]; then
-  R2_ACCESS_KEY_ID="$_R2_CRED_ID"
-  R2_SECRET_ACCESS_KEY="${_R2_CRED_SECRET:-}"
-  unset _R2_CRED_ID _R2_CRED_SECRET
-  export R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+# Opt this process in (bq jobs and units don't load the shell's .env.proxy):
+# the pair's placeholders plus the proxy and CA variables. They win over keys
+# an env file exports, which only a host without the binding should have.
+if [[ -x "$SECRET_PROXY_BIN" ]] && proxy_env="$("$SECRET_PROXY_BIN" env)" &&
+  grep -q '^export R2_ACCESS_KEY_ID=' <<<"$proxy_env" &&
+  grep -q '^export R2_SECRET_ACCESS_KEY=' <<<"$proxy_env"; then
+  eval "$proxy_env"
 fi
 
-required_vars=(
-  R2_ACCESS_KEY_ID
-  R2_SECRET_ACCESS_KEY
-  R2_ENDPOINT
-  R2_BUCKET
-  R2_PUBLIC_BASE_URL
-)
-
-for var_name in "${required_vars[@]}"; do
+for var_name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
   if [[ -z "${!var_name:-}" ]]; then
-    printf 'Required R2 variable is empty: %s\n' "$var_name" >&2
+    printf "%s is not set: no R2 pair is bound in this host's secret-proxy (%s),\n" \
+      "$var_name" "$SECRET_PROXY_BIN" >&2
+    printf 'where the R2 keys live. Fix: %s\nThen: secret-proxy env | cut -d= -f1 | grep R2_\n' \
+      "$R2_BIND" >&2
+    exit 78
+  fi
+done
+
+for var_name in R2_ENDPOINT R2_BUCKET R2_PUBLIC_BASE_URL; do
+  if [[ -z "${!var_name:-}" ]]; then
+    printf 'Required R2 variable is empty: %s (set it in %s)\n' "$var_name" "$ENV_FILE" >&2
     exit 78
   fi
 done
@@ -261,7 +260,7 @@ import urllib.parse
 import urllib.request
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ProxyConnectionError
 
 (
     endpoint,
@@ -315,14 +314,42 @@ s3 = boto3.client(
     aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
     aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
 )
+proxy = os.environ.get("HTTPS_PROXY", "")
+
+
+def explain(error):
+    """What failed, why and the fix, for the errors the proxy path adds."""
+    if isinstance(error, ProxyConnectionError):
+        print(
+            f"secret-proxy is not answering on {proxy}: it signs every R2 request. "
+            "Start it (macOS: launchctl kickstart -k gui/$(id -u)/local.secret-proxy; "
+            "Linux: systemctl --user restart secret-proxy), then: secret-proxy doctor",
+            file=sys.stderr,
+        )
+        raise SystemExit(69)
+    code = error.response.get("Error", {}).get("Code", "")
+    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status in (401, 403):
+        print(
+            f"R2 refused the request ({status} {code}). Through secret-proxy this means "
+            "the stored pair is wrong or revoked, or the proxy refused to sign "
+            "(secret-proxy log -n 5 says which). A new pair: secret-proxy set "
+            "R2_ACCESS_KEY_ID, then secret-proxy set R2_SECRET_ACCESS_KEY "
+            "(a Mac from its GUI session).",
+            file=sys.stderr,
+        )
+        raise SystemExit(77)
+    raise error
 
 existing = None
 try:
     existing = s3.head_object(Bucket=bucket, Key=object_key)
+except ProxyConnectionError as error:
+    explain(error)
 except ClientError as error:
     status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
     if status != 404:
-        raise
+        explain(error)
 
 if existing:
     existing_hash = existing.get("Metadata", {}).get("sha256")
@@ -338,13 +365,16 @@ if existing:
         )
         raise SystemExit(73)
 
-result = s3.put_object(
-    Bucket=bucket,
-    Key=object_key,
-    Body=audio,
-    ContentType="audio/ogg",
-    Metadata={"sha256": sha256},
-)
+try:
+    result = s3.put_object(
+        Bucket=bucket,
+        Key=object_key,
+        Body=audio,
+        ContentType="audio/ogg",
+        Metadata={"sha256": sha256},
+    )
+except (ClientError, ProxyConnectionError) as error:
+    explain(error)
 
 verified = s3.head_object(Bucket=bucket, Key=object_key)
 if (
