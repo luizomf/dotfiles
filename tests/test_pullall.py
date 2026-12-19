@@ -57,16 +57,28 @@ class PullAllTests(unittest.TestCase):
       f"#!{sys.executable}\n"
       "import os, pathlib, signal, sys, time\n"
       "args = sys.argv[1:]\n"
-      "if os.environ.get('FAIL_RESET_KEEP') and args[2:3] == ['reset'] "
-      "and '--keep' in args:\n"
+      "moving = args[2:4] == ['read-tree', '-m']\n"
+      "if os.environ.get('FAIL_FILE_MOVE') and moving:\n"
       " sys.exit(128)\n"
-      "if os.environ.get('EDIT_AFTER_KEEP') and args[2:3] == ['reset'] "
-      "and '--keep' in args:\n"
+      "if os.environ.get('EDIT_AFTER_FILE_MOVE') and moving:\n"
       " import subprocess\n"
       f" code = subprocess.call([{self.git!r}, *args])\n"
       " with (pathlib.Path(args[1]) / 'c').open('a') as edited:\n"
       "  edited.write('edited meanwhile\\n')\n"
       " sys.exit(code)\n"
+      "# RACE_BEFORE: git words; before the first call that has them all,\n"
+      "# RACE_FILE (default c) is edited and committed (RACE_STAGE: staged).\n"
+      "words = os.environ.get('RACE_BEFORE', '').split()\n"
+      "raced = pathlib.Path(os.environ['HOME']) / 'raced'\n"
+      "if words and all(w in args for w in words) and not raced.exists():\n"
+      " import subprocess\n"
+      " raced.touch()\n"
+      " file = os.environ.get('RACE_FILE', 'c')\n"
+      " (pathlib.Path(args[1]) / file).write_text('local work\\n')\n"
+      " action = ['add'] if os.environ.get('RACE_STAGE') else [\n"
+      "  '-c', 'user.name=x', '-c', 'user.email=x@example.invalid', 'commit',\n"
+      "  '-qm', 'local work', '--']\n"
+      f" subprocess.check_call([{self.git!r}, '-C', args[1], *action, file])\n"
       "if args[2] == 'pull':\n"
       " with (pathlib.Path(os.environ['HOME']) / 'pulls').open('a') as log:\n"
       "  log.write(pathlib.Path(args[1]).name + '\\n')\n"
@@ -464,6 +476,9 @@ class PullAllTests(unittest.TestCase):
     snapshot = result.stdout.split(str(lingering) + ":")[1].split("before: ")[1]
     snapshot = snapshot.split(")")[0]
     self.assertEqual(self.run_git("-C", str(lingering), "show", f"{snapshot}:b"), "2")
+    self.assertIn(
+      snapshot, self.run_git("-C", str(lingering), "reflog", "--format=%H").split()
+    )
 
   def test_deleted_file_back_on_an_up_to_date_checkout_is_removed(self):
     resurrected = self.history_clone("resurrected", behind=0)
@@ -527,10 +542,10 @@ class PullAllTests(unittest.TestCase):
     (clone / "new").write_text("n\n")
     head = self.run_git("-C", str(clone), "rev-parse", "HEAD")
     status = self.run_git("-C", str(clone), "status", "--porcelain")
-    result = self.run_pullall(FAIL_RESET_KEEP="1")
+    result = self.run_pullall(FAIL_FILE_MOVE="1")
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn(
-      f"Skipping {clone} (local changes; git reset --keep refused",
+      f"Skipping {clone} (local changes; git refused to move the files",
       result.stdout,
     )
     self.assertEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), head)
@@ -541,7 +556,7 @@ class PullAllTests(unittest.TestCase):
   def test_edit_during_the_move_is_kept_and_reported(self):
     clone = self.history_clone("edited meanwhile", behind=2)
     (clone / "a").write_text("3\n")
-    result = self.run_pullall(EDIT_AFTER_KEEP="1")
+    result = self.run_pullall(EDIT_AFTER_FILE_MOVE="1")
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn(
       f"Skipping {clone} (local changes; at the upstream now, but files changed",
@@ -552,6 +567,200 @@ class PullAllTests(unittest.TestCase):
       self.run_git("-C", str(clone), "rev-parse", "origin/main"),
     )
     self.assertEqual((clone / "c").read_text(), "1\nedited meanwhile\n")
+
+  def work_during_the_run(self, name: str, before: str, **env: str) -> tuple[Path, str]:
+    """Adopt a synced copy while `c` (or RACE_FILE) is committed or staged."""
+    clone = self.history_clone(name, behind=2)
+    (clone / "a").write_text("3\n")
+    result = self.run_pullall(RACE_BEFORE=before, **env)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertTrue((self.home / "raced").exists())
+    self.assertNotIn("Fast-forwarded", result.stdout)
+    file = env.get("RACE_FILE", "c")
+    self.assertEqual((clone / file).read_text(), "local work\n")
+    if "RACE_STAGE" not in env:
+      # The commit is still the branch tip, with its file as committed.
+      self.assertEqual(
+        self.run_git("-C", str(clone), "log", "-1", "--format=%s"), "local work"
+      )
+      self.assertEqual(
+        self.run_git("-C", str(clone), "show", f"HEAD:{file}"), "local work"
+      )
+    return clone, result.stdout
+
+  def test_commit_made_while_hashing_stays_and_nothing_moves(self):
+    clone, stdout = self.work_during_the_run("committed", "commit-tree")
+    self.assertEqual(
+      self.run_git("-C", str(clone), "rev-parse", "HEAD~1"),
+      self.run_git("-C", str(clone), "rev-parse", "origin/main~2"),
+    )
+    self.assertEqual(self.run_git("-C", str(clone), "status", "--porcelain"), "M a")
+    self.assertIn(
+      f"Skipping {clone} (local changes; the branch moved while pullall ran)", stdout
+    )
+
+  def test_file_staged_while_hashing_stays_staged(self):
+    clone, stdout = self.work_during_the_run(
+      "staged late", "commit-tree", RACE_STAGE="1"
+    )
+    self.assertEqual(
+      self.run_git("-C", str(clone), "rev-parse", "HEAD"),
+      self.run_git("-C", str(clone), "rev-parse", "origin/main~2"),
+    )
+    self.assertEqual(
+      self.run_git("-C", str(clone), "diff", "--cached", "--name-only"), "c"
+    )
+    self.assertIn(
+      f"Skipping {clone} (local changes; something was staged while pullall ran)",
+      stdout,
+    )
+
+  def test_commit_made_between_the_moves_stays_on_the_branch(self):
+    # Its file is one the move leaves alone, so the files do reach the upstream.
+    clone, stdout = self.work_during_the_run("late", "read-tree -m")
+    self.assertIn(
+      f"Skipping {clone} (local changes; files are at the upstream, but the branch "
+      "moved while pullall ran",
+      stdout,
+    )
+
+  def test_commit_made_between_the_moves_survives_the_rollback(self):
+    # Its file is one the move would change, so Git refuses to move the files.
+    clone, stdout = self.work_during_the_run("late b", "read-tree -m", RACE_FILE="b")
+    self.assertIn(
+      f"Skipping {clone} (local changes; git refused to move the files (one changed "
+      "while pullall ran?); the branch moved too",
+      stdout,
+    )
+
+  def ignoring_clone(self, name: str) -> Path:
+    """A clone one commit behind an origin that then tracks ignored paths.
+
+    v1: a=1 and a .gitignore for kept, log and dir/; v2: a=2, and the tracked
+    file kept, directory log and file dir.
+    """
+    origin = self.home / "ignoring.git"
+    if not origin.exists():
+      seed = self.home / "ignoring seed"
+      self.run_git("init", "-q", "--bare", "-b", "main", str(origin))
+      self.run_git("clone", "-q", str(origin), str(seed))
+      (seed / "a").write_text("1\n")
+      (seed / ".gitignore").write_text("kept\nlog\ndir/\n")
+      self.run_git("-C", str(seed), "add", "-A")
+      self.run_git("-C", str(seed), "commit", "-qm", "v1")
+      (seed / "a").write_text("2\n")
+      (seed / "kept").write_text("upstream\n")
+      (seed / "log").mkdir()
+      (seed / "log" / "y").write_text("upstream\n")
+      (seed / "dir").write_text("upstream\n")
+      self.run_git("-C", str(seed), "add", "-f", "a", "kept", "log/y", "dir")
+      self.run_git("-C", str(seed), "commit", "-qm", "v2")
+      self.run_git("-C", str(seed), "push", "-q", "origin", "HEAD:main")
+    clone = self.projects / name
+    self.run_git("clone", "-q", "-b", "main", str(origin), str(clone))
+    self.run_git("-C", str(clone), "reset", "-q", "--hard", "HEAD~1")
+    (clone / "a").write_text("2\n")  # the synced copy that makes it dirty
+    return clone
+
+  def test_ignored_files_where_the_upstream_adds_paths_are_never_overwritten(self):
+    # Git overwrites ignored files without asking; status never shows them.
+    cases = {
+      "file": "kept",
+      "file for a directory": "log",
+      "directory for a file": "dir/p",
+    }
+    clones: dict[str, tuple[Path, str]] = {}
+    for name, path in cases.items():
+      clone = self.ignoring_clone(name)
+      (clone / path).parent.mkdir(exist_ok=True)
+      (clone / path).write_text("mine\n")
+      clones[name] = (clone, self.run_git("-C", str(clone), "rev-parse", "HEAD"))
+    copied = self.ignoring_clone("copied")
+    (copied / "kept").write_text("upstream\n")
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    for name, (clone, head) in clones.items():
+      path = cases[name]
+      with self.subTest(name):
+        self.assertEqual((clone / path).read_text(), "mine\n")
+        self.assertEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), head)
+        self.assertEqual(self.run_git("-C", str(clone), "status", "--porcelain"), "M a")
+        self.assertIn(
+          f"Skipping {clone} (local changes; not a version from the upstream: {path})",
+          result.stdout,
+        )
+    # An ignored file that is itself a copy of the upstream's does not block.
+    self.assertIn("Fast-forwarded " + str(copied), result.stdout)
+    self.assertEqual(
+      self.run_git("-C", str(copied), "rev-parse", "HEAD"),
+      self.run_git("-C", str(copied), "rev-parse", "origin/main"),
+    )
+    self.assertEqual(self.run_git("-C", str(copied), "status", "--porcelain"), "")
+
+  def test_submodule_moves_are_never_adopted(self):
+    # The move would reach into a submodule (submodule.recurse), past the checks.
+    source = self.home / "module source"
+    self.run_git("init", "-q", "-b", "main", str(source))
+    ids: list[str] = []
+    for content in ["1", "2"]:
+      (source / "s").write_text(content + "\n")
+      self.run_git("-C", str(source), "add", "s")
+      self.run_git("-C", str(source), "commit", "-qm", content)
+      ids.append(self.run_git("-C", str(source), "rev-parse", "HEAD"))
+    origin = self.home / "modules.git"
+    seed = self.home / "modules seed"
+    self.run_git("init", "-q", "--bare", "-b", "main", str(origin))
+    self.run_git("clone", "-q", str(origin), str(seed))
+    for content, commit in zip(["1", "2"], ids, strict=True):
+      (seed / "a").write_text(content + "\n")
+      self.run_git("-C", str(seed), "add", "a")
+      self.run_git(
+        "-C", str(seed), "update-index", "--add", "--cacheinfo", f"160000,{commit},sub"
+      )
+      self.run_git("-C", str(seed), "commit", "-qm", content)
+    self.run_git("-C", str(seed), "push", "-q", "origin", "HEAD:main")
+    clones: dict[str, tuple[Path, str]] = {}
+    for name in ["moved upstream", "moved here too"]:
+      clone = self.projects / name
+      self.run_git("clone", "-q", "-b", "main", str(origin), str(clone))
+      self.run_git("-C", str(clone), "reset", "-q", "--hard", "HEAD~1")
+      (clone / "a").write_text("2\n")
+      clones[name] = (clone, self.run_git("-C", str(clone), "rev-parse", "HEAD"))
+    # A local checkout of the submodule at the commit the upstream moves it to.
+    self.run_git("clone", "-q", str(source), str(clones["moved here too"][0] / "sub"))
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("Fast-forwarded", result.stdout)
+    for name, reason in [
+      ("moved upstream", "the upstream moves a submodule: sub"),
+      ("moved here too", "submodule or path with a newline: sub"),
+    ]:
+      clone, head = clones[name]
+      with self.subTest(name):
+        self.assertEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), head)
+        self.assertIn(f"Skipping {clone} (local changes; {reason})", result.stdout)
+
+  def test_failed_fetch_and_too_many_untracked_files_are_skipped(self):
+    offline = self.history_clone("offline", behind=2)
+    (offline / "a").write_text("3\n")
+    self.run_git(
+      "-C", str(offline), "remote", "set-url", "origin", str(self.home / "no")
+    )
+    crowded = self.history_clone("crowded", behind=2)
+    for number in range(1001):
+      (crowded / f"untracked {number}").touch()
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("Fast-forwarded", result.stdout)
+    self.assertIn(f"Skipping {offline} (local changes; fetch failed)", result.stdout)
+    self.assertIn(
+      f"Skipping {crowded} (local changes; 1001 untracked files)", result.stdout
+    )
+    for clone in [offline, crowded]:
+      self.assertEqual(
+        self.run_git("-C", str(clone), "rev-parse", "HEAD"),
+        self.run_git("-C", str(clone), "rev-parse", "origin/main~2"),
+      )
 
   def test_clean_run_and_dirty_skips_are_successful(self):
     dirty = self.repository(self.projects / "dirty")

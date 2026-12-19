@@ -117,8 +117,14 @@ adopt_upstream() {
   for name in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
     [[ ! -e "$git_dir/$name" ]] || return 1
   done
-  git -C "$repository" diff --cached --quiet 2>/dev/null || return 1
-  git_bounded -C "$repository" fetch --quiet >/dev/null 2>&1 || return 1
+  if ! git -C "$repository" diff --cached --quiet 2>/dev/null; then
+    adopt_detail='staged changes'
+    return 1
+  fi
+  if ! git_bounded -C "$repository" fetch --quiet >/dev/null 2>&1; then
+    adopt_detail='fetch failed'
+    return 1
+  fi
   upstream=$(git -C "$repository" rev-parse --verify --quiet '@{upstream}^{commit}') || return 1
   head=$(git -C "$repository" rev-parse --verify --quiet 'HEAD^{commit}') || return 1
   if ! git -C "$repository" merge-base --is-ancestor "$head" "$upstream"; then
@@ -179,21 +185,56 @@ adopt_upstream() {
 # adopt_verified REPOSITORY HEAD UPSTREAM INDEX STORE GIT_DIR VERSIONS: the
 # hashing half of adopt_upstream. VERSIONS holds the history of the untracked
 # paths the upstream lacks. The old working tree is kept as a commit in HEAD's
-# reflog (its id is printed). git reset --keep moves the files, so a file
-# edited after hashing aborts the move and the branch goes back to HEAD. A
-# kill between the two resets leaves the branch on that commit (pulls then
-# fail as diverged); `git reset --keep @{upstream}` finishes the move.
+# reflog (its id is printed). Git overwrites ignored files without asking, so
+# whatever sits where the upstream adds a path is verified like any other
+# change. The files move as a two-tree merge, which refuses to touch a file
+# edited after hashing, and each branch move names the commit it replaces, so
+# a commit made meanwhile stays on the branch and the move stops there. A
+# checkout where the upstream moves a submodule is refused: with
+# submodule.recurse the move would reach into it, past these checks. A kill
+# between the moves leaves the branch on the kept commit, and later runs skip
+# it or fail its pull as diverged: `git reset HEAD^` puts the branch back
+# (files untouched), and the next run adopts again.
 adopt_verified() {
   local repository=$1 head=$2 upstream=$3 index=$4 store=$5 git_dir=$6
-  local versions=$7 record path tree snapshot
-  local -a fields=() paths=() entries=() missing=()
-  local objects
+  local versions=$7 record path tree snapshot objects blocker prefix rest last=''
+  local message='pullall: working tree before adopting the upstream'
+  local -a fields=() paths=() entries=() missing=() blockers=()
   objects=$(git -C "$repository" rev-parse --path-format=absolute --git-path objects) || return 1
   # A copy of the real index: its stat data means only changed files are read.
   cp -- "$git_dir/index" "$index" || return 1
   GIT_INDEX_FILE="$index" GIT_OBJECT_DIRECTORY="$store" \
     GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" \
     git_bounded -C "$repository" add --all >/dev/null 2>&1 || return 1
+  # Where the upstream has a path this index lacks, anything on disk is an
+  # ignored file (add --all took the rest) that the move would overwrite, at
+  # the path itself or as a file where a parent directory must be: add it, so
+  # the checks below see it. Paths come sorted, so repeats are neighbours.
+  while IFS= read -r -d '' path; do
+    blocker=$path prefix=''
+    while [[ "$path" == "$prefix"*/* ]]; do
+      rest=${path#"$prefix"}
+      prefix+=${rest%%/*}
+      if [[ -L "$repository/$prefix" || ! -d "$repository/$prefix" ]]; then
+        blocker=$prefix
+        break
+      fi
+      prefix+=/
+    done
+    if [[ "$blocker" != "$last" && ( -e "$repository/$blocker" || -L "$repository/$blocker" ) ]]; then
+      blockers+=("$blocker")
+      last=$blocker
+    fi
+  done < <(GIT_INDEX_FILE="$index" git -C "$repository" diff-index --cached \
+    --name-only -z --no-renames --diff-filter=D "$upstream")
+  if (( ${#blockers[@]} )); then
+    printf '%s\0' "${blockers[@]}" |
+      GIT_INDEX_FILE="$index" GIT_OBJECT_DIRECTORY="$store" \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" GIT_LITERAL_PATHSPECS=1 \
+        git_bounded -C "$repository" add --force --pathspec-from-file=- \
+        --pathspec-file-nul >/dev/null 2>&1 ||
+      refuse 'in the way of the upstream' "${blockers[@]}" || return 1
+  fi
   while IFS= read -r -d '' record && IFS= read -r -d '' path; do
     read -r -a fields <<< "${record#:}"
     paths+=("$path")
@@ -220,13 +261,35 @@ adopt_verified() {
 
   # Every blob is now known to be in the real object store; write-tree checks.
   tree=$(GIT_INDEX_FILE="$index" git -C "$repository" write-tree 2>/dev/null) || return 1
+  while IFS= read -r -d '' record && IFS= read -r -d '' path; do
+    [[ "$record" != *' 160000 '* && "$record" != :160000\ * ]] || missing+=("$path")
+  done < <(git -C "$repository" diff-tree -r --raw -z --no-abbrev --no-renames \
+    "$tree" "$upstream")
+  (( ! ${#missing[@]} )) || refuse 'the upstream moves a submodule' "${missing[@]}" || return 1
   snapshot=$(git -C "$repository" -c user.name=pullall -c user.email=pullall@localhost \
-    commit-tree --no-gpg-sign -p "$head" -m 'pullall: working tree before adopting the upstream' \
-    "$tree") || return 1
-  git -C "$repository" reset --quiet "$snapshot" || return 1
-  if ! git -C "$repository" reset --quiet --keep "$upstream" >/dev/null 2>&1; then
-    git -C "$repository" reset --quiet "$head"
-    adopt_detail='git reset --keep refused (a file changed while pullall ran?)'
+    commit-tree --no-gpg-sign -p "$head" -m "$message" "$tree") || return 1
+  if ! git -C "$repository" diff --cached --quiet 2>/dev/null; then
+    adopt_detail='something was staged while pullall ran'
+    return 1
+  fi
+  if ! git -C "$repository" update-ref -m "$message" HEAD "$snapshot" "$head" 2>/dev/null; then
+    adopt_detail='the branch moved while pullall ran'
+    return 1
+  fi
+  if ! { git -C "$repository" reset --quiet &&
+    git -C "$repository" read-tree -m -u "$snapshot" "$upstream"; } >/dev/null 2>&1; then
+    adopt_detail='git refused to move the files (one changed while pullall ran?)'
+    if git -C "$repository" update-ref -m 'pullall: back, the upstream was not adopted' \
+      HEAD "$head" "$snapshot" 2>/dev/null; then
+      git -C "$repository" reset --quiet
+    else
+      adopt_detail+="; the branch moved too, so it is not back at $head"
+    fi
+    return 1
+  fi
+  if ! git -C "$repository" update-ref -m 'pullall: adopted the upstream' \
+    HEAD "$upstream" "$snapshot" 2>/dev/null; then
+    adopt_detail="files are at the upstream, but the branch moved while pullall ran (before: $snapshot)"
     return 1
   fi
   if [[ -n "$(git -C "$repository" status --porcelain)" ]]; then

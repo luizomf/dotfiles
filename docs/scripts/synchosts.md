@@ -69,7 +69,9 @@ upstream come back as untracked. `pullall` fast-forwards such a checkout when
 every change is a version of that path from a commit after its `HEAD` up to
 origin (or, for an untracked file origin lacks, from anywhere in origin's
 history); it prints the old working tree's commit id. Anything else is local
-work: the checkout stays skipped, and the skip names the paths.
+work: the checkout stays skipped, and the skip names the paths. That includes an
+ignored file sitting where origin adds a path (Git would overwrite it unasked),
+a submodule that origin moves, and a commit made while `pullall` ran.
 
 ## What is excluded
 
