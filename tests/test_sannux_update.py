@@ -110,7 +110,7 @@ class SannuxUpdateTests(unittest.TestCase):
       "\n".join(lines) + "\n"
     )
 
-  def run_update(self) -> tuple[str, str]:
+  def run_update(self, extra_env: dict[str, str] | None = None) -> tuple[str, str]:
     posts: list[tuple[str, str]] = []
     self.contexts: list[dict[str, Any]] = []
     inbox = serve(201, posts, self.contexts)
@@ -124,6 +124,7 @@ class SannuxUpdateTests(unittest.TestCase):
       "SANNUX_UPDATE_SMOKE_RUNNER": "/usr/bin/true",
       "XDG_STATE_HOME": str(self.root / "state"),
       "TMPDIR": str(self.root),
+      **(extra_env or {}),
     }
     env.pop("SANNUX_UPDATE_OMNEWS_URL", None)
     result = subprocess.run(  # noqa: S603
@@ -190,6 +191,23 @@ class SannuxUpdateTests(unittest.TestCase):
     self.assertTrue(step_output[0].startswith("== "), step_output)
     self.assertNotIn(step_output[0], body)
     self.assertTrue(body.rstrip().endswith("`context.step_output`)"), body)
+
+  def test_docker_down_posts_one_clear_alert_and_touches_nothing(self) -> None:
+    self.host_env(None)
+    self.stub("docker", 'case "$1" in info) exit 1 ;; esac\ntouch "$0.used"')
+    self.stub("sannux", f"touch {self.root}/sannux-ran")
+
+    title, body = self.run_update({"SANNUX_UPDATE_DOCKER_WAIT": "0"})
+
+    self.assertIn("Docker isn't running", title)
+    self.assertIn("sannux_update", body)
+    self.assertNotIn("docker tag", body)
+    self.assertNotIn("roll back", body.lower())
+    self.assertFalse(self.smoke_ran.exists())
+    self.assertFalse((self.root / "sannux-ran").exists())
+    self.assertFalse((self.scripts / "docker.used").exists())
+    pinned = self.root / "state" / "sannux-update" / "pinned"
+    self.assertEqual(list(pinned.iterdir()), [])
 
 
 if __name__ == "__main__":

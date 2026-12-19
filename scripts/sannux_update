@@ -27,6 +27,10 @@
 # outside the images), the alert says so, gives the start hint, and offers no
 # rollback. It is detected twice: a cheap probe before the expensive smoke is
 # queued, and the smoke report afterwards (`probe.omnews` the only FAIL).
+# Docker not running is the other exception, checked before any step: the
+# script waits for the daemon, then posts one alert (images unchanged, no
+# rollback, pins untouched) and exits 1. After a power cut, Docker Desktop on
+# macOS comes up only after the GUI login, so this can happen right at boot.
 # Logs: ${XDG_STATE_HOME:-~/.local/state}/sannux-update/logs/
 #
 # Environment:
@@ -34,6 +38,7 @@
 #                               "none" skips posting.
 #   SANNUX_UPDATE_SMOKE_RUNNER  Replace the smoke runner, e.g. /usr/bin/false to test the alert path.
 #   SANNUX_UPDATE_OMNEWS_URL    Omnews URL for the pre-smoke probe (no probe when unset).
+#   SANNUX_UPDATE_DOCKER_WAIT   Seconds to wait for the Docker daemon (default 300).
 #   SANNUX_UPDATE_OMNEWS_START  Text telling how to start Omnews, shown in its alert.
 # Both Omnews settings may also live in the Daily Paper host.env.
 
@@ -237,6 +242,26 @@ print(json.dumps({"author": sys.argv[1], "host": sys.argv[2], "project": "sannux
 }
 
 echo "sannux_update on $host: ${templates[*]}; log: $log"
+
+# Wait up to $1 seconds for the Docker daemon; 0 tries once.
+wait_for_docker() {
+  local deadline=$((SECONDS + $1))
+  until docker info > /dev/null 2>&1; do
+    ((SECONDS < deadline)) || return 1
+    sleep 5
+  done
+}
+
+if ! wait_for_docker "${SANNUX_UPDATE_DOCKER_WAIT:-300}"; then
+  printf '\nsannux_update on %s: Docker is not running; nothing was changed.\n' "$host"
+  post_alert "Docker isn't running on $host: sannux_update skipped, images unchanged" \
+    "The Docker daemon did not answer within ${SANNUX_UPDATE_DOCKER_WAIT:-300}s, so no step ran. The images and rollback pins are untouched: no rollback needed.
+
+Start Docker Desktop (log in to the GUI session if needed), then run \`sannux_update\`.
+
+Log: \`less $log\`"
+  exit 1
+fi
 
 if [[ "$checks_only" == false ]]; then
   for t in "${templates[@]}"; do
