@@ -4,9 +4,10 @@
 # and ~/sannux-data/agents (each if present), the Git checkouts directly under ~/sannux-data/services, and
 # the Git checkouts directly under PROJECTS_DIR (or one level below a
 # non-repository child). Dirty checkouts and ones without a remote are skipped;
-# one failure does not stop the others. A dirty checkout whose changes are
-# exactly its upstream's tree (synchosts copied the files before the commits
-# were pushed) is fetched and fast-forwarded instead (adopt_upstream).
+# one failure does not stop the others. A dirty checkout whose changes are all
+# copies of upstream versions (synchosts copies working trees between hosts at
+# different commits) is fetched and fast-forwarded instead (adopt_upstream);
+# a real local change keeps the skip, and the skip names the paths.
 # Each pull has a 60s timeout (GNU timeout or gtimeout is required; there is no
 # unbounded fallback). An interrupted pull is not rolled back: inspect the
 # checkout before retrying. Test: python3 -m unittest tests.test_pullall
@@ -14,6 +15,7 @@
 set -uo pipefail
 
 failures=()
+adopt_detail=''
 updated=0
 dirty=0
 non_repository=0
@@ -60,48 +62,179 @@ if [[ -z "$timeout_command" ]]; then
   exit 1
 fi
 
-# adopt_upstream REPOSITORY: succeed, with a clean checkout, when its local
-# changes are exactly its upstream's tree (synchosts copied a working tree
-# before its commits were pushed). Moves the branch to the upstream with a
-# mixed reset, which writes no working-tree file. Fails, leaving the branch,
-# index and files as they were, on: no upstream, an operation in progress,
-# something staged, a failed fetch, HEAD already at the upstream (the changes
-# are local work), a commit not on the upstream, an untracked path the
-# upstream lacks, or any path (content, mode, symlink) that differs. Its only
-# side effects are the fetch and, past the cheap checks, blobs for changed
-# files in the object store (git gc prunes them).
+# git_bounded ARGS...: git under the same deadline as the pulls.
+git_bounded() {
+  "$timeout_command" --signal=TERM --kill-after=5s 60s git "$@"
+}
+
+# path_versions REPOSITORY: read `git log --stdin` input (revisions, `--`, one
+# path per line) and print, after a leading newline, a "mode object<TAB>path"
+# line for each version those paths had in those commits (a deletion prints
+# zeros). Merges count against each parent, and renames are not followed.
+path_versions() {
+  local record path fields
+  printf '\n'
+  GIT_LITERAL_PATHSPECS=1 git_bounded -C "$1" log --stdin --full-history -m \
+    --raw -z --no-abbrev --no-renames --format= |
+    while IFS= read -r -d '' record; do
+      [[ "$record" == :* ]] || continue
+      IFS= read -r -d '' path || break
+      read -r -a fields <<< "${record#:}"
+      printf '%s %s\t%s\n' "${fields[1]}" "${fields[3]}" "$path"
+    done
+}
+
+# refuse LABEL PATH...: set adopt_detail to LABEL and the first few paths.
+refuse() {
+  local label=$1
+  shift
+  adopt_detail="$label: ${*:1:3}"
+  if (( $# > 3 )); then adopt_detail+=" (+$(( $# - 3 )) more)"; fi
+  return 1
+}
+
+# adopt_upstream REPOSITORY: succeed, with a clean checkout at its upstream,
+# when every local change is a copy synchosts brought from another host. Each
+# changed, added or deleted path must match a version that some commit after
+# HEAD, up to the upstream, gave it; an untracked path the upstream lacks (a
+# deleted file that came back) must match a version it had anywhere in the
+# upstream's history. Anything else is local work: it fails, sets
+# adopt_detail, and leaves branch, index and files as they were. These fail
+# too: no upstream, an operation in progress, something staged, a failed
+# fetch, a commit not on the upstream, a tracked file at a version from
+# before HEAD (what a local revert looks like), a submodule change, or over
+# 1000 untracked files. Tracked edits on a checkout already at its upstream
+# and untracked paths are refused before anything is hashed, and hashing
+# writes only to a throwaway object store, so a refusal adds nothing to the
+# repository.
 adopt_upstream() {
-  local repository=$1 git_dir name upstream index tree result=1
+  local repository=$1 git_dir name head upstream index store result path line
+  local -a untracked=() lingering=() missing=()
+  local versions=$'\n'
+  adopt_detail=''
   git -C "$repository" rev-parse --verify --quiet '@{upstream}' >/dev/null 2>&1 || return 1
   git_dir=$(git -C "$repository" rev-parse --absolute-git-dir 2>/dev/null) || return 1
   for name in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
     [[ ! -e "$git_dir/$name" ]] || return 1
   done
   git -C "$repository" diff --cached --quiet 2>/dev/null || return 1
-  "$timeout_command" --signal=TERM --kill-after=5s 60s \
-    git -C "$repository" fetch --quiet >/dev/null 2>&1 || return 1
+  git_bounded -C "$repository" fetch --quiet >/dev/null 2>&1 || return 1
   upstream=$(git -C "$repository" rev-parse --verify --quiet '@{upstream}^{commit}') || return 1
-  [[ "$(git -C "$repository" rev-parse HEAD)" != "$upstream" ]] || return 1
-  git -C "$repository" merge-base --is-ancestor HEAD "$upstream" || return 1
-  tree=$(git -C "$repository" rev-parse --verify --quiet "$upstream^{tree}") || return 1
-  index=$(mktemp "${TMPDIR:-/tmp}/pullall-index.XXXXXX") || return 1
-  # First a throwaway index of the upstream tree: any untracked path it lacks
-  # means a mismatch (a directory walk, no hashing). Then a copy of the real
-  # index (its stat data means only changed files are hashed), updated from
-  # the working tree: it writes the upstream's tree only if every path matches.
-  if GIT_INDEX_FILE="$index" git -C "$repository" read-tree "$upstream" &&
-    [[ -z "$(GIT_INDEX_FILE="$index" git -C "$repository" ls-files --others --exclude-standard)" ]] &&
-    cp -- "$git_dir/index" "$index" &&
-    GIT_INDEX_FILE="$index" "$timeout_command" --signal=TERM --kill-after=5s 60s \
-      git -C "$repository" add --all >/dev/null 2>&1 &&
-    [[ "$(GIT_INDEX_FILE="$index" git -C "$repository" write-tree)" == "$tree" ]] &&
-    git -C "$repository" reset --quiet "$upstream" &&
-    [[ -z "$(git -C "$repository" status --porcelain)" ]]; then
-    printf 'Fast-forwarded %s: its local changes were already upstream.\n' "$repository"
-    result=0
+  head=$(git -C "$repository" rev-parse --verify --quiet 'HEAD^{commit}') || return 1
+  if ! git -C "$repository" merge-base --is-ancestor "$head" "$upstream"; then
+    adopt_detail='commits not on the upstream'
+    return 1
   fi
-  rm -f -- "$index" "$index.lock"
+  # At the upstream, only an untracked file can be a copy: an edit is local.
+  if [[ "$head" == "$upstream" ]]; then
+    while IFS= read -r -d '' path; do
+      missing+=("$path")
+    done < <(git -C "$repository" diff -z --name-only)
+    (( ! ${#missing[@]} )) || refuse 'not a version from the upstream' "${missing[@]}" || return 1
+  fi
+
+  # Untracked paths, by name: those the upstream lacks must have existed in
+  # its history. Real local data fails here, before any hashing.
+  while IFS= read -r -d '' path; do
+    untracked+=("$path")
+  done < <(git -C "$repository" ls-files -z --others --exclude-standard)
+  if (( ${#untracked[@]} > 1000 )); then
+    adopt_detail="${#untracked[@]} untracked files"
+    return 1
+  fi
+  for path in ${untracked[@]+"${untracked[@]}"}; do
+    [[ "$path" != *$'\n'* ]] || refuse 'path with a newline' "$path" || return 1
+  done
+  if (( ${#untracked[@]} )); then
+    # A path the upstream has prints its object id; one it lacks, "REV:PATH missing".
+    while IFS= read -r line; do
+      if [[ "$line" == "$upstream:"*' missing' ]]; then
+        line=${line#"$upstream:"}
+        lingering+=("${line% missing}")
+      fi
+    done < <(printf '%s\n' "${untracked[@]/#/$upstream:}" |
+      git -C "$repository" cat-file --batch-check)
+  fi
+  if (( ${#lingering[@]} )); then
+    # $() drops the last newline; every line must end in one to match.
+    versions=$(printf '%s\n' "$upstream" -- "${lingering[@]}" |
+      path_versions "$repository")$'\n' || return 1
+    for path in "${lingering[@]}"; do
+      [[ "$versions" == *$'\t'"$path"$'\n'* ]] || missing+=("$path")
+    done
+    (( ! ${#missing[@]} )) || refuse 'never on the upstream' "${missing[@]}" || return 1
+  fi
+
+  index=$(mktemp "${TMPDIR:-/tmp}/pullall-index.XXXXXX") || return 1
+  if ! store=$(mktemp -d "${TMPDIR:-/tmp}/pullall-objects.XXXXXX"); then
+    rm -f -- "$index"
+    return 1
+  fi
+  adopt_verified "$repository" "$head" "$upstream" "$index" "$store" "$git_dir" "$versions"
+  result=$?
+  rm -rf -- "$store" "$index" "$index.lock"
   return "$result"
+}
+
+# adopt_verified REPOSITORY HEAD UPSTREAM INDEX STORE GIT_DIR VERSIONS: the
+# hashing half of adopt_upstream. VERSIONS holds the history of the untracked
+# paths the upstream lacks. The old working tree is kept as a commit in HEAD's
+# reflog (its id is printed). git reset --keep moves the files, so a file
+# edited after hashing aborts the move and the branch goes back to HEAD. A
+# kill between the two resets leaves the branch on that commit (pulls then
+# fail as diverged); `git reset --keep @{upstream}` finishes the move.
+adopt_verified() {
+  local repository=$1 head=$2 upstream=$3 index=$4 store=$5 git_dir=$6
+  local versions=$7 record path tree snapshot
+  local -a fields=() paths=() entries=() missing=()
+  local objects
+  objects=$(git -C "$repository" rev-parse --path-format=absolute --git-path objects) || return 1
+  # A copy of the real index: its stat data means only changed files are read.
+  cp -- "$git_dir/index" "$index" || return 1
+  GIT_INDEX_FILE="$index" GIT_OBJECT_DIRECTORY="$store" \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" \
+    git_bounded -C "$repository" add --all >/dev/null 2>&1 || return 1
+  while IFS= read -r -d '' record && IFS= read -r -d '' path; do
+    read -r -a fields <<< "${record#:}"
+    paths+=("$path")
+    entries+=("${fields[1]} ${fields[3]}"$'\t'"$path")
+  done < <(GIT_INDEX_FILE="$index" git -C "$repository" diff-index --cached \
+    --raw -z --no-abbrev --no-renames "$head")
+  for record in ${entries[@]+"${entries[@]}"}; do
+    path=${record#*$'\t'}
+    if [[ "$path" == *$'\n'* ]]; then
+      missing+=("$path")
+    elif [[ "$record" == 160000\ * ]]; then
+      missing+=("$path")
+    fi
+  done
+  (( ! ${#missing[@]} )) || refuse 'submodule or path with a newline' "${missing[@]}" || return 1
+  if (( ${#paths[@]} )) && [[ "$head" != "$upstream" ]]; then
+    versions+=$(printf '%s\n' "^$head" "$upstream" -- "${paths[@]}" |
+      path_versions "$repository")$'\n' || return 1
+  fi
+  for record in ${entries[@]+"${entries[@]}"}; do
+    [[ "$versions" == *$'\n'"$record"$'\n'* ]] || missing+=("${record#*$'\t'}")
+  done
+  (( ! ${#missing[@]} )) || refuse 'not a version from the upstream' "${missing[@]}" || return 1
+
+  # Every blob is now known to be in the real object store; write-tree checks.
+  tree=$(GIT_INDEX_FILE="$index" git -C "$repository" write-tree 2>/dev/null) || return 1
+  snapshot=$(git -C "$repository" -c user.name=pullall -c user.email=pullall@localhost \
+    commit-tree --no-gpg-sign -p "$head" -m 'pullall: working tree before adopting the upstream' \
+    "$tree") || return 1
+  git -C "$repository" reset --quiet "$snapshot" || return 1
+  if ! git -C "$repository" reset --quiet --keep "$upstream" >/dev/null 2>&1; then
+    git -C "$repository" reset --quiet "$head"
+    adopt_detail='git reset --keep refused (a file changed while pullall ran?)'
+    return 1
+  fi
+  if [[ -n "$(git -C "$repository" status --porcelain)" ]]; then
+    adopt_detail="at the upstream now, but files changed while pullall ran (before: $snapshot)"
+    return 1
+  fi
+  printf 'Fast-forwarded %s: its local changes were copies of upstream versions (before: %s).\n' \
+    "$repository" "$snapshot"
 }
 
 pull_repository() {
@@ -120,7 +253,7 @@ pull_repository() {
   fi
   if status="$(git -C "$repository" status --porcelain)"; then
     if [[ -n "$status" ]] && ! adopt_upstream "$repository"; then
-      printf 'Skipping %s (local changes).\n' "$repository"
+      printf 'Skipping %s (local changes%s).\n' "$repository" "${adopt_detail:+; $adopt_detail}"
       (( dirty += 1 ))
       return
     fi

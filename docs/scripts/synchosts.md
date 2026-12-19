@@ -62,9 +62,14 @@ target is not expanded.
 Copying a binary or service template does not install, build, or activate it.
 `~/dotfiles` itself is not copied: unless `--skip-pull` is given, `pullall` runs
 over SSH on every selected host first (skipping dirty checkouts), so commit and
-push dotfiles changes before syncing. Project files copied before their commits
-were pushed leave the target dirty; once origin holds exactly those files,
-`pullall` fast-forwards that checkout instead of skipping it.
+push dotfiles changes before syncing. Checkouts travel as plain files (minus
+`.git`), so a host at another commit, or one `--skip-pull` left behind, receives
+files that make its checkout dirty, and rsync never deletes, so files deleted
+upstream come back as untracked. `pullall` fast-forwards such a checkout when
+every change is a version of that path from a commit after its `HEAD` up to
+origin (or, for an untracked file origin lacks, from anywhere in origin's
+history); it prints the old working tree's commit id. Anything else is local
+work: the checkout stays skipped, and the skip names the paths.
 
 ## What is excluded
 
