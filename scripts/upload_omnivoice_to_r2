@@ -248,9 +248,14 @@ fi
 force_arg=0
 [[ "$force" == true ]] && force_arg=1
 
-"$UV_BIN" run --quiet --with 'boto3>=1.40,<2' python - \
-  "$R2_ENDPOINT" "$R2_BUCKET" "$object_key" "$AUDIO_PATH" \
-  "$public_url" "$force_arg" "$audio_sha256" "$audio_size" <<'PY'
+audio_file="$AUDIO_PATH"
+[[ "$audio_file" == /* ]] || audio_file="$PWD/$audio_file"
+
+# Run uv and Python from / so neither reads a project, environment or module
+# from the caller's directory; the audio path was made absolute above.
+(cd / && "$UV_BIN" run --no-project --quiet --with 'boto3>=1.40,<2' python -I - \
+  "$R2_ENDPOINT" "$R2_BUCKET" "$object_key" "$audio_file" \
+  "$public_url" "$force_arg" "$audio_sha256" "$audio_size") <<'PY'
 import hashlib
 import os
 import sys

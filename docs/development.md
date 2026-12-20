@@ -40,6 +40,10 @@ uv run --locked pyright path/to/file.py
 Drop the paths (and add `--statistics` to `ruff check`) for a read-only
 overview.
 
+`tests/test_inline_python.py` runs with every test selection: shell code runs
+inline Python (`-c`, `-m`, stdin) with `python3 -I`, and `uv run` with
+`--project` or after `cd /`, so neither imports from the caller's directory.
+
 Ruff selects `ALL` except docstrings (`D`), `print` (`T201`), and `COM812`
 (conflicts with the formatter). Tests also ignore `ANN201` and `S101`, and keep
 unittest style by ignoring `PT009` and `PT027`. Pyright runs in `strict` mode

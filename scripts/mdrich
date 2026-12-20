@@ -34,6 +34,13 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
+# Run uv and Python from / so neither reads a project, environment or module
+# from the caller's directory; file arguments are made absolute first.
+rich_markdown() {
+  (cd / && uv run --no-project --with "rich==${DEFAULT_RICH_VERSION}" \
+    python -I -m rich.markdown "$@")
+}
+
 main() {
   local -a files=()
 
@@ -66,16 +73,17 @@ main() {
       return 2
     fi
 
-    uv run --with "rich==${DEFAULT_RICH_VERSION}" -m rich.markdown -
+    rich_markdown -
     return 0
   fi
 
-  local file
-  for file in "${files[@]}"; do
-    [[ -f "$file" ]] || die "file not found: $file"
+  local i
+  for i in "${!files[@]}"; do
+    [[ -f "${files[i]}" ]] || die "file not found: ${files[i]}"
+    [[ "${files[i]}" == /* ]] || files[i]="$PWD/${files[i]}"
   done
 
-  uv run --with "rich==${DEFAULT_RICH_VERSION}" -m rich.markdown -c -p -w 80 "${files[@]}"
+  rich_markdown -c -p -w 80 "${files[@]}"
 }
 
 main "$@"

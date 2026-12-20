@@ -13,7 +13,8 @@
 # python3 -m unittest, shell tests with bash, Lua tests with headless nvim
 # (skipped when nvim is missing).
 # tests/test_cred.sh writes to the host's real secret store, so it runs only in
-# a full run or when named.
+# a full run or when named. Repository-wide lints (tests/test_inline_python.py)
+# run with any selection: no single path names what they cover.
 
 set -euo pipefail
 
@@ -21,6 +22,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 
 full_run_only=(tests/test_cred.sh)
+every_run=(tests/test_inline_python.py)
 
 all_tests() {
   local test_file
@@ -92,9 +94,14 @@ else
   while IFS= read -r test_file; do
     selected+=("$test_file")
   done < <(
-    for path in "${paths[@]}"; do
-      covering_tests "${path#./}"
-    done | sort -u
+    {
+      for path in "${paths[@]}"; do
+        covering_tests "${path#./}"
+      done
+      for test_file in "${every_run[@]}"; do
+        [[ -f "$test_file" ]] && printf '%s\n' "$test_file"
+      done
+    } | sort -u
   )
 fi
 ((${#selected[@]})) || exit 0
@@ -128,8 +135,9 @@ for test_file in "${selected[@]}"; do
   esac
 done
 if ((${#python_modules[@]})); then
-  printf '== python3 -m unittest %s\n' "${python_modules[*]}"
-  python3 -m unittest "${python_modules[@]}" || failed+=("Python tests")
+  unittest=(python3 -m unittest) # python-cwd-ok: tests import from the repository root
+  printf '== %s %s\n' "${unittest[*]}" "${python_modules[*]}"
+  "${unittest[@]}" "${python_modules[@]}" || failed+=("Python tests")
 fi
 
 if ((${#failed[@]})); then

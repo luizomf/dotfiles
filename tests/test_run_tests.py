@@ -150,6 +150,14 @@ class RunTestsTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     self.assertTrue((self.root / "ran-cred").exists())
 
+  def test_repository_lints_run_with_any_selection(self) -> None:
+    self.write("tests/test_inline_python.py", PASSING_PY.format(name="lint"))
+
+    result = self.run_tests("scripts/unrelated")
+
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertTrue((self.root / "ran-lint").exists())
+
 
 if __name__ == "__main__":
   unittest.main()

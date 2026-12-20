@@ -121,7 +121,7 @@ install_claude_delete_guard() {
   mkdir -p "$run_home/.claude/hooks"
   install -m 0755 "$dotfiles_dir/scripts/agent_delete_guard" \
     "$run_home/.claude/hooks/agent_delete_guard"
-  python3 - "$run_home/.claude/settings.json" <<'PY'
+  python3 -I - "$run_home/.claude/settings.json" <<'PY'
 import json
 import sys
 from pathlib import Path

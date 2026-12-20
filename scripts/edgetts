@@ -20,5 +20,6 @@ if ! command -v uv > /dev/null 2>&1; then
 fi
 
 # Use the local locked project, not a globally installed tool or a PyPI namesake.
-# Keep the caller's working directory so relative input/output paths still work.
-exec uv run --project "$EDGETTS_DIR" --locked --no-dev python -m edgetts "$@"
+# Keep the caller's working directory so relative input/output paths still work;
+# -I keeps that directory off the import path.
+exec uv run --project "$EDGETTS_DIR" --locked --no-dev python -I -m edgetts "$@"

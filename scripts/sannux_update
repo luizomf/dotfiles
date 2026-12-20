@@ -142,7 +142,7 @@ cache_under_1gb() {
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2> /dev/null; }
 
 job_field() {
-  omqueue job inspect "$1" --json | python3 -c '
+  omqueue job inspect "$1" --json | python3 -I -c '
 import json, sys
 job = json.load(sys.stdin)["job"]
 attempt = (job.get("attempts") or [{}])[-1]
@@ -190,7 +190,7 @@ smoke() {
     bq --json --concurrency-key daily-paper-automation --label sannux-update-smoke \
       --cwd "$SITE_ROOT" -- /usr/bin/env "OM_PATHS_FILE=$OM_PATHS_FILE" "$runner" --smoke-test
   )" || return 1
-  job="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["jobId"])' "$accepted")" || return 1
+  job="$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["jobId"])' "$accepted")" || return 1
   echo "Smoke job: $job (queued behind any Daily Paper work)"
   omqueue logs "$job" --raw 2>&1 | tee "$out"
   while :; do
@@ -226,7 +226,7 @@ post_alert() {
   [[ "$inbox" != none ]] || return 0
   # The failing steps' output goes in context, one line per item, so the body
   # stays a phone read (infra#11); the newest lines win the inbox's 16 KiB.
-  python3 -c '
+  python3 -I -c '
 import json, sys
 lines = [line[:400] for line in sys.argv[6].splitlines()]
 while lines and len(json.dumps(lines)) > 12000:

@@ -15,7 +15,7 @@ output="${2:-${input%.srt}.txt}"
   exit 1
 }
 
-python3 - "$input" "$output" <<'PY'
+python3 -I - "$input" "$output" <<'PY'
 from __future__ import annotations
 
 import re

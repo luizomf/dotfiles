@@ -39,7 +39,7 @@ trap 'rm -f "$message_file" "$output_file"' EXIT
 # Antigravity's stream-json input reads each turn from stdin, so large prompts
 # stay out of argv. Do not ask the agent to read the prompt from a file: that
 # costs extra tool turns, and short prompts can spiral into minutes of tools.
-python3 -c '
+python3 -I -c '
 import json, sys
 prompt = sys.stdin.read()
 if not prompt:
@@ -56,7 +56,7 @@ status=$?
 set -e
 
 # Print only the final answer of a complete, successful turn.
-python3 - "$output_file" "$status" <<'PY'
+python3 -I - "$output_file" "$status" <<'PY'
 import json
 import sys
 

@@ -104,7 +104,7 @@ inbox_ping_failed() {
     return 0
   fi
   # shellcheck disable=SC2016 # Python source, not shell.
-  response="$(python3 -c '
+  response="$(python3 -I -c '
 import json, os, re, socket, sys
 label, rc, err, host, mins = sys.argv[1:6]
 # Mask obvious secrets: this inbox has no auth.
@@ -142,7 +142,7 @@ inbox_ping_ok() {
     -H 'Content-Type: application/json' -d '{"done": true}' \
     "${INBOX_URL%/}/api/messages/$id" 2>/dev/null || log "inbox: closing alert $id failed"
   # shellcheck disable=SC2016 # Python source, not shell.
-  python3 -c '
+  python3 -I -c '
 import json, sys
 print(json.dumps({"author": "keepwarm-" + sys.argv[2], "host": sys.argv[2],
     "project": "keepwarm", "category": "note", "priority": "low",
