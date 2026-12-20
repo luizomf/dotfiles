@@ -9,6 +9,14 @@ import unittest
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+FAKE_CURL = '#!/bin/sh\nprintf \'{"models":[{"name":"fixture-local:latest"}]}\'\n'
+
+
+def write_fake_curl(scripts: Path) -> None:
+  """Stand in for Ollama's /api/tags, listing only fixture-local."""
+  curl = scripts / "curl"
+  curl.write_text(FAKE_CURL, encoding="utf-8")
+  curl.chmod(0o755)
 
 
 class TestModelsTests(unittest.TestCase):
@@ -37,6 +45,7 @@ class TestModelsTests(unittest.TestCase):
         "fi\n"
         "printf 'OK\\n'\n"
       )
+      write_fake_curl(scripts)
       for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
         executable = scripts / name
         executable.write_text(fake_agent, encoding="utf-8")
@@ -76,6 +85,52 @@ class TestModelsTests(unittest.TestCase):
             system == "Darwin",
           )
 
+  def test_missing_local_model_fails_once_and_skips_pi_checks(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      home = root / "home"
+      home.mkdir()
+      scripts = root / "scripts"
+      scripts.mkdir()
+      projects = root / "projects"
+      launcher = scripts / "test_models"
+      shutil.copyfile(REPOSITORY / "scripts/test_models", launcher)
+      paths = root / "paths.sh"
+      # A shell left exporting a model Ollama no longer has (2026-12-20).
+      paths.write_text(
+        f"export PROJECTS_DIR='{projects}'\nexport LOCAL_MODEL=removed-model:30b\n",
+        encoding="utf-8",
+      )
+      write_fake_curl(scripts)
+      for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
+        executable = scripts / name
+        executable.write_text("#!/bin/sh\nprintf 'OK\\n'\n", encoding="utf-8")
+        executable.chmod(0o755)
+      uname = scripts / "uname"
+      uname.write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+      uname.chmod(0o755)
+      # Safe: copied launcher, synthetic HOME/config, all runners fake.
+      result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(launcher)],
+        env={
+          **os.environ,
+          "HOME": str(home),
+          "OM_PATHS_FILE": str(paths),
+          "PATH": f"{scripts}{os.pathsep}{os.environ['PATH']}",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+      )
+      self.assertNotEqual(result.returncode, 0)
+      missing = "FAIL: LOCAL_MODEL=removed-model:30b is not installed"
+      self.assertIn(missing, result.stdout)
+      self.assertNotIn("/ Ollama / removed-model:30b (exit", result.stdout)
+      self.assertNotIn("PASS: Pi host", result.stdout)
+      self.assertIn("PASS: Claude host / opus", result.stdout)
+      self.assertIn("Failures: 1", result.stdout)
+
   @unittest.skipIf(sys.platform.startswith("linux"), "Linux hosts always use host.env")
   def test_daily_smoke_is_skipped_without_host_config(self):
     with tempfile.TemporaryDirectory() as temporary:
@@ -95,6 +150,7 @@ class TestModelsTests(unittest.TestCase):
         encoding="utf-8",
       )
       fake_agent = "#!/bin/sh\nprintf 'OK\\n'\n"
+      write_fake_curl(scripts)
       for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
         executable = scripts / name
         executable.write_text(fake_agent, encoding="utf-8")

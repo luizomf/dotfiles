@@ -52,7 +52,41 @@ else
   failures=$((failures + 1))
 fi
 
+# ollama_has_model <id>: 0 installed, 1 absent, 2 Ollama unreadable (the Pi
+# checks then run and report the outage themselves). An absent LOCAL_MODEL
+# otherwise fails all three Pi checks with a bare 404 that reads like an image
+# fault; the usual cause is a shell still exporting a model since removed
+# (2026-12-20: a manual `LOCAL_MODEL=old-model; ollama run ...` test).
+ollama_has_model() {
+  local host="${OLLAMA_HOST:-m4128.local:11434}" tags
+  [[ "$host" == http* ]] || host="http://$host"
+  tags="$(curl -fsS --connect-timeout 5 --max-time 15 "$host/api/tags" 2> /dev/null)" || return 2
+  python3 -I -c '
+import json, sys
+model = sys.argv[1] if ":" in sys.argv[1] else sys.argv[1] + ":latest"
+try:
+    names = {m["name"] for m in json.loads(sys.argv[2])["models"]}
+except (ValueError, KeyError, TypeError):
+    sys.exit(2)
+sys.exit(0 if model in names else 1)' "$1" "$tags"
+}
+
+local_model_ok=true
 if [[ -n "${LOCAL_MODEL:-}" ]]; then
+  model_status=0
+  ollama_has_model "$LOCAL_MODEL" || model_status=$?
+  if [[ "$model_status" -eq 1 ]]; then
+    local_model_ok=false
+    printf '\n========== Pi / Ollama / %s ==========\n' "$LOCAL_MODEL"
+    printf 'Ollama at %s has no %s. Not an image fault: this shell exports a stale LOCAL_MODEL\n' \
+      "${OLLAMA_HOST:-m4128.local:11434}" "$LOCAL_MODEL"
+    printf 'or the default model was removed. Open a new shell (or export the zsh/config/env default) and rerun.\n'
+    results+=("FAIL: LOCAL_MODEL=$LOCAL_MODEL is not installed in Ollama (stale shell export?); Pi checks skipped")
+    failures=$((failures + 1))
+  fi
+fi
+
+if [[ -n "${LOCAL_MODEL:-}" && "$local_model_ok" == true ]]; then
   check_model "Pi host / Ollama / $LOCAL_MODEL" \
     pi --provider ollama --model "$LOCAL_MODEL" --thinking low --no-session -p
   if [[ "$refresh_ok" == true ]]; then
@@ -63,7 +97,7 @@ if [[ -n "${LOCAL_MODEL:-}" ]]; then
       sannux run pi --provider ollama --model "$LOCAL_MODEL" \
       --thinking low --no-session -p
   fi
-else
+elif [[ -z "${LOCAL_MODEL:-}" ]]; then
   results+=("FAIL: LOCAL_MODEL is unset; local-model checks skipped")
   failures=$((failures + 1))
 fi
@@ -90,7 +124,7 @@ check_model 'Antigravity ephemeral home / Gemini 4 Neon (High)' \
 if [[ "$refresh_ok" == true ]]; then
   daily_runner="$PROJECTS_DIR/daily-paper/runners/run-pi-ephemeral.sh"
   daily_paths="${OM_PATHS_FILE:-$HOME/.config/daily-paper/host.env}"
-  if [[ -z "${LOCAL_MODEL:-}" ]]; then
+  if [[ -z "${LOCAL_MODEL:-}" || "$local_model_ok" == false ]]; then
     :
   elif [[ -n "${OM_PATHS_FILE:-}" || -f "$daily_paths" || "$(uname -s)" == Linux ]]; then
     # host.env enables the claude-code sandbox, which the Pi runner rejects:
