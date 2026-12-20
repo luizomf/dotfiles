@@ -1,6 +1,0 @@
-#!/usr/bin/env bash
-# restart_vpn: WireGuard was retired on every host (Headscale migration, S8);
-# Tailscale needs no restart. Kept as a no-op so old cleanup sweeps that end
-# with `restart_vpn` don't fail; drop it from them.
-echo "restart_vpn: WireGuard is retired; nothing to do (Tailscale needs no restart)." >&2
-exit 0
