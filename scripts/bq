@@ -31,7 +31,10 @@ def reexec_with_supported_python() -> None:
   """
   current = Path(sys.executable).resolve()
   for directory in os.environ.get("PATH", "").split(os.pathsep):
-    candidate = Path(directory or ".") / "python3"
+    # An empty or relative entry names the working directory, not an install.
+    if not Path(directory).is_absolute():
+      continue
+    candidate = Path(directory) / "python3"
     if not os.access(candidate, os.X_OK) or candidate.resolve() == current:
       continue
     probe = [candidate, "-I", "-c", "import sys; sys.exit(sys.version_info < (3, 10))"]

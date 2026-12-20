@@ -49,7 +49,8 @@ uv self update
 echo "Running uv upgrade tools: pyright mypy ruff"
 uv tool upgrade pyright mypy ruff
 echo "Running uv python upgrade"
-uv python upgrade
+# From /, so uv reads no uv.toml or .python-version from the caller's directory.
+(cd / && uv python upgrade)
 
 echo "Running npm upgrade for global packages: gemini npm prettier corepack"
 # Not `npm -g upgrade`: under the release cooldown it downgrades fresh versions.

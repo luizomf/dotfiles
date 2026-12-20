@@ -877,5 +877,26 @@ class BqOldInterpreterTests(unittest.TestCase):
     self.assertIn("bq: Python 3.10+ required", result.stderr)
 
 
+class BqInterpreterSearchTests(unittest.TestCase):
+  def test_skips_empty_and_relative_path_entries(self) -> None:
+    module = runpy.run_path(str(BQ))
+    checked: list[Path] = []
+
+    def record(path: Path, _mode: int) -> bool:
+      checked.append(path)
+      return False
+
+    search_path = os.pathsep.join(["", "relative/bin", "/absolute/bin"])
+    with (
+      patch.dict(os.environ, {"PATH": search_path}),
+      patch("os.access", side_effect=record),
+      redirect_stderr(io.StringIO()),
+      self.assertRaises(SystemExit),
+    ):
+      module["reexec_with_supported_python"]()
+
+    self.assertEqual(checked, [Path("/absolute/bin/python3")])
+
+
 if __name__ == "__main__":
   unittest.main()
