@@ -71,7 +71,10 @@ origin (or, for an untracked file origin lacks, from anywhere in origin's
 history); it prints the old working tree's commit id. Anything else is local
 work: the checkout stays skipped, and the skip names the paths. That includes an
 ignored file sitting where origin adds a path (Git would overwrite it unasked),
-a submodule that origin moves, and a commit made while `pullall` ran.
+a submodule that origin moves, and a commit made while `pullall` ran. A clean
+checkout's pull is a fetch plus `git merge --ff-only --no-overwrite-ignore`, so
+an ignored file where origin adds a path fails that pull instead of being
+replaced.
 
 ## What is excluded
 

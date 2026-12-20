@@ -79,7 +79,15 @@ class PullAllTests(unittest.TestCase):
       "  '-c', 'user.name=x', '-c', 'user.email=x@example.invalid', 'commit',\n"
       "  '-qm', 'local work', '--']\n"
       f" subprocess.check_call([{self.git!r}, '-C', args[1], *action, file])\n"
-      "if args[2] == 'pull':\n"
+      "# A pull is `fetch --all`, then `merge`: real for fixture clones of a\n"
+      "# local origin, faked for repositories whose remote is example.invalid.\n"
+      "pulling = args[2] == 'fetch' and '--all' in args\n"
+      "if pulling or args[2] == 'merge':\n"
+      " config = pathlib.Path(args[1]) / '.git' / 'config'\n"
+      " fake = 'example.invalid' in config.read_text()\n"
+      "if args[2] == 'merge' and fake:\n"
+      " sys.exit(0)\n"
+      "if pulling:\n"
       " with (pathlib.Path(os.environ['HOME']) / 'pulls').open('a') as log:\n"
       "  log.write(pathlib.Path(args[1]).name + '\\n')\n"
       " if pathlib.Path(args[1]).name == os.environ.get('STALLED_REPO'):\n"
@@ -90,7 +98,10 @@ class PullAllTests(unittest.TestCase):
       "   (pathlib.Path(os.environ['HOME']) / (role + '.pid')).write_text("
       "str(os.getpid()))\n"
       "  time.sleep(2)  # Bounded even before timeout support exists.\n"
-      " sys.exit(17 if pathlib.Path(args[1]).name == 'failed' else 0)\n"
+      " if pathlib.Path(args[1]).name == 'failed':\n"
+      "  sys.exit(17)\n"
+      " if fake:\n"
+      "  sys.exit(0)\n"
       f"os.execv({self.git!r}, [{self.git!r}, *args])\n"
     )
     shim.chmod(0o755)
@@ -696,6 +707,36 @@ class PullAllTests(unittest.TestCase):
       self.run_git("-C", str(copied), "rev-parse", "origin/main"),
     )
     self.assertEqual(self.run_git("-C", str(copied), "status", "--porcelain"), "")
+
+  def test_clean_pull_never_overwrites_ignored_files(self):
+    # A plain `git pull` replaces an ignored file the upstream starts tracking.
+    cases = {
+      "clean file": "kept",
+      "clean file for a directory": "log",
+      "clean directory for a file": "dir/p",
+    }
+    clones: dict[str, tuple[Path, str]] = {}
+    for name, path in cases.items():
+      clone = self.ignoring_clone(name)
+      self.run_git("-C", str(clone), "checkout", "-q", "--", "a")
+      (clone / path).parent.mkdir(exist_ok=True)
+      (clone / path).write_text("mine\n")
+      clones[name] = (clone, self.run_git("-C", str(clone), "rev-parse", "HEAD"))
+    free = self.ignoring_clone("clean and free")
+    self.run_git("-C", str(free), "checkout", "-q", "--", "a")
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 1, result.stderr)
+    for name, (clone, head) in clones.items():
+      path = cases[name]
+      with self.subTest(name):
+        self.assertEqual((clone / path).read_text(), "mine\n")
+        self.assertEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), head)
+        self.assertIn(f"FAILED: pull: {clone}", result.stdout)
+    self.assertEqual(
+      self.run_git("-C", str(free), "rev-parse", "HEAD"),
+      self.run_git("-C", str(free), "rev-parse", "origin/main"),
+    )
+    self.assertIn("3 failed", result.stdout)
 
   def test_submodule_moves_are_never_adopted(self):
     # The move would reach into a submodule (submodule.recurse), past the checks.

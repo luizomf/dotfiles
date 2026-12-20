@@ -8,9 +8,11 @@
 # copies of upstream versions (synchosts copies working trees between hosts at
 # different commits) is fetched and fast-forwarded instead (adopt_upstream);
 # a real local change keeps the skip, and the skip names the paths.
-# Each pull has a 60s timeout (GNU timeout or gtimeout is required; there is no
-# unbounded fallback). An interrupted pull is not rolled back: inspect the
-# checkout before retrying. Test: python3 -m unittest tests.test_pullall
+# A pull is a fetch, then a fast-forward that refuses to overwrite ignored
+# files (a plain `git pull` replaces them silently when the upstream starts
+# tracking their path). Each step has a 60s timeout (GNU timeout or gtimeout is
+# required; there is no unbounded fallback). An interrupted pull is not rolled
+# back: inspect the checkout before retrying. Test: python3 -m unittest tests.test_pullall
 
 set -uo pipefail
 
@@ -301,7 +303,7 @@ adopt_verified() {
 }
 
 pull_repository() {
-  local repository=$1 required=${2:-0} status result
+  local repository=$1 required=${2:-0} status
 
   # A .git file is also a checkout (worktree/submodule). Do not mistake an
   # ordinary child directory inside a parent repository for its own checkout.
@@ -333,21 +335,34 @@ pull_repository() {
   fi
 
   printf '%s\n' "$repository"
-  # No --foreground: GNU timeout signals the subprocess group as well.
-  if "$timeout_command" --signal=TERM --kill-after=5s 60s git -C "$repository" pull --all --prune --ff-only; then
+  # Not `git pull`: it has no --no-overwrite-ignore, and status never shows
+  # an ignored file, so the checkout counted as clean and lost it silently.
+  # merge ignores submodule.recurse, so a moved submodule is left for status
+  # to report instead of being checked out past this guard.
+  if pull_step "$repository" fetch --all --prune &&
+    pull_step "$repository" merge --ff-only --no-overwrite-ignore '@{upstream}'; then
     (( updated += 1 ))
-  else
-    result=$?
-    if (( result == 124 )); then
-      fail "pull timeout after 60s: $repository" "$result"
-    elif (( result == 137 )); then
-      # GNU timeout cannot distinguish its KILL escalation from an external KILL.
-      fail "pull timeout or SIGKILL (60s + up to 5s grace): $repository" "$result"
-    else
-      fail "pull: $repository" "$result"
-    fi
   fi
   prline
+}
+
+# pull_step REPOSITORY GIT_ARGS...: one bounded step of a pull; its failure is
+# reported as the pull's.
+pull_step() {
+  local repository=$1 result
+  shift
+  # No --foreground: GNU timeout signals the subprocess group as well.
+  git_bounded -C "$repository" "$@" && return 0
+  result=$?
+  if (( result == 124 )); then
+    fail "pull timeout after 60s: $repository" "$result"
+  elif (( result == 137 )); then
+    # GNU timeout cannot distinguish its KILL escalation from an external KILL.
+    fail "pull timeout or SIGKILL (60s + up to 5s grace): $repository" "$result"
+  else
+    fail "pull: $repository" "$result"
+  fi
+  return 1
 }
 
 # HOME is intentionally resolved per host; macOS and Linux use different paths.
