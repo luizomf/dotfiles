@@ -56,6 +56,10 @@ echo "Running npm upgrade for global packages: gemini npm prettier corepack"
 # Not `npm -g upgrade`: under the release cooldown it downgrades fresh versions.
 "${HOME}/dotfiles/scripts/npm_global_upgrade" @google/gemini-cli npm prettier corepack
 
+# Known vulnerabilities with a fix: the cue to override the release cooldown
+# for that one package. Quiet when clean, never blocks the update.
+"${HOME}/dotfiles/scripts/vuln_check" || true
+
 echo "Sleeping for 1 sec..."
 sleep 1
 

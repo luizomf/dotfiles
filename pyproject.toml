@@ -39,6 +39,7 @@ include = [
   "scripts/password_generator",
   "scripts/sannux_token_guard",
   "scripts/termbench",
+  "scripts/vuln_check",
 ]
 
 [tool.ruff.per-file-target-version]
@@ -87,6 +88,7 @@ include = [
   "scripts/password_generator",
   "scripts/sannux_token_guard",
   "scripts/termbench",
+  "scripts/vuln_check",
 ]
 exclude = ["**/__pycache__", "**/.venv", ".scratch"]
 # File-specific environments precede the conservative fallback. This preserves

@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Otávio Miranda
+"""vuln_check: say when an installed global tool has a known fix available.
+
+The release cooldown (see release_cooldown) delays every new version by seven
+days, security fixes included. updateall runs this after upgrading so a known
+vulnerability with a fixed release is the cue to override the cooldown for that
+one package. It checks what updateall maintains: global npm packages and uv
+tools. Not covered: Homebrew, pip and Go (updateall doesn't update them), and
+project lockfiles (use `npm audit` or `uv audit` inside the project).
+
+Source: the OSV database (https://osv.dev), no account. One batch request names
+the affected ids, one request per id reads the fix and severity. Prints one
+line per finding (package, installed, fixed, severity, link) and nothing when
+clean. Fails open: a missing tool, a network error or a timeout prints at most
+one line on stderr and exits 0, so an update is never blocked.
+
+Test: python3 -m unittest tests.test_vuln_check
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from typing import Any
+
+OSV_URL = os.environ.get("VULN_CHECK_OSV_URL", "https://api.osv.dev")
+TIMEOUT = 10
+SEVERITIES = ("CRITICAL", "HIGH", "MODERATE", "MEDIUM", "LOW")
+
+Package = tuple[str, str, str]  # ecosystem, name, installed version
+
+
+def run(command: list[str]) -> str:
+  """Return a command's stdout, or "" when it is missing or fails."""
+  try:
+    result = subprocess.run(  # noqa: S603
+      command,
+      capture_output=True,
+      text=True,
+      check=False,
+      timeout=TIMEOUT * 3,
+      cwd="/",
+    )
+  except (OSError, subprocess.SubprocessError):
+    return ""
+  return result.stdout if result.returncode == 0 else ""
+
+
+def npm_packages() -> list[Package]:
+  try:
+    tree = json.loads(run(["npm", "ls", "-g", "--depth=0", "--json"]) or "{}")
+  except json.JSONDecodeError:
+    return []
+  return [
+    ("npm", name, info["version"])
+    for name, info in tree.get("dependencies", {}).items()
+    if isinstance(info, dict) and "version" in info
+  ]
+
+
+def uv_packages() -> list[Package]:
+  pattern = re.compile(r"^(\S+) v(\S+)$")
+  found = (pattern.match(line) for line in run(["uv", "tool", "list"]).splitlines())
+  return [("PyPI", m[1], m[2]) for m in found if m]
+
+
+def version_key(version: str) -> tuple[int, ...]:
+  """Compare release numbers only; a prerelease suffix is ignored."""
+  return tuple(
+    int(n) for n in re.findall(r"\d+", version.split("-", maxsplit=1)[0])[:6]
+  )
+
+
+def post(path: str, body: dict[str, Any]) -> dict[str, Any]:
+  request = urllib.request.Request(  # noqa: S310
+    f"{OSV_URL}{path}",
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json"},
+  )
+  with urllib.request.urlopen(request, timeout=TIMEOUT) as response:  # noqa: S310
+    return json.load(response)
+
+
+def get(path: str) -> dict[str, Any]:
+  with urllib.request.urlopen(f"{OSV_URL}{path}", timeout=TIMEOUT) as response:  # noqa: S310
+    return json.load(response)
+
+
+def fixed_version(vuln: dict[str, Any], package: Package) -> str | None:
+  """Lowest fixed release above the installed version, if any."""
+  ecosystem, name, installed = package
+  fixes: list[str] = []
+  for affected in vuln.get("affected", []):
+    ident = affected.get("package", {})
+    if ident.get("ecosystem") != ecosystem or ident.get("name", "").lower() != (
+      name.lower()
+    ):
+      continue
+    for rng in affected.get("ranges", []):
+      fixes += [e["fixed"] for e in rng.get("events", []) if "fixed" in e]
+  later = [f for f in fixes if version_key(f) > version_key(installed)]
+  return min(later, key=version_key) if later else None
+
+
+def severity(vuln: dict[str, Any]) -> str:
+  label = str(vuln.get("database_specific", {}).get("severity", "")).upper()
+  return label if label in SEVERITIES else "UNKNOWN"
+
+
+def findings(packages: list[Package]) -> list[str]:
+  queries = [
+    {"package": {"name": n, "ecosystem": e}, "version": v} for e, n, v in packages
+  ]
+  results = post("/v1/querybatch", {"queries": queries})["results"]
+  lines: list[str] = []
+  for package, result in zip(packages, results):
+    seen: set[str] = set()
+    for hit in result.get("vulns", []):
+      if hit["id"] in seen:
+        continue
+      vuln = get(f"/v1/vulns/{hit['id']}")
+      seen.update([vuln["id"], *vuln.get("aliases", [])])
+      fix = fixed_version(vuln, package)
+      if fix:
+        lines.append(
+          f"vuln_check: {package[1]} {package[2]} -> fixed in {fix} "
+          f"[{severity(vuln)}] https://osv.dev/{vuln['id']}"
+        )
+  return lines
+
+
+def main() -> int:
+  packages = npm_packages() + uv_packages()
+  if not packages:
+    return 0
+  try:
+    lines = findings(packages)
+  except (OSError, ValueError, KeyError) as error:
+    print(f"vuln_check: skipped ({error})", file=sys.stderr)
+    return 0
+  if lines:
+    print("\n".join(sorted(lines)))
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())
