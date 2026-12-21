@@ -150,6 +150,12 @@ template="${1:?'Usage: sannux_ephemeral <template_name>|--refresh-pi-resources'}
 
 cd "templates/$template" || exit 1
 
+# On Linux a missing image would be built by `compose run` itself, outside the
+# build sandbox: stop and say how to build it.
+# shellcheck source=scripts/lib/sannux-build-proxy.sh
+source "$script_dir/lib/sannux-build-proxy.sh"
+sannux_build_proxy_require_image "$template" || exit 69
+
 # Linux claude-code runs go through a secret-proxy sandbox; fail closed.
 # shellcheck source=scripts/lib/sannux-proxy.sh
 source "$script_dir/lib/sannux-proxy.sh"

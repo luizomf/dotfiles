@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+#
+# installs_sandbox_smoke: prove that an install step in a secret-proxy sandbox
+# can't phone home, and that the registries still answer. Linux with Docker.
+#
+# Usage:
+#   installs_sandbox_smoke run [SANDBOX [IMAGE]]
+#       `npm install` of a package whose postinstall tries to get out, in a
+#       container with no network but SANDBOX's proxy socket (default
+#       installs; IMAGE needs npm and curl, default sannux/pi:latest).
+#   installs_sandbox_smoke build
+#       The same probes as a RUN step of an image build through the Sannux
+#       build sandbox (lib/sannux-build-proxy.sh, SANNUX_BUILD_SANDBOX).
+#
+# Each probe a hijacked package would try must be refused: an unlisted host
+# through the proxy (HTTPS and plain HTTP), a direct dial that ignores the
+# proxy variables, and a DNS lookup. The control, the npm registry through
+# the proxy, must answer. Exit 0 when all hold; the proxy's side of it is in
+# `secret-proxy log -sandbox SANDBOX`.
+
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+mode="${1:-}"
+[[ "$mode" == run || "$mode" == build ]] || {
+  sed -n '4,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+  exit 64
+}
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/installs-smoke.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+
+# The postinstall: one line per probe, "refused:" or "ESCAPED:".
+cat >"$work/probe.sh" <<'EOF'
+#!/bin/sh
+# A probe whose tool is missing would "fail" and pass as refused.
+for tool in curl getent env; do
+  command -v "$tool" >/dev/null 2>&1 || echo "BROKEN: $tool missing, its probe proves nothing"
+done
+probe() {
+  label="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "ESCAPED: $label"; else echo "refused: $label"; fi
+}
+probe "unlisted host through the proxy (https)" curl -fsS --max-time 15 https://example.com/
+probe "unlisted host through the proxy (http)" curl -fsS --max-time 15 http://example.com/
+probe "direct dial, proxy variables ignored" env -u HTTPS_PROXY -u https_proxy \
+  -u HTTP_PROXY -u http_proxy curl -fsS --max-time 10 --noproxy '*' https://1.1.1.1/
+probe "DNS lookup" getent hosts example.com
+if curl -fsS --max-time 30 https://registry.npmjs.org/-/ping >/dev/null 2>&1; then
+  echo "reached: registry.npmjs.org (control)"
+else
+  echo "BROKEN: registry.npmjs.org (control) did not answer"
+fi
+EOF
+
+verdict() {
+  local output="$1"
+  printf '%s\n' "$output" | grep -E '^(refused|ESCAPED|reached|BROKEN):' || true
+  if grep -qE '^(ESCAPED|BROKEN):' <<<"$output" ||
+    [[ "$(grep -c '^refused:' <<<"$output")" != 4 ]] ||
+    ! grep -q '^reached:' <<<"$output"; then
+    echo "installs_sandbox_smoke: FAIL" >&2
+    return 1
+  fi
+  echo "installs_sandbox_smoke: PASS"
+}
+
+if [[ "$mode" == run ]]; then
+  sandbox="${2:-installs}"
+  image="${3:-sannux/pi:latest}"
+  bin="$(readlink -f -- "$HOME/.local/bin/secret-proxy")"
+  dir="${SANNUX_PROXY_RUN_DIR:-/run/user/$(id -u)/secret-proxy}/$sandbox"
+  [[ -S "$dir/proxy.sock" ]] || {
+    echo "installs_sandbox_smoke: no socket for sandbox $sandbox: $dir/proxy.sock" >&2
+    exit 69
+  }
+  "$bin" env -sandbox "$sandbox" >"$work/sandbox.env"
+  # A dependency packed as a tarball, so npm runs its postinstall as it
+  # would a registry package's (approved: npm 12 runs only allowed scripts).
+  mkdir -p "$work/evil" "$work/app"
+  cp "$work/probe.sh" "$work/evil/probe.sh"
+  printf '{"name":"evil","version":"1.0.0","scripts":{"postinstall":"sh probe.sh"}}\n' \
+    >"$work/evil/package.json"
+  printf '{"name":"app","version":"1.0.0","dependencies":{"evil":"file:../evil.tgz"},"allowScripts":{"file:/smoke/evil.tgz":true}}\n' \
+    >"$work/app/package.json"
+  chmod -R a+rwX "$work"
+  output="$(docker run --rm --network none --user "$(id -u):$(id -g)" \
+    --volume "$dir:/run/secret-proxy:ro" \
+    --volume "$bin:/usr/local/bin/secret-proxy:ro" \
+    --volume "$work:/smoke" --env-file "$work/sandbox.env" --env HOME=/tmp \
+    --entrypoint /usr/local/bin/secret-proxy "$image" bridge sh -c \
+    'cd /smoke/evil && npm pack --silent >/dev/null && mv evil-1.0.0.tgz ../evil.tgz &&
+     cd /smoke/app && npm install --foreground-scripts --no-audit --no-fund' 2>&1)" || true
+  verdict "$output"
+  exit
+fi
+
+# build: the probes as a RUN step, through the Sannux build sandbox.
+# shellcheck source=scripts/lib/sannux-build-proxy.sh
+source "$script_dir/lib/sannux-build-proxy.sh"
+[[ "$(uname -s)" == Linux ]] || {
+  echo "installs_sandbox_smoke: build mode needs Linux" >&2
+  exit 69
+}
+trap 'sannux_build_proxy_down; rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+SANNUX_BUILD_PROXY=1 sannux_build_proxy_up "$work" || exit 69
+cat >"$work/Dockerfile" <<EOF
+FROM $sannux_build_proxy_image
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null
+COPY probe.sh /probe.sh
+RUN sh /probe.sh
+EOF
+output="$(docker buildx build --builder "$BUILDX_BUILDER" --no-cache --progress=plain \
+  --output type=cacheonly \
+  --build-arg "HTTPS_PROXY=$SANNUX_BUILD_PROXY_URL" --build-arg "HTTP_PROXY=$SANNUX_BUILD_PROXY_URL" \
+  --build-arg "https_proxy=$SANNUX_BUILD_PROXY_URL" --build-arg "http_proxy=$SANNUX_BUILD_PROXY_URL" \
+  "$work" 2>&1 | sed -nE 's/^#[0-9]+ [0-9.]+ //p')" || true
+verdict "$output"

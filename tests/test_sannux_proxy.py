@@ -29,6 +29,8 @@ RECORDER = textwrap.dedent(
   import json, os, sys
   if sys.argv[1:3] == ["context", "inspect"]:
       sys.exit(0)
+  if sys.argv[1:3] == ["image", "inspect"]:  # the build-sandbox preflight: present
+      sys.exit(0)
   keys = ("COMPOSE_FILE", "SANNUX_PROXY_ENV_FILE", "SANNUX_PROXY_SANDBOX_DIR",
           "SANNUX_PROXY_BIN")
   with open(os.environ["CALL_LOG"], "a", encoding="utf-8") as handle:
@@ -216,7 +218,8 @@ class SannuxProxyTests(unittest.TestCase):
     (self.projects / "sannux/templates/pi/.env").write_text(
       f"AGENT_HOME_PATH={self.agent_home}\n"
     )
-    self.launch(SANNUX, "build", "claude-code")
+    # A build skips the run sandbox (its own, test_sannux_build_proxy, is off here).
+    self.launch(SANNUX, "build", "claude-code", SANNUX_BUILD_PROXY="0")
     self.launch(SANNUX, "run", "pi")
     self.launch(
       SANNUX_EPHEMERAL, "claude-code", "-p", "hi", COMPOSE_FILE="/daily/compose.yml"

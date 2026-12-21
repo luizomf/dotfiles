@@ -1,0 +1,14 @@
+# Proxy build args for a Sannux image build in a secret-proxy sandbox, added
+# after the template's compose.yml by sannux-build-proxy.sh (its header says
+# when and why). The builder shares a network namespace that holds only
+# loopback and the sandbox's proxy, so these are the build's only way out.
+# BuildKit predefines these args: RUN steps get them without an ARG line, and
+# they stay out of the image history.
+services:
+  agent:
+    build:
+      args:
+        HTTP_PROXY: ${SANNUX_BUILD_PROXY_URL:?Set SANNUX_BUILD_PROXY_URL}
+        HTTPS_PROXY: ${SANNUX_BUILD_PROXY_URL:?Set SANNUX_BUILD_PROXY_URL}
+        http_proxy: ${SANNUX_BUILD_PROXY_URL:?Set SANNUX_BUILD_PROXY_URL}
+        https_proxy: ${SANNUX_BUILD_PROXY_URL:?Set SANNUX_BUILD_PROXY_URL}

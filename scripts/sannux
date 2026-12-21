@@ -22,14 +22,50 @@ if [[ -n "$endpoint" && "$endpoint" != unix://* ]]; then
   exit 1
 fi
 
-# Linux claude-code runs go through a secret-proxy sandbox (see
-# lib/sannux-proxy.sh); fail closed. Recipes that start a container only.
+# Image builds on Linux go through a secret-proxy sandbox, failing closed
+# (lib/sannux-build-proxy.sh; it defines functions only). So do runs: a
+# missing image or a compose build would otherwise be built on Docker's
+# default network, outside it.
+# shellcheck source=scripts/lib/sannux-build-proxy.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sannux-build-proxy.sh"
+
 case "${1:-}" in
   run | shell | root-shell | compose | up | config)
+    if [[ "$1" == compose && -n "${2:-}" ]] && ! sannux_build_proxy_unconfined; then
+      for arg in "${@:3}"; do
+        if [[ "$arg" == build || "$arg" == --build ]]; then
+          echo "sannux: a compose build skips the build sandbox; use: sannux build $2 (SANNUX_BUILD_PROXY=0 builds unconfined)" >&2
+          exit 69
+        fi
+      done
+    fi
+    if [[ "$1" != config && -n "${2:-}" ]]; then
+      if [[ "$1" != compose || " ${*:3} " == *" run "* || " ${*:3} " == *" up "* || " ${*:3} " == *" create "* ]]; then
+        sannux_build_proxy_require_image "$2" || exit 69
+      fi
+    fi
+    # Linux claude-code runs go through a secret-proxy sandbox (see
+    # lib/sannux-proxy.sh); fail closed. Recipes that start a container only.
     if [[ "${2:-}" == claude-code ]]; then
       # shellcheck source=scripts/lib/sannux-proxy.sh
       source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sannux-proxy.sh"
       sannux_proxy_setup claude-code "$sannux_dir/templates/claude-code" || exit 69
+    fi
+    ;;
+  build | rebuild)
+    # A child, not exec: the builder and its bridge are removed afterwards.
+    if [[ -n "${2:-}" ]]; then
+      if [[ -n "${COMPOSE_FILE:-}${BUILDX_BUILDER:-}" ]] && ! sannux_build_proxy_unconfined; then
+        echo "sannux: COMPOSE_FILE or BUILDX_BUILDER is set and would skip the build sandbox; unset it (SANNUX_BUILD_PROXY=0 builds unconfined)." >&2
+        exit 69
+      fi
+      trap sannux_build_proxy_down EXIT
+      trap 'exit 129' HUP
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      sannux_build_proxy_up "$sannux_dir/templates/$2" || exit 69
+      just -f "$justfile" "$@"
+      exit
     fi
     ;;
 esac
