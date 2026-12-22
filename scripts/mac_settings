@@ -243,6 +243,20 @@ def save_backup(changes: list[Setting], mac: Mac) -> Path:
   return path
 
 
+def write_defaults(domain: str, *args: str) -> None:
+  """Run one `defaults` change; a system file keeps its owner and permissions.
+
+  Outside /Library/Preferences, `sudo defaults` leaves the file root-only: then
+  neither System Settings nor the read-back can open it (macOS 27.3).
+  """
+  file = Path(f"{domain}.plist")
+  before = file.stat() if domain.startswith("/") and file.exists() else None
+  run(*defaults(domain, *args))
+  if before:
+    run("sudo", "chown", f"{before.st_uid}:{before.st_gid}", str(file))
+    run("sudo", "chmod", f"{before.st_mode & 0o7777:o}", str(file))
+
+
 def write(setting: Setting, mac: Mac) -> None:
   """Write one setting; the caller reads it back, so a failure shows there."""
   if setting.domain == INDEX:
@@ -250,7 +264,7 @@ def write(setting: Setting, mac: Mac) -> None:
     return
   top, *path = setting.key.split(">")
   if setting.kind == "unset" and not path:
-    run(*defaults(setting.domain, "delete", top))
+    write_defaults(setting.domain, "delete", top)
     return
   value = setting.value
   if setting.kind == "has":
@@ -267,7 +281,7 @@ def write(setting: Setting, mac: Mac) -> None:
     else:
       inner[path[-1]] = value
     value = whole
-  run(*defaults(setting.domain, "write", top, fragment(value)))
+  write_defaults(setting.domain, "write", top, fragment(value))
 
 
 def differing(settings: list[Setting], mac: Mac) -> list[Setting]:

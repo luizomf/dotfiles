@@ -34,6 +34,9 @@ if action == "write":
 elif action == "delete":
   del data[args[2]]
 path.write_bytes(plistlib.dumps(data))
+system = Path(domain + ".plist")
+if system.is_absolute() and system.exists():
+  system.chmod(0o600)  # as sudo defaults does
 """
 
 MDUTIL = """\
@@ -157,6 +160,13 @@ class MacSettingsTests(unittest.TestCase):
     self.assertFalse((self.store / "sudo").exists(), "nothing else asks")
     self.apply("/Library/Preferences/up auto bool false\n")
     self.assertIn("defaults write", (self.store / "sudo").read_text())
+
+  def test_a_system_file_keeps_its_permissions(self):
+    system = self.store / "Crash Reporter.plist"
+    system.touch()
+    system.chmod(0o664)
+    self.apply(f"'{system.with_suffix('')}' AutoSubmit bool false\n")
+    self.assertEqual(system.stat().st_mode & 0o777, 0o664)
 
   def test_check_changes_nothing_and_knows_macos_defaults(self):
     self.list.write_text("")
