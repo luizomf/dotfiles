@@ -591,19 +591,25 @@ class SharedCheckoutTests(unittest.TestCase):
 
   def test_block_messages_name_the_commit_script(self):
     # The old messages spelled out `git pull --rebase --autostash`, which takes
-    # other agents' uncommitted edits off the disk (dotfiles#45).
-    for command in ("git add -A", "git commit -m x", "git stash", "git reset --hard"):
+    # other agents' uncommitted edits off the disk (dotfiles#45); it is now
+    # blocked there too.
+    for command in (
+      "git add -A",
+      "git commit -m x",
+      "git stash",
+      "git reset --hard",
+      "git pull --rebase --autostash",
+      "git rebase --autostash @{u}",
+    ):
       with self.subTest(command=command):
         reason = self.decide(command)
         self.assertIn('./commit "<msg>" <files>', reason)
-        self.assertNotIn("autostash", reason)
 
   def test_lets_through_named_files(self):
     for command in (
-      (
-        "git add a.md b.md && git commit -m 'wiki: x' -- a.md b.md"
-        " && git pull --rebase --autostash && git push"
-      ),
+      "git add a.md b.md && git commit -m 'wiki: x' -- a.md b.md && git push",
+      "git pull --ff-only",
+      "git pull --rebase",
       "git commit -m \"$(cat <<'EOF'\nwiki: x\n\nbody\nEOF\n)\" -- a.md",
       "git add -A sub/a.md",
       "git add sub/",
@@ -620,7 +626,6 @@ class SharedCheckoutTests(unittest.TestCase):
       'for f in a.md b.md; do git add "$f"; done',
       "git add -A -n . | head",
       "git status",
-      "git pull --rebase --autostash",
       "git log --all --oneline",
     ):
       with self.subTest(command=command):
@@ -628,9 +633,7 @@ class SharedCheckoutTests(unittest.TestCase):
 
   def test_subshells_keep_their_cd(self):
     self.assertEqual(
-      self.decide(
-        f"(cd {self.shared} && git pull --rebase --autostash); git add -A", self.other
-      ),
+      self.decide(f"(cd {self.shared} && git pull --ff-only); git add -A", self.other),
       "",
     )
     self.assertTrue(self.decide(f"(cd {self.other}) && git add -A"))

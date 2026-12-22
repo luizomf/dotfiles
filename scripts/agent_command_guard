@@ -15,7 +15,8 @@ to run instead:
   passes: `X=$(security ... -w)`, `> file`, `| cut -d= -f1`, `| wc`.
 - shared checkouts (SHARED_CHECKOUTS): `git add -A`/`.`, `git commit -a`, a
   `git commit` without `-- <files>`, and `git stash`/`reset --hard`/`clean`/
-  `restore .`, which sweep in or throw away other agents' edits.
+  `restore .`/`pull|rebase|merge --autostash`, which sweep in, throw away or
+  stash other agents' edits.
 - GitHub: `gh` issue/PR/api writes aimed outside the allowed owners (a fork's
   `gh` defaults to its upstream).
 - processes: kills that reach past what the agent started: `kill` of pid 1 or
@@ -1358,6 +1359,13 @@ def git_rule(words: list[str], shell: Any) -> str | None:  # noqa: ANN401, C901,
     f" files (`git restore -- <your files>`); `{GIT_RULE}` updates the"
     " checkout and keeps theirs."
   )
+  if sub in {"pull", "rebase", "merge"} and "--autostash" in args:
+    return (
+      f"Blocked: `{show(['git', sub, *args])}` takes every agent's uncommitted"
+      f" edits in {place}, a shared checkout, off the disk while it runs, and"
+      f" has buried them in a stash. `{GIT_RULE}` commits, updates the checkout"
+      " and pushes without a stash."
+    )
   keeps = (["list"], ["show"], ["pop"], ["apply"], ["branch"])
   if sub == "stash" and args[:1] not in keeps:
     return lose
