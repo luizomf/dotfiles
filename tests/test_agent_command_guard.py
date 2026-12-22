@@ -980,7 +980,37 @@ class ScannedPostTests(unittest.TestCase):
 
     piped = "gh api -X PATCH repos/luizomf/newer/issues/comments/12 --input -"
     told = self.decide(f"cat c.json | {piped}", self.plain)
-    self.assertIn("\n\njq -r .body | just -f ", told)
+    self.assertIn("\n\njq -r '.body // empty' | just -f ", told)
+
+  def test_the_branch_s_pr_is_asked_where_the_command_would_run(self):
+    for command in ("gh pr merge -t x -b y", "gh pr comment feat -b y"):
+      with self.subTest(command=command):
+        told = self.decide(f"cd {self.scanned} && {command}", self.plain)
+        self.assertIn(f'"$(cd {self.scanned} && gh pr view', told)
+
+  def test_placeholders_are_named_and_the_rest_is_not(self):
+    for command, words in (
+      ("gh pr comment 5 -F - <<'EOF'\nmine\nEOF", "Replace YOUR TEXT with"),
+      ("gh pr merge 5 -b x", "Replace TITLE with"),
+      ('gh pr edit 5 -t "$(date)" --add-label "$(date)"', "Replace TITLE, VALUE with"),
+    ):
+      with self.subTest(command=command):
+        self.assertIn(words, self.decide(command, self.scanned))
+    told = self.decide("gh issue comment 5 -b 'YOUR TEXT'", self.scanned)
+    self.assertNotIn("Replace", told)
+
+  def test_a_flag_value_stays_one_word(self):
+    label = 'a$b"; touch X; "'
+    command = f"gh pr edit 5 -t x --add-label '{label}'"
+    self.assertIn('"a$b\\"; touch X; \\""', self.decide(command, self.scanned))
+
+  def test_a_worktree_without_the_recipe_keeps_its_branch(self):
+    tree = self.checkout("tree", "check:\n    true\n")
+    (tree / ".git").rmdir()
+    (tree / ".git").write_text(f"gitdir: {self.newer}/.git/worktrees/tree\n")
+    told = self.decide("gh pr create -t x -b y", tree)
+    self.assertIn(f"{self.newer}/justfile gh-post pr create", told)
+    self.assertIn(f'--head "$(git -C {tree} branch --show-current)"', told)
 
   def test_a_worktree_posts_from_itself_or_from_a_newer_main_checkout(self):
     tree = self.checkout("tree", "gh-post *args:\n    scan\n")

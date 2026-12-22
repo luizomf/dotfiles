@@ -1594,7 +1594,10 @@ def post_checkouts(repo: str, shell: Any) -> list[Path]:  # noqa: ANN401
   here = toplevel(shell.cwd) if shell.cwd else None
   main = here
   if here and (here / ".git").is_file():
-    link = (here / ".git").read_text(errors="replace")
+    try:
+      link = (here / ".git").read_text(errors="replace")
+    except OSError:
+      link = ""
     found = re.match(r"gitdir: (/.+)/\.git/worktrees/", link)
     main = Path(found.group(1)) if found else here
   if top and here and main and (top == here or same_path(top, main)):
@@ -1612,6 +1615,12 @@ class Post:
   options: list[tuple[str, str]]  # long names
   repo: str = ""
   stdin: str = ""  # the file it reads, "heredoc" text, or ""
+  fill: list[str] = field(default_factory=lambda: [])  # noqa: PIE807 - placeholders
+
+  def placeholder(self, word: str) -> str:
+    """A word the refusal then says to replace."""
+    self.fill += [] if word in self.fill else [word]
+    return word
 
   def names(self) -> set[str]:
     return {name for name, _ in self.options}
@@ -1714,9 +1723,9 @@ def gh_api_post_of(words: list[str]) -> Post | None:
 
 def quoted(value: str) -> str:
   """A shell word for a parsed one; one the shell expands stays expanded."""
-  if "__agent_guard_" in value:  # a `$(...)` whose text the parser dropped
-    return "VALUE"
-  return f'"{value}"' if "$" in value else shlex.quote(value)
+  if "$" not in value:
+    return shlex.quote(value)
+  return '"' + re.sub(r'(["\\`]|\$\()', r"\\\1", value) + '"'
 
 
 def plain_text(value: str) -> bool:
@@ -1724,7 +1733,7 @@ def plain_text(value: str) -> bool:
   return len(value) <= SHORT_TEXT and not re.search(r"[$`\0]|__agent_guard_", value)
 
 
-def post_file(value: str, shell: Any) -> str:  # noqa: ANN401
+def post_file(post: Post, value: str, shell: Any) -> str:  # noqa: ANN401
   """The file by its full path, since the recipe runs from its own directory."""
   if value.startswith("/dev/"):
     return value
@@ -1732,37 +1741,47 @@ def post_file(value: str, shell: Any) -> str:  # noqa: ANN401
   path = shell.resolve(value)
   if path is not None and len(shell.empty) == unset:
     return shlex.quote(str(path))
-  return "FILE" if "__agent_guard_" in value else f'"{value}"'
+  return post.placeholder("FILE") if "__agent_guard_" in value else quoted(value)
 
 
-def post_target(post: Post) -> str:
+def post_target(post: Post, cwd: Path | None) -> str:
   number = re.search(r"/(?:issues|pull)/(\d+)", post.target)
   target = number.group(1) if number else post.target
-  if "__agent_guard_" in target:
-    return "NUMBER"
-  if post.kind == "issue" or target.startswith("$") or target.isdigit():
-    return quoted(target) if target else "NUMBER"
+  if target.startswith("$") or target.isdigit() or post.kind == "issue" or not cwd:
+    known = target and "__agent_guard_" not in target
+    return quoted(target) if known else post.placeholder("NUMBER")
+  # The branch's PR, asked where the refused command would have run.
   where = f" {quoted(target)}" if target else ""
   where += f" -R {quoted(post.repo)}" if post.repo else ""
-  return f'"$(gh pr view{where} --json number -q .number)"'
+  view = f"gh pr view{where} --json number -q .number"
+  return f'"$(cd {shlex.quote(str(cwd))} && {view})"'
 
 
-def post_body(post: Post, shell: Any) -> tuple[str, str]:  # noqa: ANN401, PLR0911
+def post_body(post: Post, shell: Any) -> tuple[str, str]:  # noqa: ANN401
   """(what goes before the recipe's command, its body arguments)."""
   typed = "-body - <<'EOF'\nYOUR TEXT\nEOF"
+  before, body = post_known_body(post, shell)
+  if body == "YOUR TEXT":
+    post.placeholder(body)
+    return "", typed
+  return before, body
+
+
+def post_known_body(post: Post, shell: Any) -> tuple[str, str]:  # noqa: ANN401, PLR0911
+  typed = "YOUR TEXT"
   bodies = GH_BODIES | {"--comment"} if post.action != "review" else GH_BODIES
   for name, value in post.options:
     if name == "--input" and value != "-":
-      return f"jq -r .body {post_file(value, shell)} | ", "-body -"
+      return f"jq -r '.body // empty' {post_file(post, value, shell)} | ", "-body -"
     if name == "--body-file" and value != "-":
-      return "", f"-body {post_file(value, shell)}"
+      return "", f"-body {post_file(post, value, shell)}"
     if name in {"--input", "--body-file"}:
       if post.stdin == "heredoc":
         return "", typed
-      source = f"{post_file(post.stdin, shell)} " if post.stdin else ""
+      source = f"{post_file(post, post.stdin, shell)} " if post.stdin else ""
       if name == "--body-file":
         return "", f"-body {source.strip() or '-'}"
-      return f"jq -r .body {source}| ", "-body -"
+      return f"jq -r '.body // empty' {source}| ", "-body -"
     if name in bodies:
       return "", f"-body - <<< {shlex.quote(value)}" if plain_text(value) else typed
   # The recipe wants a body here, or would wait for one on stdin.
@@ -1775,20 +1794,33 @@ def gh_post_command(post: Post, top: Path, shell: Any) -> str:  # noqa: ANN401
   words = [f"{before}just -f {shlex.quote(str(top / 'justfile'))} gh-post"]
   words += [post.kind, post.action]
   if post.action != "create":
-    words.append(post_target(post))
+    words.append(post_target(post, shell.cwd))
   title = next((v for n, v in post.options if n in GH_TITLES), None)
   source = next((v for n, v in post.options if n == "--input"), "")
   if title is not None:
-    words.append(f"-title {shlex.quote(title if plain_text(title) else 'TITLE')}")
+    known = plain_text(title)
+    words.append(f"-title {shlex.quote(title) if known else post.placeholder('TITLE')}")
   elif source not in {"", "-"} and post.action == "create":
-    words.append(f'-title "$(jq -r .title {post_file(source, shell)})"')
+    words.append(f'-title "$(jq -r .title {post_file(post, source, shell)})"')
   elif post.action in {"create", "merge"}:
-    words.append("-title TITLE")
+    words.append(f"-title {post.placeholder('TITLE')}")
   kept = [
-    name if name in GH_SWITCHES or not value else f"{name} {quoted(value)}"
+    name
+    if name in GH_SWITCHES or not value
+    else f"{name} {post.placeholder('VALUE')}"
+    if "__agent_guard_" in value
+    else f"{name} {quoted(value)}"
     for name, value in post.options
     if name in GH_POST_KEEPS or (name == "--comment" and post.action == "review")
   ]
+  if (post.kind, post.action) == ("pr", "create"):
+    if source not in {"", "-"}:
+      file = post_file(post, source, shell)
+      kept += [f'--{key} "$(jq -r .{key} {file})"' for key in ("head", "base")]
+    elif shell.cwd and "--head" not in post.names() and top != toplevel(shell.cwd):
+      # The recipe runs in another checkout, on another branch.
+      cwd = shlex.quote(str(shell.cwd))
+      kept.append(f'--head "$(git -C {cwd} branch --show-current)"')
   args, here, text = body.partition(" <<")
   words += [args] if args else []
   words += ["--", *kept] if kept else []
@@ -1818,18 +1850,22 @@ def gh_post_rule(raw: list[str], inner: list[str], shell: Any) -> str | None:  #
   else:
     post.stdin = read.stdin
   known = GH_POST_KEEPS | GH_TITLES | GH_BODIES | {"--comment", "--input"}
-  left = ", ".join(sorted(f"`{n}`" for n in post.names() - known))
+  left = [f"`{n}`" for n in sorted(post.names() - known)]
+  if "--input" in post.names() and post.action == "create":
+    left.append("the JSON's other fields")
   what = "gh api" if is_api else f"gh {post.kind} {post.action}"
+  told = gh_post_command(post, top, shell)
+  notes = [f"Replace {', '.join(post.fill)} with yours."] if post.fill else []
+  notes += [f"The recipe doesn't take {', '.join(left)}: left out."] if left else []
+  if post.action == "merge":
+    notes.append(
+      "Or merge without your own subject and body, which passes; add `-R OWNER/NAME`"
+      " to `--delete-branch`, or gh also removes the branch's local worktree."
+    )
   return (
     f"Blocked: `{what}` skips this repo's scan for private names, and GitHub keeps"
-    f" the old text of every edit. Run this instead:\n\n"
-    f"{gh_post_command(post, top, shell)}\n"
-    + (f"\nThe recipe doesn't take {left}: left out." if left else "")
-    + (
-      "\nOr leave the text out: `gh pr merge` without a subject and body passes."
-      if post.action == "merge"
-      else ""
-    )
+    f" the old text of every edit. Run this instead:\n\n{told}\n"
+    + "".join(f"\n{note}" for note in notes)
   )
 
 
