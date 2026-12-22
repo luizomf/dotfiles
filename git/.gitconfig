@@ -18,5 +18,9 @@
 # nome e e-mail. Assim cada pessoa commita com a própria identidade e
 # ninguém acaba commitando no nome de outra pessoa sem querer.
 # Git ignora silenciosamente este include se o arquivo não existir.
+# Sem identidade, o commit falha em vez de sair como usuario@nome-da-maquina,
+# que num repositório público mostra o nome da máquina.
+[user]
+	useConfigOnly = true
 [include]
 	path = ~/.gitconfig.local
