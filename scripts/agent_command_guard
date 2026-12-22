@@ -1514,9 +1514,13 @@ def gh_post_rule(raw: list[str], words: list[str], shell: Any) -> str | None:  #
   kind, action = (*words[1:3], "", "")[:2]
   if kind not in {"issue", "pr"} or action not in GH_POST_ACTIONS:
     return None
-  closing = {"-c", "--comment"} if action == "close" else set[str]()
-  options, positional = gh_options(words[3:], GH_VALUE_OPTIONS | closing)
-  names = {name for name, _ in options}
+  takes = GH_VALUE_OPTIONS
+  if action == "close":
+    takes = takes | {"-c", "--comment"}
+  elif action == "review":  # approve and request changes, not assignee, reviewer
+    takes = takes - {"-a", "-r"}
+  options, positional = gh_options(words[3:], takes)
+  names = {n if n.startswith("--") else n[:2] for n, _ in options}  # `-bTEXT`
   if names & {"--help", "--disable-auto"}:
     return None
   # These need no text; a merge without its own takes the PR's, unscanned.
