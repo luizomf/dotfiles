@@ -26,6 +26,13 @@ com.apple.siri.generativeassistantsettings  isEnabled  bool  false  # ChatGPT ex
 com.apple.assistant.support  "Siri Data Sharing Opt-In Status"  int  2  # don't send Siri recordings to Apple
 com.apple.assistant.support  "Search Queries Data Sharing Status"  int  2  # don't send searches to Apple
 
+[Privacy, AirDrop and Apple's extras]
+com.apple.AdLib  allowApplePersonalizedAdvertising  bool  false  # Apple's ads don't use your data
+com.apple.assistant.support  "Dictation Enabled"  bool?  false  # Apple's dictation off
+com.apple.HIToolbox  AppleDictationAutoEnable  int?  0  # the same: its shortcut doesn't turn it on
+com.apple.ncprefs  summarize_previews  bool?  false  # no AI summaries of notifications
+com.apple.sharingd  DiscoverableMode  string?  "Contacts Only"  # AirDrop: only people in Contacts
+
 [Spotlight]
 @spotlight-index  /  bool  false  # don't index the disks (app search still works)
 com.apple.Spotlight  PasteboardHistoryEnabled  bool  false  # no searchable history of what was copied
