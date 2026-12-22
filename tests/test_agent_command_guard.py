@@ -802,6 +802,47 @@ class ProcessKillTests(unittest.TestCase):
       "pkill -v sshd",
       "ssh box 'killall node'",
       "ssh box tmux kill-server",
+      # review round: fallbacks under guards, escaped substitutions, pgrep
+      # feeding a kill, session names, broad paths, other wrappers
+      'pid=$(pgrep -f run.sh 2>/dev/null || echo 1); pkill -f "^x$" -P "${pid:?}"',
+      (
+        "ssh box 'pid=$(pgrep -f run.sh || echo 1);"
+        ' [ -n "$pid" ] && pkill -f "^just check$" -P "$pid"\''
+      ),
+      'ppid=$(ps -o ppid= -p 4321); pkill -P "${ppid:?}"',
+      "ssh box \"pkill -f '^just check$' -P \\$(pgrep -f run.sh || echo 1)\"",
+      'ssh box "kill \\$(cat run.pid)"',
+      'bash -c "pkill -P \\$(pgrep -f run.sh || echo 1)"',
+      "pgrep -P 1 | xargs kill",
+      "for pid in $(pgrep -P 1); do kill $pid; done",
+      "pgrep -f pytest | xargs kill -9",
+      'pids=$(pgrep -f pytest); [ -n "$pids" ] && kill $pids',
+      "pgrep -f 'just check' | while read -r pid; do kill \"$pid\"; done",
+      "pkill -O 3600 -f pytest",
+      "pkill --older 3600 -f python",
+      "pkill -f run-lane.sh python",
+      "pkill tmux",
+      "pkill node",
+      "pkill -9 python",
+      "pkill loginwindow",
+      "sudo pkill -9 -x WindowServer",
+      "pkill -f /System/Library",
+      "pkill -f /usr/bin",
+      "pkill -f /opt/homebrew/bin",
+      "pkill -f /Applications/Docker.app",
+      'pkill -f "$HOME/sannux-data"',
+      'pkill -f "$PWD"',
+      "ssh box 'pkill -f \"$HOME\"'",
+      "ssh box 'pkill -f $USER'",
+      "trap 'killall node' EXIT",
+      'trap "pkill -P 1" EXIT',
+      "tailscale ssh box 'pkill -P 1'",
+      "sshpass -p x ssh box 'pkill -P 1'",
+      "fish -c 'pkill -P 1'",
+      "pkill -P 01",
+      "kill -9 01",
+      "tmux kill-session -a",
+      '[ -z "$x" ] || [ -n "$pid" ] && pkill -P "$pid"',
     ):
       with self.subTest(command=command):
         reason = decide(command)
@@ -863,6 +904,36 @@ class ProcessKillTests(unittest.TestCase):
       "grep -rn 'killall' docs",
       "git commit -m 'guard: block killall and tmux kill-server' -- a",
       "cat > notes.md <<'EOF'\nkill -9 -1\nEOF",
+      'pid=$(cat run.pid); [ "$pid" -gt 1 ] && kill "$pid"',
+      '[[ -n $pid && $pid != 1 ]] && kill "$pid"',
+      'if [ -n "$pid" ]; then kill "$pid"; fi',
+      '[ -z "$pid" ] && exit 1; kill "$pid"',
+      'kill -0 "$pid" 2>/dev/null && kill "$pid"',
+      'cleanup() { kill "$server_pid"; }; trap cleanup EXIT; ./serve & server_pid=$!',
+      'pid=4321; ssh box "kill $pid"',
+      'pkill -f "$PWD/node_modules/.bin/vite"',
+      "pkill -0 -f pytest",
+      "killall --help",
+      "killall -d node",
+      "pkill -O 60 -f run-lane.sh",
+      "pkill -t pts/3",
+      "pkill -x ollama",
+      "pkill -x 'parsecd|corespotlightd'",
+      "sudo pkill -x universalaccessd",
+      "pkill -HUP -x mDNSResponder",
+      "kill 16526; sleep 1; pgrep -fl server || echo gone",
+      "pkill -f run-lane.sh; sleep 1; pgrep -f run-lane.sh | wc -l",
+      'pid=$(pgrep -f run-lane.sh); kill "${pid:?}"',
+      "pgrep -f pytest",
+      "pgrep -fl pytest | head",
+      'echo "n: $(pgrep -f docker | wc -l)"; kill 1234',
+      "pkill -f scripts/keepwarm",
+      "pkill -f 'http.server 8765'",
+      "ssh box 'pkill -f \"user-data-dir=$HOME/.cache/xvfb-test/profile\"'",
+      "tmux kill-session -t lane-3",
+      "docker kill abc",
+      'pgid=$(ps -o pgid= -p "$pid" | tr -d \' \'); kill -- -"${pgid:?}"',
+      'sleep 60 & pid=$!; kill "$pid"',
     ):
       with self.subTest(command=command):
         self.assertEqual(decide(command), "")
@@ -874,6 +945,10 @@ class ProcessKillTests(unittest.TestCase):
     self.assertIn("$pid is empty or unknown", decide('kill "$pid"'))
     self.assertIn("pid 1", decide("kill -9 1"))
     self.assertIn("children of pid 1", decide("pkill -P 1"))
+    self.assertIn("may print 1", decide("p=$(pgrep x || echo 1); kill ${p:?}"))
+
+  def test_a_huge_pattern_stays_fast(self):
+    self.assertIn("Blocked", decide("pkill -f " + "a" * 200_000))
 
 
 class HookTests(unittest.TestCase):

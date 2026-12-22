@@ -24,8 +24,8 @@ Ubuntu, and Fedora/Asahi: not a unified application or framework.
   Sannux runs): blocks commands that print secret values, broad `git add` or
   `git commit` in shared checkouts, `gh` writes outside the owner's repos, and
   kills that reach past what the agent started (pid 1, `-P 1`, an unguarded
-  `$pid`, `killall`, a generic `pkill -f`, `tmux kill-server`). It loads its
-  shell parser from `agent_delete_guard`.
+  `$pid`, `killall`, a generic `pkill -f` or `pkill node`, `tmux kill-server`).
+  It loads its shell parser from `agent_delete_guard`.
 - `.scratch/`: ignored scratch space.
 
 ## Live checkout
