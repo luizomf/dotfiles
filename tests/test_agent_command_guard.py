@@ -786,6 +786,84 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(decide(command, cwd), "", command)
 
 
+class ScannedPostTests(unittest.TestCase):
+  """A repo with a `gh-post` recipe posts through it, never through `gh`."""
+
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.projects = Path(tmp.name)
+    self.scanned = self.checkout("scanned", "# posts\ngh-post *args:\n    scan\n")
+    self.plain = self.checkout("plain", "check:\n    # not gh-post here\n    true\n")
+
+  def checkout(self, name: str, justfile: str) -> Path:
+    path = self.projects / name
+    (path / ".git").mkdir(parents=True)
+    (path / "docs").mkdir()
+    (path / "justfile").write_text(justfile)
+    return path
+
+  def decide(self, command: str, cwd: Path) -> str:
+    return decide(command, cwd, {"PROJECTS_DIR": str(self.projects)})
+
+  def test_blocks_text_that_skips_the_scan(self):
+    for command, cwd in (
+      ("gh issue create -t x -b y", self.scanned),
+      ("gh issue comment 5 --body-file note.md", self.scanned / "docs"),
+      ("gh issue edit 5 --title x", self.scanned),
+      ("gh issue edit 5 --body=x", self.scanned),
+      ("gh issue close 5 -c done", self.scanned),
+      ("gh pr create --fill", self.scanned),
+      ("gh pr comment 5 -b x", self.scanned),
+      ("gh pr edit 5 -F body.md", self.scanned),
+      ("gh pr review 5 --request-changes -b x", self.scanned),
+      # Without a subject and body GitHub writes them from unscanned text.
+      ("gh pr merge 5 --squash --delete-branch", self.scanned),
+      ("rtk gh pr merge 5 --squash", self.scanned),
+      ("PR=$(gh pr create --fill)", self.scanned),
+      (f"cd {self.scanned} && gh pr merge 5 --squash", self.plain),
+      ("cd $PROJECTS_DIR/scanned && gh pr merge 5 --squash", self.plain),
+      ('cd "$PROJECTS_DIR/scanned"; gh issue comment 5 -b x', self.plain),
+      ("gh issue comment 5 -R luizomf/scanned -b x", self.plain),
+      ("gh issue comment 5 --repo=github.com/LuizOMF/scanned -b x", self.plain),
+      ("GH_REPO=luizomf/scanned gh issue create -t x -b y", self.plain),
+      ("REPO=luizomf/scanned; gh issue create -R $REPO -t x -b y", self.plain),
+      ("gh pr merge https://github.com/luizomf/scanned/pull/5 --squash", self.plain),
+      ("AGENT_GH_EXTERNAL_OK=1 gh issue comment 5 -b x", self.scanned),
+    ):
+      with self.subTest(command=command):
+        self.assertIn("just gh-post", self.decide(command, cwd))
+
+  def test_an_unknown_repo_leaves_the_other_rules_working(self):
+    loop = (
+      "for p in a:1 b:2; do r=${p%%:*}; n=${p##*:};"
+      " gh pr merge $n -R luizomf/$r --squash; done"
+    )
+    self.assertEqual(self.decide(loop, self.plain), "")
+    outside = f"{loop}; gh issue create -R upstream-org/tool -t x"
+    self.assertIn("outside luizomf/*", self.decide(outside, self.plain))
+
+  def test_lets_through_what_posts_no_text_or_goes_elsewhere(self):
+    for command, cwd in (
+      ("just gh-post pr merge 5 -title x -body m.md -- --squash", self.scanned),
+      ("gh issue view 5 --comments", self.scanned),
+      ("gh pr checks 5", self.scanned),
+      ("gh pr merge --help", self.scanned),
+      ("gh pr merge 5 --disable-auto", self.scanned),
+      ("gh pr ready 5", self.scanned),
+      ("gh pr review 5 --approve", self.scanned),
+      ("gh issue close 5 --reason completed", self.scanned),
+      ("gh issue edit 5 --add-label bug", self.scanned),
+      ("gh issue create -t x -b y", self.plain),
+      ("gh issue create -t x -b 'use gh pr merge'", self.plain),
+      ("gh issue comment 5 -b x -R luizomf/plain", self.scanned),
+      ("gh issue comment 5 -b x -R luizomf/not-cloned", self.scanned),
+      ("gh issue create -t x -b y", self.projects),
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.decide(command, cwd), "")
+
+
 class ProcessKillTests(unittest.TestCase):
   # The case that took a Mac's GUI apps and tmux server down: the runner was
   # gone, so the substitution fell back to 1 and -P 1 matched launchd's children.

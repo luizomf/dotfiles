@@ -22,7 +22,8 @@ Ubuntu, and Fedora/Asahi: not a unified application or framework.
   copies it into every Sannux `claude-code` run.
 - `scripts/agent_command_guard`: its sibling hook, wired the same way (not into
   Sannux runs): blocks commands that print secret values, broad `git add` or
-  `git commit` in shared checkouts, `gh` writes outside the owner's repos, and
+  `git commit` in shared checkouts, `gh` writes outside the owner's repos or
+  around a repo's own `just gh-post` scan, and
   kills that reach past what the agent started (pid 1, `-P 1`, an unguarded
   `$pid`, `killall`, a generic `pkill -f` or `pkill node`, `tmux kill-server`).
   It loads its shell parser from `agent_delete_guard`.

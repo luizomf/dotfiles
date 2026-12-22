@@ -20,7 +20,8 @@ to run instead:
   `restore .`/`pull|rebase|merge --autostash`, which sweep in, throw away or
   stash other agents' edits.
 - GitHub: `gh` issue/PR/api writes aimed outside the allowed owners (a fork's
-  `gh` defaults to its upstream).
+  `gh` defaults to its upstream), and `gh issue|pr` text for a repo whose
+  justfile has a `gh-post` recipe: that recipe scans it for private names first.
 - processes: kills that reach past what the agent started: `kill` of pid 1 or
   -1, or of a `$pid`/`$(...)` that could come out empty or as 1 (`${pid:?}`
   passes, unless the value came from an `|| echo 1` fallback or a parent
@@ -62,6 +63,10 @@ SHARED_CHECKOUTS = [
 ]
 GH_OWNERS = {o.lower() for o in os.environ.get("AGENT_GH_OWNERS", "luizomf").split(",")}
 GH_EXTERNAL_OK = "AGENT_GH_EXTERNAL_OK"
+# Where `-R OWNER/NAME` finds NAME's checkout; the default is config/paths.sh's.
+PROJECTS_DIR = Path(
+  os.environ.get("PROJECTS_DIR") or HOME / "Desktop/tutoriais_e_cursos"
+)
 
 # Environment names that hold secrets, by convention upper case: TOKEN alone,
 # or KEY after a prefix (`OPENAI_API_KEY`); a loop's `$key` or `$pass` is not,
@@ -181,6 +186,17 @@ GH_API_VALUE_OPTIONS = (
   | {"-H", "--header", "--input", "-q", "--jq", "-t", "--template"}
   | {"-p", "--preview", "--hostname", "--cache", "-R", "--repo"}
 )
+GH_POST_ACTIONS = {"create", "comment", "edit", "close", "review", "merge"}
+GH_TEXT_OPTIONS = {
+  "-t",
+  "--title",
+  "-b",
+  "--body",
+  "-F",
+  "--body-file",
+  "-c",
+  "--comment",
+} | {"-e", "--editor", "--subject"}
 # The checkout's CLAUDE.md is the one place that says how (a script there
 # commits and pushes without stashing or rebasing over other agents' edits).
 GIT_RULE = './commit "<msg>" <files>'
@@ -1393,7 +1409,30 @@ def remote_owners(where: Path | None) -> set[str]:
   return owners
 
 
-def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  # noqa: C901, PLR0912
+def gh_options(
+  rest: list[str], takes: set[str]
+) -> tuple[list[tuple[str, str]], list[str]]:
+  """((option, value) pairs, positional words) of a gh command."""
+  options: list[tuple[str, str]] = []
+  positional: list[str] = []
+  while rest:
+    word, rest = rest[0], rest[1:]
+    key, eq, value = word.partition("=")
+    if word.startswith("--") and eq:
+      options.append((key, value))
+    elif re.fullmatch(r"-[XfFR].+", word):  # `-XPOST`, `-ftitle=x`
+      options.append((word[:2], word[2:]))
+    elif word in takes and rest:
+      options.append((word, rest[0]))
+      rest = rest[1:]
+    elif word.startswith("-"):
+      options.append((word, ""))
+    else:
+      positional.append(word)
+  return options, positional
+
+
+def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  # noqa: C901
   if any(w.startswith(f"{GH_EXTERNAL_OK}=") for w in raw):
     return None
   args = words[1:]
@@ -1402,29 +1441,18 @@ def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  
   method = ""
   fields = False
   owner = ""
-  positional: list[str] = []
   is_api = args[:1] == ["api"]
   takes = GH_API_VALUE_OPTIONS if is_api else GH_VALUE_OPTIONS
   if args[1:2] == ["close"]:
     takes = takes | {"-c", "--comment"}
-  rest = args[1:] if is_api else args[2:]
-  while rest:
-    word, rest = rest[0], rest[1:]
-    key, eq, value = word.partition("=")
-    if word.startswith("--") and eq:
-      word, rest = key, [value, *rest]
-    elif re.fullmatch(r"-[XfFR].+", word):  # `-XPOST`, `-ftitle=x`
-      word, rest = word[:2], [word[2:], *rest]
-    if word in takes and rest:
-      value, rest = rest[0], rest[1:]
-      if word in {"-X", "--method"}:
-        method = value.upper()
-      elif word in {"-f", "-F", "--field", "--raw-field", "--input"}:
-        fields = True
-      elif word in {"-R", "--repo"}:
-        owner = repo_owner(value)
-    elif not word.startswith("-"):
-      positional.append(word)
+  options, positional = gh_options(args[1:] if is_api else args[2:], takes)
+  for option, value in options:
+    if option in {"-X", "--method"}:
+      method = value.upper()
+    elif option in {"-f", "-F", "--field", "--raw-field", "--input"}:
+      fields = True
+    elif option in {"-R", "--repo"}:
+      owner = repo_owner(value)
   if args[:1] in (["issue"], ["pr"]) and args[1:2] and args[1] in writes:
     action = f"gh {args[0]} {args[1]}"
     url = next((w for w in positional if re.match(r"(https?://)?github\.com/", w)), "")
@@ -1457,6 +1485,55 @@ def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  
     f" Post only to {allowed}: pass `--repo {min(GH_OWNERS)}/REPO`."
     " Writing elsewhere (an upstream issue or PR) needs the owner's yes first;"
     f" with it, prefix the command with `{GH_EXTERNAL_OK}=1`."
+  )
+
+
+def gh_repo_checkout(repo: str, shell: Any) -> Path | None:  # noqa: ANN401
+  """The local checkout of `[HOST/]OWNER/NAME` or its URL; no repo: the cwd's."""
+  if not repo:
+    return toplevel(shell.cwd) if shell.cwd else None
+  repo = shell.expand(repo)
+  if P.GUARDED in repo:  # a value it can't work out
+    return None
+  parts = re.sub(r"^(https?://)?(github\.com/)?", "", repo).split("/")
+  if len(parts) < 2 or parts[0].lower() not in GH_OWNERS:  # noqa: PLR2004
+    return None
+  return PROJECTS_DIR / parts[1].removesuffix(".git")
+
+
+def has_gh_post(top: Path) -> bool:
+  try:
+    recipes = (top / "justfile").read_text(errors="replace")
+  except OSError:
+    return False
+  return re.search(r"^gh-post\b[^\n:]*:(?!=)", recipes, re.MULTILINE) is not None
+
+
+def gh_post_rule(raw: list[str], words: list[str], shell: Any) -> str | None:  # noqa: ANN401
+  """Text for a repo that scans what it posts goes through its `just gh-post`."""
+  kind, action = (*words[1:3], "", "")[:2]
+  if kind not in {"issue", "pr"} or action not in GH_POST_ACTIONS:
+    return None
+  closing = {"-c", "--comment"} if action == "close" else set[str]()
+  options, positional = gh_options(words[3:], GH_VALUE_OPTIONS | closing)
+  names = {name for name, _ in options}
+  if names & {"--help", "--disable-auto"}:
+    return None
+  # These need no text; a merge without its own takes the PR's, unscanned.
+  if action in {"edit", "close", "review"} and not names & GH_TEXT_OPTIONS:
+    return None
+  repo = next((v for name, v in options if name in {"-R", "--repo"}), "")
+  repo = repo or next((w for w in positional if "github.com/" in w), "")
+  repo = repo or next((w.split("=", 1)[1] for w in raw if w.startswith("GH_REPO=")), "")
+  top = gh_repo_checkout(repo, shell)
+  if top is None or not has_gh_post(top):
+    return None
+  return (
+    f"Blocked: `gh {kind} {action}` skips this repo's scan for private names, and"
+    " GitHub keeps the old text of every edit. From its checkout:"
+    f" `just gh-post {kind} {action} ...`, with the text in `-title TITLE` and"
+    " `-body FILE` (`-body -` reads stdin) and gh's own long flags after `--`."
+    " The recipe's comment in the justfile has examples."
   )
 
 
@@ -2219,7 +2296,10 @@ def judge_rules(command: str, cwd: Path | None) -> str | None:  # noqa: C901
     if name == "git":
       reason = git_rule(streams(inner).args, shell)
     elif name == "gh":
-      reason = gh_rule(words, streams(inner).args, shell.cwd)
+      gh_words = streams(inner).args
+      reason = gh_rule(words, gh_words, shell.cwd) or gh_post_rule(
+        words, gh_words, shell
+      )
     elif name in P.SHELLS:
       script = P.shell_script(inner, ctx)
       reason = judge_rules(script, shell.cwd) if script else None
