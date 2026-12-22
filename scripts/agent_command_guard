@@ -178,10 +178,9 @@ GH_API_VALUE_OPTIONS = (
   | {"-H", "--header", "--input", "-q", "--jq", "-t", "--template"}
   | {"-p", "--preview", "--hostname", "--cache", "-R", "--repo"}
 )
-GIT_RULE = (
-  'git add <files> && git commit -m "<msg>" -- <files> &&'
-  " git pull --rebase --autostash && git push"
-)
+# The checkout's CLAUDE.md is the one place that says how (a script there
+# commits and pushes without stashing or rebasing over other agents' edits).
+GIT_RULE = './commit "<msg>" <files>'
 SAFE_WAYS = (
   " Names only: `env | cut -d= -f1`; one plain variable: `printenv NAME`."
   ' Is it set: `[ -n "$NAME" ] && echo set`.'
@@ -1312,7 +1311,9 @@ def git_rule(words: list[str], shell: Any) -> str | None:  # noqa: ANN401, C901,
     f" {place} is a shared checkout: other agents edit it at the same time, and"
     " their staged or unstaged edits would go into your commit."
   )
-  tail = why + f" Name your files: `{GIT_RULE}`."
+  tail = why + (
+    f" Name your files: `{GIT_RULE}` commits and pushes them (its CLAUDE.md says more)."
+  )
   dashdash = args.index("--") if "--" in args else len(args)
   options, paths = args[:dashdash], args[dashdash + 1 :]
   positional = [w for w in options if not w.startswith("-")] + paths
@@ -1354,8 +1355,8 @@ def git_rule(words: list[str], shell: Any) -> str | None:  # noqa: ANN401, C901,
   lose = (
     f"Blocked: `{show(['git', sub, *args])}` would throw away other agents'"
     f" uncommitted work in {place}, a shared checkout. Touch only your own"
-    " files (`git restore -- <your files>`); `git pull --rebase --autostash`"
-    " keeps theirs."
+    f" files (`git restore -- <your files>`); `{GIT_RULE}` updates the"
+    " checkout and keeps theirs."
   )
   keeps = (["list"], ["show"], ["pop"], ["apply"], ["branch"])
   if sub == "stash" and args[:1] not in keeps:

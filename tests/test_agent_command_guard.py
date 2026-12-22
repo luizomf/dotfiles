@@ -579,7 +579,7 @@ class SharedCheckoutTests(unittest.TestCase):
       with self.subTest(command=command):
         reason = self.decide(command)
         self.assertIn("shared checkout", reason)
-        self.assertRegex(reason, "-- <files>|your own files")
+        self.assertRegex(reason, "commit .* <files>|your own files")
 
   def test_follows_cd_and_git_c_into_the_shared_checkout(self):
     self.assertTrue(self.decide(f"cd {self.shared} && git add -A", self.other))
@@ -588,6 +588,15 @@ class SharedCheckoutTests(unittest.TestCase):
     self.assertTrue(
       self.decide(f"bash -c 'cd {self.shared} && git add -A'", self.other)
     )
+
+  def test_block_messages_name_the_commit_script(self):
+    # The old messages spelled out `git pull --rebase --autostash`, which takes
+    # other agents' uncommitted edits off the disk (dotfiles#45).
+    for command in ("git add -A", "git commit -m x", "git stash", "git reset --hard"):
+      with self.subTest(command=command):
+        reason = self.decide(command)
+        self.assertIn('./commit "<msg>" <files>', reason)
+        self.assertNotIn("autostash", reason)
 
   def test_lets_through_named_files(self):
     for command in (
