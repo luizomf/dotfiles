@@ -1486,18 +1486,23 @@ KILL_WAY = (
   ' echo $! > run.pid`), then `pid=$(cat run.pid); kill "${pid:?}"` (it stops'
   ' on an empty pid), or its children with `pkill -P "${pid:?}"`. No `|| echo'
   ' 1` fallbacks: where a pid may be 1, check `[ "$pid" -gt 1 ] &&` first. For'
-  " a process group, start it in its own (`set -m` before `COMMAND &` in bash,"
-  " `setsid` on Linux), then `pgid=$(ps -o pgid= -p \"$pid\" | tr -d ' ');"
-  ' kill -- -"${pgid:?}"`, once `ps -o pgid= -p $$` shows it isn\'t your own.'
-  " If the wider kill is really meant, it's for the user to run."
+  " a process group, start it in its own, whose pgid is then its pid (`bash -c"
+  " 'set -m; COMMAND & echo $! > run.pid'`), and `kill -- -\"${pgid:?}\"` once"
+  ' `ps -o pgid= -p "$pgid"` shows that group. If the wider kill is really'
+  " meant, it's for the user to run."
 )
 # The shell fills these in: never empty, never 1 in the agent's shell.
 SHELL_PIDS = {"!", "$", "BASHPID"}
 # A substitution that may print 0 or 1: an `|| echo 1` fallback, a parent pid
 # (an orphan's is 1).
 LOW_PID_RE = re.compile(
-  r"\b(?:echo|printf)\s+(?:--\s+)?['\"]?-?0*[01]\b|\bppid\b", re.IGNORECASE
+  r"\b(?:echo|printf)\b[^|;&)]*?\s['\"]?-?0*[01]['\"]?(?=[\s)]|$)|\bppid\b",
+  re.IGNORECASE,
 )
+# A process's own jobs: empty at worst, never someone else's.
+JOBS_RE = re.compile(r"\$\(\s*jobs\s+-p\s*\)")
+# Where a `bin` holds a shared tool, not this checkout's own script.
+TOOL_DIRS = {".venv", "venv", "env", "node_modules", ".local", ".cargo"}
 KILL_VALUE_OPTIONS = {"-s", "-n", "--signal", "-q", "--queue", "--timeout"}
 # pkill letters that take a value (`-P 1`, `-P1`), and long names for letters.
 PKILL_VALUE_LETTERS = set("PuUgGstFJMNOr")
@@ -1531,7 +1536,18 @@ SCRIPT_NAME_RE = re.compile(
   r"|jsx|tsx|go|rs|jar|exs?|swift|kts?)"
 )
 BIN_DIRS = {"bin", "sbin", ".bin"}
-SYSTEM_PREFIXES = ("/usr", "/opt", "/bin", "/sbin", "/nix", "/Library", "/System")
+SYSTEM_PREFIXES = (
+  "/usr/",
+  "/opt/",
+  "/bin/",
+  "/sbin/",
+  "/nix/",
+  "/Library/",
+  "/System/",
+  "/Applications/",
+  "/lib",
+  "/etc/",
+)
 TOKEN_MAX = 512  # a longer pattern word names nothing (and keeps regexes fast)
 # Process names whose every instance is the user's session, the agent
 # harnesses or other agents' runs: `pkill node` kills Claude Code and Pi.
@@ -1582,8 +1598,13 @@ PARENT_TARGETS = {
 class KillScan:
   """What a whole command shows about the pids it kills."""
 
-  kills: bool = False  # it runs kill, pkill or killall somewhere
-  pgreps: list[tuple[list[str], Any]] = field(default_factory=lambda: [])  # noqa: PIE807
+  # pgrep calls whose output reaches a kill: (args, shell, the variables it
+  # sets, or None when it feeds the kill directly).
+  pgreps: list[tuple[list[str], Any, frozenset[str] | None]] = field(
+    default_factory=lambda: []  # noqa: PIE807
+  )
+  kill_vars: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
+  loops: dict[str, set[str]] = field(default_factory=lambda: {})  # noqa: PIE807
 
 
 def expand(word: str, shell: Any) -> tuple[str, str]:  # noqa: ANN401
@@ -1594,7 +1615,13 @@ def expand(word: str, shell: Any) -> tuple[str, str]:  # noqa: ANN401
   return value, ", ".join(dict.fromkeys(unknown))
 
 
-def pid_value(word: str, shell: Any, bad: dict[str, str]) -> str | None:  # noqa: ANN401
+def pid_value(
+  word: str,
+  shell: Any,  # noqa: ANN401
+  bad: dict[str, str],
+  *,
+  plain: bool = False,
+) -> str | None:
   """What a pid (or `-P` value) may reach beyond the agent's own, or None.
 
   An expansion the hook can't resolve counts as empty, like `"$DIR"/*` in
@@ -1610,7 +1637,8 @@ def pid_value(word: str, shell: Any, bad: dict[str, str]) -> str | None:  # noqa
       " fallback, a parent pid), and `${pid:?}` only stops an empty one."
     )
   value, names = expand(word, shell)
-  if names and not (shell.functions and "$(...)" not in names):
+  later = (shell.functions or shell.deferred) and "$(...)" not in names
+  if names and not (plain and later):  # a function or trap sets it first
     return (
       f"{names} is empty or unknown here: if it comes out empty or as 1 (a run"
       " already gone, a `|| echo 1` fallback), the kill reaches far past what"
@@ -1668,7 +1696,7 @@ def kill_rule(args: list[str], shell: Any, sep: str) -> str | None:  # noqa: ANN
   for target in targets:
     if target.startswith("%"):
       continue  # a job of this shell
-    why = pid_value(target, shell, PID_TARGETS)
+    why = pid_value(target, shell, PID_TARGETS, plain=not target.startswith("-"))
     if why:
       return f"Blocked: `kill {show(args)}`: {why}" + KILL_WAY
   return None
@@ -1708,11 +1736,15 @@ def names_one(token: str, cwd: Path | None) -> bool:  # noqa: PLR0911
   path = Path(os.path.expanduser(token))  # noqa: PTH111
   if len(path.name) < 3 or path.name in BIN_DIRS or path.name.endswith(".app"):  # noqa: PLR2004
     return False
+  tool_bin = path.parent.name == ".bin" or (
+    path.parent.name in BIN_DIRS and path.parent.parent.name in TOOL_DIRS
+  )
   if not path.is_absolute():
-    if path.parent.name in BIN_DIRS:
-      return False
-    return cwd is None or not (cwd / path).is_dir()
-  if P.is_in(path, P.PROTECTED) or len(path.parts) < 4:  # noqa: PLR2004
+    return not tool_bin and (cwd is None or not (cwd / path).is_dir())
+  short = len(path.parts) < 3  # noqa: PLR2004
+  if short or P.is_in(path, P.PROTECTED) or P.is_mount(path):
+    return False
+  if str(path).startswith(SYSTEM_PREFIXES):
     return False
   if cwd is not None and path.is_dir():
     return False
@@ -1766,11 +1798,17 @@ def pkill_options(  # noqa: C901, PLR0912
 
 
 def session_name(pattern: str, flags: set[str]) -> str | None:
-  """A session or harness process name a name pattern matches."""
+  """A session or harness process name a name pattern matches, in any case:
+  `node`, `Python`, `python3.12`, `tmux: server`."""
+  literal = re.sub(r"[\^$.*+?()\[\]{}\\|]", "", pattern).lower()
+  for name in SESSION_NAMES:
+    rest = literal.removeprefix(name.lower())
+    if len(name) >= 4 and rest != literal and not rest[:1].isalpha():  # noqa: PLR2004
+      return name
   try:
-    regex = re.compile(pattern, re.IGNORECASE if "i" in flags else 0)
+    regex = re.compile(pattern, re.IGNORECASE)
   except re.error:
-    return pattern if pattern in SESSION_NAMES else None
+    return None
   match = regex.fullmatch if "x" in flags else regex.search
   return next((name for name in SESSION_NAMES if match(name)), None)
 
@@ -1825,8 +1863,8 @@ def pkill_rule(  # noqa: C901, PLR0911, PLR0912
       return f"Blocked: {shown}: `{pattern}` matches every process name." + KILL_WAY
     if (name := session_name(pattern, flags)) and "P" not in values:
       return (
-        f"Blocked: {shown}: it matches every `{name}` process: the user's"
-        " sessions, the agent harnesses or other agents' runs." + KILL_WAY
+        f"Blocked: {shown}: `{pattern}` matches every `{name}` process: the"
+        " user's sessions, the agent harnesses or other agents' runs." + KILL_WAY
       )
   return None
 
@@ -1887,8 +1925,8 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     return None
   name = Path(inner[0]).name
   args = streams(inner).args[1:]
-  if name in {"kill", "pkill", "killall", "killall5"}:
-    scan.kills = True
+  if name in {"kill", "pkill"}:
+    scan.kill_vars |= {n for w in args for n in P.var_names(w)}
   if name == "kill":
     return kill_rule(args, shell, sep)
   if name == "pkill":
@@ -1912,31 +1950,46 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     return kill_words(rest, shell, ctx, sep, scan) if rest else None
   if name == "ssh":
     for script in ssh_scripts(args, ctx):
-      if reason := judge_kills(unescape(script), None, remote_env(shell), scan):
+      env = remote_env(shell)
+      if reason := judge_kills(
+        unescape(script), None, env, scan, risky=risky_of(shell)
+      ):
         return reason
     return None
   if name in KILL_SHELLS:
     script = P.shell_script(inner, ctx)
     env = shell.known(child=True)
-    return judge_kills(unescape(script), shell.cwd, env, scan) if script else None
+    risky = risky_of(shell)
+    if not script:
+      return None
+    return judge_kills(unescape(script), shell.cwd, env, scan, risky=risky)
   if name == "eval":
-    return judge_kills(unescape(" ".join(args)), shell.cwd, shell.known(), scan)
+    script = unescape(" ".join(args))
+    return judge_kills(script, shell.cwd, shell.known(), scan, risky=risky_of(shell))
   if name == "trap" and args:
     body = args[1] if args[0] == "--" and len(args) > 1 else args[0]
-    return judge_kills(body, shell.cwd, shell.known(), scan)
+    env = shell.known()
+    return judge_kills(body, shell.cwd, env, scan, risky=risky_of(shell), deferred=True)
   return None
 
 
-def gt_names(words: list[str]) -> set[str]:
-  """`[ "$X" -gt 1 ]`, `[[ $X -ge 2 ]]`: X is a number above 1."""
+def gt_names(words: list[str]) -> tuple[set[str], bool]:
+  """(names a test proves aren't 1, whether it also proves them non-empty).
+
+  `[ "$X" -gt 1 ]`, `[[ ${X:-0} -ge 2 ]]` prove both; `[ "$X" != 1 ]` and
+  `-ne 1` only rule out 1.
+  """
   body = [w for w in words[1:] if w not in {"]", "]]"}]
-  if len(body) != 3:  # noqa: PLR2004
-    return set()
-  limit = {"-gt": 1, "-ge": 2}.get(body[1])
-  if limit is None or not re.fullmatch(r"\d+", body[2]) or int(body[2]) < limit:
-    return set()
-  names: set[str] = P.only_name(body[0])
-  return names
+  if len(body) != 3 or not re.fullmatch(r"\d+", body[2]):  # noqa: PLR2004
+    return set(), False
+  match = re.fullmatch(r"\$\{?([A-Za-z_]\w*)(?::-\d+)?\}?", body[0])
+  names: set[str] = {match.group(1)} if match else set()
+  number = int(body[2])
+  if body[1] in {"-gt", "-ge"} and number >= {"-gt": 1, "-ge": 2}[body[1]]:
+    return names, True
+  if body[1] in {"!=", "-ne"} and number == 1:
+    return names, False
+  return set(), False
 
 
 def track_kill_test(
@@ -1961,7 +2014,9 @@ def track_kill_test(
   whole = P.whole_condition(words, before)
   exits = exits and whole and sep in {"&&", "||"} and not shell.functions
   if_body = part.starts_if and sep not in {"&&", "||"} and whole
-  above: set[str] = gt_names(words) if whole and before != "||" else set()
+  no_names: set[str] = set()
+  above, proves = gt_names(words) if whole and before != "||" else (no_names, False)
+  guards = above if proves else no_names
   fails_fast = if_body and negated and not shell.functions
   if fails_fast and P.exits_ahead(commands, n + 1, "fi", stops):
     for name in P.tested_names(words):
@@ -1969,20 +2024,24 @@ def track_kill_test(
   if before != "||":
     P.track_test(shell, words, sep, exits=bool(exits), negated=negated)
   if if_body and not negated:
-    shell.if_guards |= P.tested_names(words) | above
+    shell.if_guards |= P.tested_names(words) | guards
     shell.above_if |= above
   elif sep == "&&" and not negated:
-    shell.chain_guards |= above
+    shell.chain_guards |= guards
     shell.above_chain |= above
   elif sep == "||" and exits and not negated:
     shell.above |= above
-    for name in above:
+    for name in guards:
       shell.env[name] = P.GUARDED
 
 
 def track_risky(words: list[str], subs: list[str], shell: Any) -> None:  # noqa: ANN401
   """Note the variables this assignment sets from a substitution that may
   print 1 (`pid=$(pgrep x || echo 1)`), and forget those set otherwise."""
+  if words[0] in {"for", "select"} and len(words) > 1:  # `for p in $pid`
+    if P.var_names(" ".join(words[2:])) & shell.risky:
+      shell.risky.add(words[1])
+    return
   inner = words[1:] if words[:1] and words[0] in P.ASSIGNERS else words
   if not inner or not all(P.ASSIGNMENT_RE.match(w) for w in inner):
     return
@@ -1991,7 +2050,8 @@ def track_risky(words: list[str], subs: list[str], shell: Any) -> None:  # noqa:
     name, value = word.split("=", 1)
     count = value.count(P.SUBST)
     mine, queue = queue[:count], queue[count:]
-    if any(LOW_PID_RE.search(sub) for sub in mine):
+    copied = P.var_names(value) & (shell.risky - shell.above_one())
+    if copied or any(LOW_PID_RE.search(sub) for sub in mine):
       shell.risky.add(name)
       shell.above.discard(name)
     else:
@@ -2002,22 +2062,80 @@ def note_pgrep(
   words: list[str],
   shell: Any,  # noqa: ANN401
   scan: KillScan,
-  *,
-  feeds: bool,
+  feed: bool | frozenset[str],  # noqa: FBT001
 ) -> None:
-  """A `pgrep` whose output can reach a kill is judged as that pkill."""
+  """A `pgrep` whose output can reach a kill is judged as that pkill: piped
+  into `xargs kill` or `while read`, inside a kill's or a `for` loop's
+  `$(...)`, or setting a variable a kill reads. `pgrep -c` only counts."""
   inner: list[str] = P.unwrap(words) if words else []
-  if feeds and inner and Path(inner[0]).name == "pgrep":
-    scan.pgreps.append((streams(inner).args[1:], shell))
+  if not feed or not inner or Path(inner[0]).name != "pgrep":
+    return
+  args = streams(inner).args[1:]
+  if "c" in pkill_options(args)[0] or "--count" in args:
+    return
+  scan.pgreps.append((args, shell, None if feed is True else feed))
 
 
-def judge_kills(  # noqa: C901
+def risky_of(shell: Any) -> set[str]:  # noqa: ANN401
+  return cast("set[str]", shell.risky - shell.above_one())
+
+
+def pipes_into_kill(commands: list[tuple[list[str], str]], n: int) -> bool:
+  """Whether the rest of command n's pipeline reaches `xargs kill` (through
+  `head`, `sudo`, `tee`...) or a `while read` loop."""
+  for raw, _ in commands[n + 1 :]:
+    if commands[n][1] not in {"|", "|&"}:
+      return False
+    inner: list[str] = P.unwrap(raw) if raw else []
+    if raw[:1] == ["while"] or (inner and Path(inner[0]).name in {"kill", "pkill"}):
+      return True
+    n += 1
+  return False
+
+
+def sub_feeds(raw: list[str]) -> bool | frozenset[str]:
+  """What the `$(...)` in this command feeds: a kill or a `for` list (True),
+  the variables an assignment sets, or nothing."""
+  words = list(raw)
+  while words and words[0] in P.KEYWORDS | {"(", "time"}:
+    words = words[1:]
+  if not words:
+    return False
+  if words[0] in {"for", "select"}:
+    return True
+  assigns = words[1:] if words[0] in P.ASSIGNERS else words
+  if assigns and all(P.ASSIGNMENT_RE.match(w) for w in assigns):
+    return frozenset(w.split("=", 1)[0] for w in assigns)
+  inner: list[str] = P.unwrap(words)
+  return bool(inner) and Path(inner[0]).name in {"kill", "pkill"}
+
+
+def top_level_indices(subs: list[str]) -> list[int]:
+  """Indices into `subs` of the `$(...)` that left a SUBST placeholder, in
+  command order (see top_level_subs)."""
+  top: list[int] = []
+  for index, sub in enumerate(subs):
+    inner = sub.count(P.SUBST) + sub.count(P.MKTEMP)
+    if inner:
+      del top[-inner:]
+    top.append(index)
+  return [
+    i
+    for i in top
+    if subs[i].strip() not in {"pwd", "pwd -P", "pwd -L"}
+    and subs[i].split()[:1] != ["mktemp"]
+  ]
+
+
+def judge_kills(  # noqa: C901, PLR0912, PLR0913
   command: str,
   cwd: Path | None,
   env: dict[str, str] | None = None,
   scan: KillScan | None = None,
   *,
-  in_sub: bool = False,
+  feed: bool | frozenset[str] = False,
+  risky: set[str] | None = None,
+  deferred: bool = False,
 ) -> str | None:
   """The first kill that can reach past what the agent started.
 
@@ -2026,25 +2144,30 @@ def judge_kills(  # noqa: C901
   `: "${X:?}"`, `set -u` and the tests that guard a value, and into `$(...)`,
   `bash -c`, `eval`, `trap` and the command `ssh host` runs. A `pgrep` that
   feeds a kill (`pgrep -P 1 | xargs kill`, `for p in $(pgrep ...)`) is judged
-  as the pkill it amounts to.
+  as the pkill it amounts to. `feed` says what this script's output feeds
+  (it's a `$(...)`); `deferred` code (a trap) runs after the rest is set.
   """
   top = scan is None
   scan = scan or KillScan()
   ctx = P.Scan()
-  commands = P.split_commands(command, ctx)
-  for sub in ctx.subs:  # `x=$(kill ...)` still kills
-    if reason := judge_kills(sub, cwd, env, scan, in_sub=True):
+  commands = P.split_commands(JOBS_RE.sub("$!", command), ctx)
+  feeds: dict[int, bool | frozenset[str]] = {}
+  indices = top_level_indices(ctx.subs)
+  for raw, _ in commands:
+    count = sum(w.count(P.SUBST) for w in raw)
+    mine, indices = indices[:count], indices[count:]
+    feeds |= dict.fromkeys(mine, sub_feeds(raw))
+  for index, sub in enumerate(ctx.subs):  # `x=$(kill ...)` still kills
+    kind = feeds.get(index, False)
+    if reason := judge_kills(sub, cwd, env, scan, feed=kind, risky=risky):
       return reason
   queue = top_level_subs(ctx.subs)
   shell = P.Shell(cwd) if env is None else P.Shell(cwd, dict(env))
   shell.env.update(dict.fromkeys(SHELL_PIDS, P.GUARDED))
-  shell.risky, shell.above, shell.above_chain, shell.above_if = (
-    set(),
-    set(),
-    set(),
-    set(),
-  )
+  shell.risky = set(risky or ())
+  shell.above, shell.above_chain, shell.above_if = set(), set(), set()
   shell.above_one = lambda: shell.above | shell.above_chain | shell.above_if
+  shell.deferred = deferred
   for n, (raw, sep) in enumerate(commands):
     count = sum(w.count(P.SUBST) for w in raw)
     subs, queue = queue[:count], queue[count:]
@@ -2052,11 +2175,12 @@ def judge_kills(  # noqa: C901
     words: list[str] = part.words
     is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
     following: list[str] = commands[n + 1][0] if n + 1 < len(commands) else []
-    into = Path(following[0]).name if following else ""
-    feeds = (in_sub and not (sep == "|" and into == "wc")) or (
-      sep == "|" and into in {"xargs", "while"}
+    counted = sep == "|" and following[:1] == ["wc"]
+    note_pgrep(
+      words, shell, scan, pipes_into_kill(commands, n) or (feed and not counted)
     )
-    note_pgrep(words, shell, scan, feeds=feeds)
+    if words and words[0] in {"for", "select"} and len(words) > 1:
+      scan.loops.setdefault(words[1], set()).update(P.var_names(" ".join(words[2:])))
     if is_test:
       track_kill_test(shell, commands, n, part)
     elif words:
@@ -2069,10 +2193,16 @@ def judge_kills(  # noqa: C901
     if part.ends_if:
       shell.if_guards = set()
       shell.above_if = set()
-  if top and scan.kills:
-    for args, where in scan.pgreps:
-      if reason := pkill_rule(args, where, "pgrep"):
-        return reason
+  if not top:
+    return None
+  reach = set(scan.kill_vars)
+  for loop_var, sources in scan.loops.items():
+    if loop_var in reach:
+      reach |= sources
+  for args, where, names in scan.pgreps:
+    reaches = names is None or bool(names & reach)
+    if reaches and (reason := pkill_rule(args, where, "pgrep")):
+      return reason
   return None
 
 
