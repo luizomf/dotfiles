@@ -22,6 +22,7 @@ ${XDG_STATE_HOME:-~/.local/state}/omqueue-shim/archived.
 Work accepted before the switch is still in OMQueue: an id omq doesn't know, or
 a label it never saw, is answered by the real CLI. Only reads go there. To act on
 that queue, or for any other subcommand, run OMQUEUE_ENGINE=omqueue omqueue ...
+Once OMQueue's database is gone from the host, nothing goes there.
 
 BQ_OMQ picks another omq executable. Temporary: it goes when the callers do.
 """
@@ -86,19 +87,28 @@ def refuse_usage(command: str) -> NoReturn:
   refuse(
     "CLI_USAGE_INVALID",
     "Invalid OMQueue command, or one that this host's omq engine doesn't answer.",
-    "Use bq or omq; 'omqueue_shim --help' lists what is covered, and"
-    " OMQUEUE_ENGINE=omqueue omqueue reaches the old Queue.",
+    "Use bq or omq; 'omqueue_shim --help' lists what is covered."
+    + (
+      " OMQUEUE_ENGINE=omqueue omqueue reaches the old Queue."
+      if old_queue_exists()
+      else ""
+    ),
     command=command,
   )
 
 
 def refuse_unknown(kind: str, identity: str) -> NoReturn:
   refuse(
-    f"{kind.upper()}_NOT_FOUND",
+    f"{kind.upper().replace(' ', '_')}_NOT_FOUND",
     f"{kind.capitalize()} does not exist in omq.",
-    "Check the id. For one accepted before the switch to omq, run the same command"
-    " with OMQUEUE_ENGINE=omqueue.",
-    **{f"{kind}Id": identity},
+    "Check the id."
+    + (
+      " For one accepted before the switch to omq, run the same command with"
+      " OMQUEUE_ENGINE=omqueue."
+      if old_queue_exists()
+      else ""
+    ),
+    **{f"{kind.rsplit(maxsplit=1)[-1]}Id": identity},
   )
 
 
@@ -112,6 +122,11 @@ def print_json(operation: str, **fields: object) -> None:
 
 
 # ---- omq and the old CLI ------------------------------------------------------
+
+
+def state_home() -> Path:
+  base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+  return Path(base)
 
 
 def omq_executable() -> str:
@@ -164,7 +179,7 @@ def find_job(job_id: str) -> Json | None:
 
 
 def job_or_old_queue(job_id: str, argv: list[str]) -> Json:
-  return find_job(job_id) or run_old_queue(argv)
+  return find_job(job_id) or ask_old_queue(argv, "job", job_id)
 
 
 def list_schedules(label: str | None = None) -> list[Json]:
@@ -181,7 +196,7 @@ def find_schedule(schedule_id: str) -> Json | None:
 
 
 def schedule_or_old_queue(schedule_id: str, argv: list[str]) -> Json:
-  return find_schedule(schedule_id) or run_old_queue(argv)
+  return find_schedule(schedule_id) or ask_old_queue(argv, "schedule", schedule_id)
 
 
 def old_queue_environment() -> dict[str, str]:
@@ -194,8 +209,21 @@ def run_old_queue(argv: list[str]) -> NoReturn:
   os.execve(WRAPPER, [str(WRAPPER), *argv], old_queue_environment())  # noqa: S606
 
 
+def ask_old_queue(argv: list[str], kind: str, identity: str) -> NoReturn:
+  """The real CLI's answer about an id omq doesn't have, while there is one."""
+  if not old_queue_exists():
+    refuse_unknown(kind, identity)
+  run_old_queue(argv)
+
+
+def old_queue_exists() -> bool:
+  return (state_home() / "omqueue" / "queue.sqlite3").exists()
+
+
 def old_queue_has(argv: list[str], key: str) -> bool:
   """Whether the old Queue lists anything; False when it is gone or down."""
+  if not old_queue_exists():
+    return False
   try:
     completed = subprocess.run(  # noqa: S603 - literal argv.
       [str(WRAPPER), *argv, *([] if "--json" in argv else ["--json"])],
@@ -757,7 +785,7 @@ def output_read(argv: list[str], options: Options, artifact_id: str) -> None:
     refuse_usage(f"--cursor {start}")
   match = ARTIFACT.fullmatch(artifact_id)
   if match is None or find_job(match.group(1)) is None:
-    run_old_queue(argv)
+    ask_old_queue(argv, "output artifact", artifact_id)
   if "--raw" not in options:
     refuse_usage("output read without --raw")
   data = read_output(match.group(1))[STREAMS[match.group(2)]]
@@ -777,8 +805,7 @@ def output_read(argv: list[str], options: Options, artifact_id: str) -> None:
 
 
 def archive_file() -> Path:
-  base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-  return Path(base) / "omqueue-shim" / "archived"
+  return state_home() / "omqueue-shim" / "archived"
 
 
 def archived_schedules() -> set[str]:
@@ -791,7 +818,7 @@ def archived_schedules() -> set[str]:
 def export_schedule(schedule_id: str, argv: list[str]) -> Json:
   completed = omq("export", schedule_id)
   if completed.returncode in UNKNOWN_ID_EXITS:
-    run_old_queue(argv)
+    ask_old_queue(argv, "schedule", schedule_id)
   check(completed, "export")
   return schedule_document(schedule_id, json.loads(completed.stdout))
 
@@ -878,7 +905,7 @@ def schedule_archive(_argv: list[str], options: Options, schedule_id: str) -> No
 def definition_record(definition_id: str, argv: list[str]) -> Json:
   match = DEFINITION.fullmatch(definition_id)
   if match is None:
-    run_old_queue(argv)
+    ask_old_queue(argv, "definition", definition_id)
   kind, owner = match.groups()
   record = find_job(owner) if kind == "job" else find_schedule(owner)
   if record is None:
