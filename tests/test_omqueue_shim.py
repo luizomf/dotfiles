@@ -196,6 +196,9 @@ class ShimCase(unittest.TestCase):
     self.old_answers = self.root / "old-answers.json"
     self.old_answers.write_text("{}", encoding="utf-8")
     self.old_log = self.root / "old.jsonl"
+    self.old_database = self.root / "state" / "omqueue" / "queue.sqlite3"
+    self.old_database.parent.mkdir(parents=True)
+    self.old_database.touch()
 
     entrypoint = self.root / "repo" / "dist" / "src" / "bin.js"
     entrypoint.parent.mkdir(parents=True)
@@ -683,6 +686,28 @@ class OldQueueTests(ShimCase):
     result = self.omqueue("job", "inspect", OLD_ID)
     self.assertNotEqual(result.returncode, 0)
     self.assertIn("JOB_NOT_FOUND", result.stderr)
+
+  def test_a_host_without_the_old_queue_answers_by_itself(self) -> None:
+    # Its CLI would say to start the daemon again.
+    self.old_database.unlink()
+    for command, code in (
+      (["job", "inspect", OLD_ID], "JOB_NOT_FOUND"),
+      (["output", "follow", OLD_ID], "JOB_NOT_FOUND"),
+      (["output", "read", OLD_ID, "--raw"], "OUTPUT_ARTIFACT_NOT_FOUND"),
+      (["schedule", "inspect", OLD_ID], "SCHEDULE_NOT_FOUND"),
+      (["schedule", "export", OLD_ID], "SCHEDULE_NOT_FOUND"),
+      (["definition", "inspect", OLD_ID], "DEFINITION_NOT_FOUND"),
+      (["startup", "status"], "CLI_USAGE_INVALID"),
+    ):
+      with self.subTest(command=command):
+        error = self.error(*command)
+        self.assertEqual(error["code"], code)
+        self.assertNotIn("OMQUEUE_ENGINE", error["nextAction"])
+    error = self.error("output", "read", OLD_ID, "--raw")
+    self.assertEqual(error["evidence"], {"artifactId": OLD_ID})
+    answer = self.json("job", "list", "--label", "before", "--json")
+    self.assertEqual(answer["jobs"], [])
+    self.assertEqual(self.old_calls(), [])
 
   def test_changes_never_reach_the_old_queue(self) -> None:
     for command, code in (
