@@ -125,10 +125,12 @@ NSGlobalDomain  SLSMenuBarUseBlurredAppearance  bool  true  # the menu bar has a
 com.apple.menuextra.clock  ShowDate  int  1  # always show the date
 host:com.apple.controlcenter  BatteryShowPercentage  bool  true  # battery percentage
 host:com.apple.controlcenter  Sound  int  18  # sound: always shown
+host:com.apple.controlcenter  Bluetooth  int  24  # Bluetooth: not shown
 host:com.apple.controlcenter  Display  int  8  # display: not shown
 host:com.apple.controlcenter  FocusModes  int  8  # Focus: not shown
 host:com.apple.controlcenter  ScreenMirroring  int  8  # screen mirroring: not shown
 host:com.apple.controlcenter  Spotlight  int  8  # Spotlight: not shown
+host:com.apple.Spotlight  MenuItemHidden  bool  true  # the same, Spotlight's own key
 
 [Finder (its own settings)]
 NSGlobalDomain  AppleShowAllExtensions  bool  true  # every file shows its extension
@@ -154,6 +156,7 @@ NSGlobalDomain  com.apple.sound.beep.feedback  int?  0  # no sound when the volu
 
 [Screenshot toolbar > Options]
 com.apple.screencapture  target  string  clipboard  # screenshots go to the clipboard
+com.apple.screencapture  target-screenshot  string  clipboard  # the same, newer key
 
 [Lock Screen]
 host:com.apple.screensaver  idleTime  int  0  # no screen saver

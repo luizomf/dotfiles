@@ -11,9 +11,9 @@ list's header has the format of both files.
 
 apply first saves what it is about to change, in the same format, under
 ~/.local/state/mac-settings/, and prints the command that puts it back. Each
-value is read again after the write: macOS can refuse one in silence (Full Disk
-Access missing for this terminal), and that one is printed with the place to
-set it by hand. Log out and in to see it all. sudo asks for a password only when
+value is read again after the write: macOS refuses the zoom ones in silence when this
+terminal has no Full Disk Access, and what was refused is printed with the place
+to set it by hand. Log out and in to see it all. sudo asks for a password only when
 a system setting differs.
 
 What no script can set on a new Mac: FileVault, Touch ID, the Apple account, the
@@ -42,7 +42,6 @@ from typing import Any, NamedTuple, NoReturn, cast
 LIST = Path(__file__).resolve().parents[1] / "config/macos-settings.list"
 LOCAL = Path.home() / ".config/mac-settings.list"
 BACKUPS = Path.home() / ".local/state/mac-settings"
-CONTAINERS = Path.home() / "Library/Containers"
 
 INDEX = "@spotlight-index"
 UNSET = None
@@ -155,10 +154,6 @@ class Mac:
       self.domains[name] = plistlib.loads(result.stdout)
     return self.domains[name]
 
-  def unreadable(self, name: str) -> bool:
-    """macOS answers an empty domain when it won't show a sandboxed app's own."""
-    return not self.domain(name) and (CONTAINERS / name).exists()
-
   def value(self, setting: Setting) -> Any:  # noqa: ANN401
     if setting.domain == INDEX:
       status = run("mdutil", "-s", setting.key).stdout.decode()
@@ -179,7 +174,9 @@ def matches(setting: Setting, now: Any) -> bool:  # noqa: ANN401
   if setting.kind == "has":
     return isinstance(now, list) and setting.value in now
   if setting.kind in ("bool", "int", "float"):
-    # macOS itself writes one setting as true, 1 or 1.0, depending on the pane.
+    # macOS itself writes one setting as true, 1, 1.0 or "1", depending on the pane.
+    if isinstance(now, str) and re.fullmatch(r"-?\d+(\.\d+)?", now):
+      now = float(now)
     return isinstance(now, (bool, int, float)) and math.isclose(
       now, setting.value, abs_tol=1e-6
     )
@@ -278,17 +275,12 @@ def differing(settings: list[Setting], mac: Mac) -> list[Setting]:
 
 
 def check(settings: list[Setting], mac: Mac) -> int:
-  hidden = {
-    s.domain for s in settings if s.domain != INDEX and mac.unreadable(s.domain)
-  }
-  for domain in sorted(hidden):
-    print(f"Can't read {domain} here: this terminal needs Full Disk Access.")
-  changes = [s for s in differing(settings, mac) if s.domain not in hidden]
+  changes = differing(settings, mac)
   if changes:
     print("Now -> in the list:")
     print_settings(changes, mac)
   print(f"\n{len(changes)} of {len(settings)} settings differ.")
-  return 1 if changes or hidden else 0
+  return 1 if changes else 0
 
 
 def apply(settings: list[Setting], mac: Mac) -> int:

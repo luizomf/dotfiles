@@ -176,11 +176,10 @@ class MacSettingsTests(unittest.TestCase):
     self.assertNotIn("com.apple.dock tilesize)", out)
     self.assertIn("com.apple.dock orientation)", out)
 
-  def test_a_hidden_app_is_not_taken_for_unset(self):
-    (self.home / "Library/Containers/com.apple.Spotlight").mkdir(parents=True)
-    out = self.run_script("check", status=1)
-    self.assertIn("Can't read com.apple.Spotlight", out)
-    self.assertNotIn("com.apple.Spotlight PasteboardHistoryEnabled", out)
+  def test_a_number_kept_as_text_still_matches(self):
+    self.put("app", {"idle": "0", "word": "x"})
+    self.assertIn("1 changed", self.apply("app idle int 0\napp word int 0\n"))
+    self.assertEqual(self.get("app"), {"idle": "0", "word": 0})
 
   def test_a_broken_list_stops_before_any_write(self):
     for line in ("app b bool yes", "app b number 1", "app b int", "app a int 2"):
