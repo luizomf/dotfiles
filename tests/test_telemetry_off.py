@@ -81,6 +81,14 @@ class TelemetryOffTests(unittest.TestCase):
     self.assertEqual(self.run_script("check").returncode, 0)
     self.assertNotIn("turned off now", self.run_script("apply").stdout)
 
+  def test_a_key_with_a_dot_in_its_name(self) -> None:
+    folder = "Library/Application Support/com.docker.sandboxes/sandboxes"
+    settings = self.home / folder / "settings.json"
+    settings.parent.mkdir(parents=True)
+    self.assertRegex(self.run_script("check").stdout, r"(?m)^sbx +SENDS")
+    self.assertEqual(self.run_script("apply").returncode, 0)
+    self.assertEqual(json.loads(settings.read_text()), {"telemetry.disabled": True})
+
   def test_a_linked_settings_file_stays_a_link(self) -> None:
     real = self.home / "real.json"
     self.claude.rename(real)

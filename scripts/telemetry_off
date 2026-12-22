@@ -47,7 +47,7 @@ class JsonKey(NamedTuple):
 
   tool: str
   path: Path
-  key: str
+  key: tuple[str, ...]
   off: Any
 
 
@@ -60,18 +60,27 @@ class Command(NamedTuple):
   turn_off: list[str]
 
 
+SBX = "Library/Application Support/com.docker.sandboxes/sandboxes/settings.json"
 JSON_KEYS = [
-  JsonKey("claude", HOME / ".claude/settings.json", "env.DISABLE_ERROR_REPORTING", "1"),
+  JsonKey(
+    "claude", HOME / ".claude/settings.json", ("env", "DISABLE_ERROR_REPORTING"), "1"
+  ),
   JsonKey(
     "gemini",
     HOME / ".gemini/settings.json",
-    "privacy.usageStatisticsEnabled",
+    ("privacy", "usageStatisticsEnabled"),
     off=False,
   ),
-  JsonKey("pi", HOME / ".pi/agent/settings.json", "enableInstallTelemetry", off=False),
-  JsonKey("astro", PREFERENCES / "astro/config.json", "telemetry.enabled", off=False),
+  JsonKey(
+    "pi", HOME / ".pi/agent/settings.json", ("enableInstallTelemetry",), off=False
+  ),
+  JsonKey(
+    "astro", PREFERENCES / "astro/config.json", ("telemetry", "enabled"), off=False
+  ),
+  # Its file, not `sbx settings`: any call to that leaves a daemon running.
+  JsonKey("sbx", HOME / SBX, ("telemetry.disabled",), off=True),
 ]
-DOCKER = JsonKey("docker", DOCKER_FILE, "AnalyticsEnabled", off=False)
+DOCKER = JsonKey("docker", DOCKER_FILE, ("AnalyticsEnabled",), off=False)
 
 COMMANDS = [
   Command(
@@ -91,12 +100,6 @@ COMMANDS = [
     ["rtk", "telemetry", "status"],
     r"enabled:\s+no\b",
     ["rtk", "telemetry", "disable"],
-  ),
-  Command(
-    "sbx",
-    ["sbx", "settings", "get", "telemetry.disabled"],
-    r"\btrue\b",
-    ["sbx", "settings", "set", "telemetry.disabled", "true"],
   ),
 ]
 
@@ -121,7 +124,7 @@ def read(path: Path) -> dict[str, Any]:
 
 def json_off(item: JsonKey) -> bool:
   found: Any = read(item.path)
-  for part in item.key.split("."):
+  for part in item.key:
     if not isinstance(found, dict) or part not in found:
       return False
     found = found[part]  # pyright: ignore[reportUnknownVariableType]
@@ -131,7 +134,7 @@ def json_off(item: JsonKey) -> bool:
 def turn_json_off(item: JsonKey) -> None:
   whole = read(item.path)
   inner = whole
-  *parents, last = item.key.split(".")
+  *parents, last = item.key
   for part in parents:
     inner = inner.setdefault(part, {})
   inner[last] = item.off
