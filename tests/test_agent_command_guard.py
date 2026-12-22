@@ -795,6 +795,9 @@ class ScannedPostTests(unittest.TestCase):
     self.projects = Path(tmp.name)
     self.scanned = self.checkout("scanned", "# posts\ngh-post *args:\n    scan\n")
     self.plain = self.checkout("plain", "check:\n    # not gh-post here\n    true\n")
+    self.newer = self.checkout(
+      "newer", "# issue edit-comment ID\n@gh-post *args:\n    scan\n"
+    )
 
   def checkout(self, name: str, justfile: str) -> Path:
     path = self.projects / name
@@ -813,7 +816,8 @@ class ScannedPostTests(unittest.TestCase):
       ("gh issue edit 5 --title x", self.scanned),
       ("gh issue edit 5 --body=x", self.scanned),
       ("gh issue close 5 -c done", self.scanned),
-      ("gh pr create --fill", self.scanned),
+      ("gh issue new -t x -b y", self.scanned),
+      ("gh pr new -t x -b y", self.scanned),
       ("gh pr comment 5 -b x", self.scanned),
       ("gh pr edit 5 -F body.md", self.scanned),
       ("gh pr review 5 --request-changes -b x", self.scanned),
@@ -822,22 +826,200 @@ class ScannedPostTests(unittest.TestCase):
       ("gh pr review 5 -bx", self.scanned),
       ("gh issue edit 5 -tx", self.scanned),
       ("gh issue close 5 -cdone", self.scanned),
-      # Without a subject and body GitHub writes them from unscanned text.
-      ("gh pr merge 5 --squash --delete-branch", self.scanned),
-      ("rtk gh pr merge 5 --squash", self.scanned),
-      ("PR=$(gh pr create --fill)", self.scanned),
-      (f"cd {self.scanned} && gh pr merge 5 --squash", self.plain),
-      ("cd $PROJECTS_DIR/scanned && gh pr merge 5 --squash", self.plain),
+      ("gh pr merge 5 --squash --subject x --body y", self.scanned),
+      ("gh pr merge 5 -t x", self.scanned),
+      # On a merge -m and -r take no value.
+      ("gh pr merge 5 -m -b x", self.scanned),
+      ("gh pr merge 5 -r -F msg.md", self.scanned),
+      ("gh pr merge 5 -sdb x", self.scanned),
+      ("rtk gh pr comment 5 -b x", self.scanned),
+      ("PR=$(gh pr create -t x -b y)", self.scanned),
+      (f"cd {self.scanned} && gh pr comment 5 -b x", self.plain),
+      ("cd $PROJECTS_DIR/scanned && gh pr comment 5 -b x", self.plain),
       ('cd "$PROJECTS_DIR/scanned"; gh issue comment 5 -b x', self.plain),
       ("gh issue comment 5 -R luizomf/scanned -b x", self.plain),
       ("gh issue comment 5 --repo=github.com/LuizOMF/scanned -b x", self.plain),
       ("GH_REPO=luizomf/scanned gh issue create -t x -b y", self.plain),
       ("REPO=luizomf/scanned; gh issue create -R $REPO -t x -b y", self.plain),
-      ("gh pr merge https://github.com/luizomf/scanned/pull/5 --squash", self.plain),
+      ("gh pr comment https://github.com/luizomf/scanned/pull/5 -b x", self.plain),
       ("AGENT_GH_EXTERNAL_OK=1 gh issue comment 5 -b x", self.scanned),
     ):
       with self.subTest(command=command):
-        self.assertIn("just gh-post", self.decide(command, cwd))
+        self.assertIn("/scanned/justfile gh-post ", self.decide(command, cwd))
+
+  def test_blocks_api_text_the_recipe_can_post(self):
+    comment = "repos/luizomf/newer/issues/comments/12"
+    for command, cwd in (
+      (f"gh api -X PATCH {comment} -F body=@note.md", self.plain),
+      (f"gh api -XPATCH {comment} -f body=x", self.plain),
+      (f"gh api --method PATCH {comment} --input c.json", self.plain),
+      (f"gh api -X PATCH https://api.github.com/{comment} -f body=x", self.plain),
+      ("gh api -X PATCH repos/luizomf/newer/issues/comments/$id -f body=x", self.plain),
+      ("gh api -X PATCH repos/{owner}/{repo}/issues/comments/12 -f body=x", self.newer),
+      ("gh api repos/luizomf/newer/issues/5/comments -f body=x", self.plain),
+      ("gh api repos/luizomf/newer/pulls -f title=x -f head=a -f base=b", self.plain),
+      ("gh api -X PATCH repos/luizomf/newer/pulls/5 -f title=x", self.plain),
+      (
+        "gh api -X PUT repos/luizomf/newer/pulls/5/merge -f commit_title=x",
+        self.plain,
+      ),
+      ("gh issue reopen 5 -c again", self.newer),
+    ):
+      with self.subTest(command=command):
+        self.assertIn("/newer/justfile gh-post ", self.decide(command, cwd))
+
+  def test_lets_through_api_calls_without_text_or_a_recipe_for_it(self):
+    comment = "repos/luizomf/newer/issues/comments/12"
+    for command, cwd in (
+      (f"gh api -X DELETE {comment}", self.plain),
+      (f"gh api {comment} -q .body", self.plain),
+      ("gh api -X GET repos/luizomf/newer/issues -f title=x", self.plain),
+      ("gh api -X PATCH repos/luizomf/newer/issues/5 -f state=closed", self.plain),
+      ("gh api repos/luizomf/newer/issues/5/labels -f 'labels[]=bug'", self.plain),
+      ("gh api repos/luizomf/newer/rulesets --input r.json", self.plain),
+      ("gh api repos/luizomf/newer/pulls/5/comments -f body=x -f path=a", self.plain),
+      (f"gh api -X PATCH {comment.replace('newer', 'plain')} -f body=x", self.newer),
+      # A recipe that can't edit a comment by id yet.
+      (f"gh api -X PATCH {comment.replace('newer', 'scanned')} -f body=x", self.newer),
+      ("gh issue reopen 5 -c again", self.scanned),
+      ("gh issue reopen 5", self.newer),
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.decide(command, cwd), "")
+
+  def run_told(self, command: str, cwd: Path) -> tuple[list[str], str]:
+    """Run the command a refusal prints; what `just` got: arguments, stdin."""
+    told = self.decide(command, cwd).split("\n\n")[1]
+    bindir = self.projects / "bin"
+    bindir.mkdir(exist_ok=True)
+    (bindir / "just").write_text(
+      '#!/bin/sh\nprintf "%s\\n" "$@"; echo ==; case "$*" in *"-body -"*) cat;; esac\n'
+    )
+    (bindir / "just").chmod(0o755)
+    path = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    # Safe: a stub stands in for `just`, and the commands are this file's.
+    result = subprocess.run(  # noqa: S603
+      ["bash", "-c", told],  # noqa: S607
+      env={**path, "n": "7"},
+      capture_output=True,
+      text=True,
+      check=True,
+    )
+    args, _, stdin = result.stdout.partition("==\n")
+    return args.splitlines(), stdin
+
+  def test_the_refusal_prints_a_command_that_does_the_same(self):
+    docs = self.scanned / "docs"
+    comment = "repos/luizomf/newer/issues/comments/12"
+    for command, cwd, args, stdin in (
+      ('gh issue comment 5 -b "it\'s"', docs, "issue comment 5 -body -", "it's\n"),
+      (
+        "gh issue comment 5 -F note.md",
+        docs,
+        f"issue comment 5 -body {docs}/note.md",
+        "",
+      ),
+      (
+        "gh pr create -d -t x -F ../b.md -B main -H me",
+        docs,
+        (
+          f"pr create -title x -body {self.scanned}/b.md"
+          " -- --draft --base main --head me"
+        ),
+        "",
+      ),
+      (
+        "gh pr merge 5 -sdt x -b y --match-head-commit abc",
+        docs,
+        (
+          "pr merge 5 -title x -body - -- --squash --delete-branch"
+          " --match-head-commit abc"
+        ),
+        "y\n",
+      ),
+      ("gh issue close 5 -c done", docs, "issue close 5 -body -", "done\n"),
+      ("gh pr review 5 -cb x", docs, "pr review 5 -body - -- --comment", "x\n"),
+      ("gh issue edit $n --title x", docs, "issue edit 7 -title x", ""),
+      (
+        "gh pr comment 5 -F - <<'EOF'\nmine\nEOF",
+        docs,
+        "pr comment 5 -body -",
+        "YOUR TEXT\n",
+      ),
+      (
+        'gh pr comment 5 -b "$(cat n.md)"',
+        docs,
+        "pr comment 5 -body -",
+        "YOUR TEXT\n",
+      ),
+      (
+        f"gh api -X PATCH {comment} -F body=@note.md --jq .id",
+        docs,
+        f"issue edit-comment 12 -body {docs}/note.md",
+        "",
+      ),
+      (
+        "gh api repos/luizomf/newer/pulls -f title=x -f head=a -f base=b -f body=y",
+        docs,
+        "pr create -title x -body - -- --head a --base b",
+        "y\n",
+      ),
+    ):
+      with self.subTest(command=command):
+        top = self.newer if "api" in command else self.scanned
+        got, text = self.run_told(command, cwd)
+        want = ["-f", str(top / "justfile"), "gh-post", *args.split()]
+        self.assertEqual((got, text), (want, stdin))
+
+  def test_an_input_file_posts_its_text(self):
+    (self.plain / "c.json").write_text('{"title": "a title", "body": "a\\nbody"}')
+    command = "gh api repos/luizomf/newer/issues --input c.json"
+    args, stdin = self.run_told(command, self.plain)
+    self.assertEqual(args[3:], ["issue", "create", "-title", "a title", "-body", "-"])
+    self.assertEqual(stdin, "a\nbody\n")
+
+    piped = "gh api -X PATCH repos/luizomf/newer/issues/comments/12 --input -"
+    told = self.decide(f"cat c.json | {piped}", self.plain)
+    self.assertIn("\n\njq -r .body | just -f ", told)
+
+  def test_a_worktree_posts_from_itself_or_from_a_newer_main_checkout(self):
+    tree = self.checkout("tree", "gh-post *args:\n    scan\n")
+    (tree / ".git").rmdir()
+    (tree / ".git").write_text(f"gitdir: {self.newer}/.git/worktrees/tree\n")
+    told = self.decide("gh pr create -R luizomf/newer -t x -b y", tree)
+    self.assertIn(f"{tree}/justfile gh-post pr create", told)
+    comment = "repos/luizomf/newer/issues/comments/12"
+    told = self.decide(f"gh api -X PATCH {comment} -f body=x", tree)
+    self.assertIn(f"{self.newer}/justfile gh-post issue edit-comment 12", told)
+
+  def test_projects_dir_unset_or_empty_uses_the_default(self):
+    home = self.projects / "home"
+    scanned = home / "Desktop/tutoriais_e_cursos/scanned"
+    scanned.mkdir(parents=True)
+    (scanned / ".git").mkdir()
+    (scanned / "justfile").write_text("gh-post *args:\n    scan\n")
+    env = {"HOME": str(home), "PROJECTS_DIR": ""}
+    command = "cd $PROJECTS_DIR/scanned && gh issue comment 5 -b x"
+    self.assertIn("gh-post", decide(command, self.plain, env))
+
+  def test_what_counts_as_the_recipe(self):
+    for justfile, counts in (
+      ("gh-post:\n", True),
+      ("@gh-post *args:\n", True),
+      ("gh-post kind action='x': build\n", True),
+      ("gh-post-foo:\n", False),
+      ("gh-post := 'x'\n", False),
+      ("  gh-post:\n", False),
+    ):
+      with self.subTest(justfile=justfile):
+        (self.plain / "justfile").write_text(justfile)
+        told = self.decide("gh issue comment 5 -b x", self.plain)
+        self.assertEqual(bool(told), counts)
+
+  def test_a_fifo_justfile_does_not_hang_it(self):
+    (self.plain / "justfile").unlink()
+    os.mkfifo(self.plain / "justfile")
+    self.assertEqual(self.decide("gh issue comment 5 -b x", self.plain), "")
 
   def test_an_unknown_repo_leaves_the_other_rules_working(self):
     loop = (
@@ -854,6 +1036,15 @@ class ScannedPostTests(unittest.TestCase):
       ("gh issue view 5 --comments", self.scanned),
       ("gh pr checks 5", self.scanned),
       ("gh pr merge --help", self.scanned),
+      ("gh pr merge 5 -h", self.scanned),
+      # GitHub takes their text from commits, which the push scan read.
+      ("gh pr merge 5 --squash --delete-branch --match-head-commit abc", self.scanned),
+      ("gh pr merge 5 -sd", self.scanned),
+      ("gh pr merge 5 --admin --rebase", self.scanned),
+      ("gh pr create --fill --base main", self.scanned),
+      ("gh issue comment 5 --delete-last --yes", self.scanned),
+      ("gh pr create --dry-run -t x -b y", self.scanned),
+      ("gh issue create --web -t x", self.scanned),
       ("gh pr merge 5 --disable-auto", self.scanned),
       ("gh pr ready 5", self.scanned),
       ("gh pr review 5 --approve", self.scanned),
