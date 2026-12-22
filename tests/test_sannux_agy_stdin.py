@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -90,6 +91,15 @@ class SannuxAgyStdinTests(unittest.TestCase):
     self.assertEqual(args[args.index("--input-format") + 1], "stream-json")
     self.assertEqual(args[args.index("--output-format") + 1], "stream-json")
     self.assertNotIn(prompt, args)
+
+  def test_agy_stdin_command_replaces_the_default_launcher(self):
+    launcher = self.root / "other" / "launcher"
+    launcher.parent.mkdir()
+    (self.root / "scripts/sannux_ephemeral").rename(launcher)
+    with mock.patch.dict(os.environ, {"AGY_STDIN_COMMAND": str(launcher)}):
+      completed = self.run_wrapper("hi", stream(result(response="ok")))
+    self.assertEqual((completed.returncode, completed.stdout), (0, "ok"))
+    self.assertEqual(self.call()["args"][0], "agy")
 
   def test_keeps_a_caller_print_timeout(self):
     output = stream(result(response="ok"))

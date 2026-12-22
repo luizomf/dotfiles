@@ -7,6 +7,8 @@ if [[ -t 0 ]]; then
   exit 2
 fi
 
+# AGY_STDIN_COMMAND runs agy some other way: a program that takes sannux_ephemeral's
+# arguments (`agy ARGS...`), such as a launcher with its own sandbox.
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ "${1:-}" == "agy" ]]; then
@@ -49,7 +51,7 @@ print(json.dumps(message))
 ' >"$message_file" || exit 2
 
 set +e
-"$script_dir/sannux_ephemeral" agy ${agy_args[@]+"${agy_args[@]}"} \
+"${AGY_STDIN_COMMAND:-$script_dir/sannux_ephemeral}" agy ${agy_args[@]+"${agy_args[@]}"} \
   --input-format stream-json --output-format stream-json --print "" \
   <"$message_file" >"$output_file"
 status=$?
