@@ -2102,15 +2102,15 @@ def pipes_into_kill(commands: list[tuple[list[str], str]], n: int) -> bool:
 
 
 def sub_feeds(raw: list[str]) -> bool | frozenset[str]:
-  """What the `$(...)` in this command feeds: a kill or a `for` list (True),
-  the variables an assignment sets, or nothing."""
+  """What the `$(...)` in this command feeds: a kill (True), the variables an
+  assignment or a `for` loop sets, or nothing."""
   words = list(raw)
   while words and words[0] in P.KEYWORDS | {"(", "time"}:
     words = words[1:]
   if not words:
     return False
-  if words[0] in {"for", "select"}:
-    return True
+  if words[0] in {"for", "select"}:  # feeds a kill only if the loop variable does
+    return frozenset(words[1:2])
   assigns = words[1:] if words[0] in P.ASSIGNERS else words
   if assigns and all(P.ASSIGNMENT_RE.match(w) for w in assigns):
     return frozenset(w.split("=", 1)[0] for w in assigns)
@@ -2184,9 +2184,8 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
     is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
     following: list[str] = commands[n + 1][0] if n + 1 < len(commands) else []
     counted = sep == "|" and following[:1] == ["wc"]
-    note_pgrep(
-      words, shell, scan, pipes_into_kill(commands, n) or (feed and not counted)
-    )
+    fed = True if pipes_into_kill(commands, n) else (False if counted else feed)
+    note_pgrep(words, shell, scan, fed)
     if words and words[0] in {"for", "select"} and len(words) > 1:
       scan.loops.setdefault(words[1], set()).update(P.var_names(" ".join(words[2:])))
     if is_test:

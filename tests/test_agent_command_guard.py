@@ -921,6 +921,7 @@ class ProcessKillTests(unittest.TestCase):
       "for p in $(pgrep -f vite); do ps -o rss= -p $p; done",
       'pgrep -fl node | while read l; do echo "$l"; done',
       "kill -0 4321; for p in $(pgrep -f vite); do echo $p; done",
+      'kill 4321; for p in $(pgrep node); do ps -p "$p"; done',
       "tmux kill-window -t lane:2",
       "tmux -L test-sock kill-server",
       "tmux -S /tmp/tmux-test/sock kill-server",
