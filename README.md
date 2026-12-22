@@ -10,13 +10,14 @@ See [`docs/`](docs/) for technical and maintenance documentation.
 I have tested clean installations on:
 
 - Ubuntu 24.04 and 26.04 on ARM;
+- Fedora 44 (Cloud image) on ARM64;
 - macOS Sequoia and macOS 26 on Apple Silicon;
 - Omarchy on ARM64.
 
-I also use them daily on Fedora Asahi Remix 44 (ARM64). Traditional Fedora,
-plain Arch, Debian, Alpine (native `apk` path), and LFS (native-first Homebrew
-path; see its [base requirements](docs/installation.md#lfs)) are accepted but
-not clean-install tested. Atomic or OSTree variants and other distributions are
+I also use them daily on Fedora Asahi Remix 44 (ARM64). Plain Arch, Debian,
+Alpine (native `apk` path), and LFS (native-first Homebrew path; see its
+[base requirements](docs/installation.md#lfs)) are accepted but not
+clean-install tested. Atomic or OSTree variants and other distributions are
 rejected by the installer.
 
 Package selections live in [`config/packages.list`](config/packages.list),
