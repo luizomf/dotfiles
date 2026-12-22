@@ -7,7 +7,8 @@
   filemode = true
   bare = false
   logallrefupdates = true
-  ignorecase = true
+  # No ignorecase here: git sets it per repo on macOS. Set globally, on Linux
+  # `git add -A` after `mv Foo foo` drops Foo and never adds foo.
   precomposeunicode = true
 [pull]
   rebase=true
