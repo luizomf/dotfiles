@@ -1143,6 +1143,7 @@ class UnpushedMergeTests(unittest.TestCase):
       f"{merge} -R luizomf/tool",
       f"git push && {merge}",
       "for n in 5 6; do gh pr merge $n -sd; done",
+      "X=--web; gh pr merge $X -sd",
     ):
       with self.subTest(command=command):
         self.assertEqual(self.decide(command), "")
