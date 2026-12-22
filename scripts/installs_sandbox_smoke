@@ -105,7 +105,8 @@ source "$script_dir/lib/sannux-build-proxy.sh"
 trap 'sannux_build_proxy_down; rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-SANNUX_BUILD_PROXY=1 sannux_build_proxy_up "$work" || exit 69
+# A throwaway builder: the probe must run cold, and leave nothing behind.
+SANNUX_BUILD_PROXY=1 SANNUX_BUILD_CACHE=0 sannux_build_proxy_up "$work" || exit 69
 cat >"$work/Dockerfile" <<EOF
 FROM $sannux_build_proxy_image
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null

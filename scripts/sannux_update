@@ -15,11 +15,18 @@
 # so re-running after a bad build never overwrites the good image. Going back:
 #   docker tag sannux/<t>:rollback sannux/<t>:latest
 #
+# Builds start cold but share steps within the update: where builds go
+# through the Linux build sandbox, its kept BuildKit cache is emptied before
+# the first build and after the last (lib/sannux-build-proxy.sh), and each
+# template is built with `sannux build`, so a step two templates share (the
+# apt and Node layers) runs once and its layers are written once. Where the
+# cache can't be emptied (unconfined builds on macOS, or a failed reset) it
+# uses `sannux rebuild` (--no-cache --pull) instead.
+#
 # After a passing run, dangling images (the previous `:rollback`, untagged)
-# and all build cache are pruned, so daily rebuilds can't fill the disk; tagged
-# images stay, and the next rebuild just starts cold. More than 1 GB of build
-# cache left after the prune counts as a prune error. A prune error is printed,
-# never an alert.
+# and Docker's default build cache are pruned, so daily rebuilds can't fill the
+# disk; tagged images stay. More than 1 GB of build cache left after the prune
+# counts as a prune error. A prune error is printed, never an alert.
 #
 # Any failure posts one high alert to the local inbox with the rollback command
 # and the log path; nothing is rolled back automatically. Success stays quiet.
@@ -49,6 +56,8 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 source "${OM_PATHS_FILE:-$script_dir/../config/paths.sh}"
 export PATH="$script_dir:$PATH"
 : "${PROJECTS_DIR:?Set PROJECTS_DIR before running sannux_update}"
+# shellcheck source=scripts/lib/sannux-build-proxy.sh
+source "$script_dir/lib/sannux-build-proxy.sh"
 
 usage() { sed -n '4,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
 
@@ -264,11 +273,23 @@ Log: \`less $log\`"
 fi
 
 if [[ "$checks_only" == false ]]; then
+  recipe=rebuild
+  if ! sannux_build_proxy_unconfined; then
+    if sannux_build_proxy_reset; then
+      recipe=build
+      echo "Build sandbox cache emptied: cold builds that share steps (sannux build)."
+    else
+      echo "The build sandbox cache could not be emptied; building with sannux rebuild (no cache)."
+    fi
+  fi
   for t in "${templates[@]}"; do
     step "Pin rollback / $t" pin_rollback "$t" || continue
     step "Setup / $t" sannux setup "$t" || continue
-    step "Rebuild / $t" sannux rebuild "$t"
+    step "Rebuild / $t" sannux "$recipe" "$t"
   done
+  # Frees the disk; the next update starts from an empty cache anyway.
+  [[ "$recipe" == rebuild ]] || sannux_build_proxy_reset ||
+    echo "The build sandbox cache could not be emptied after the builds; the next update retries."
   sleep 10 # as the manual loop did, before testing fresh images
 fi
 

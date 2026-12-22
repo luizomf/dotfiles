@@ -16,6 +16,7 @@ from typing import Any
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SANNUX_UPDATE = REPOSITORY / "scripts" / "sannux_update"
+BUILD_LIBRARY = REPOSITORY / "scripts" / "lib" / "sannux-build-proxy.sh"
 
 JOB_JSON = json.dumps(
   {"job": {"job": {"state": "failed"}, "attempts": [{"outcome": {"exitCode": 1}}]}}
@@ -67,6 +68,8 @@ class SannuxUpdateTests(unittest.TestCase):
     (root / "config").mkdir()
     self.scripts.mkdir()
     shutil.copy(SANNUX_UPDATE, self.scripts / "sannux_update")
+    (self.scripts / "lib").mkdir()
+    shutil.copy(BUILD_LIBRARY, self.scripts / "lib" / "sannux-build-proxy.sh")
     (root / "config" / "paths.sh").write_text(f"export PROJECTS_DIR={self.projects}\n")
     self.smoke_ran = root / "smoke-ran"
     self.report = root / "smoke-report.md"
@@ -208,6 +211,64 @@ class SannuxUpdateTests(unittest.TestCase):
     self.assertFalse((self.scripts / "docker.used").exists())
     pinned = self.root / "state" / "sannux-update" / "pinned"
     self.assertEqual(list(pinned.iterdir()), [])
+
+  def run_builds(self, system: str, *, volume_left: bool = False) -> tuple[str, str]:
+    """A full update of agy, passing; returns the sannux calls and the output."""
+    calls = self.root / "calls.log"
+    self.stub("uname", f"echo {system}")
+    self.stub("flock", "exit 0")
+    self.stub("sannux", f'echo "sannux $*" >> {calls}')
+    self.stub(
+      "docker",
+      textwrap.dedent(f"""\
+        echo "docker $*" >> {calls}
+        case "$*" in
+          "volume inspect"*) exit {0 if volume_left else 1} ;;
+          *:rollback) echo sha-old ;;
+          *:latest) echo sha-new ;;
+        esac"""),
+    )
+    result = subprocess.run(  # noqa: S603
+      ["/usr/bin/env", "bash", str(self.scripts / "sannux_update"), "agy"],
+      env={
+        **os.environ,
+        "PATH": f"{self.scripts}:{os.environ['PATH']}",
+        "HOME": str(self.home),
+        "OM_PATHS_FILE": str(self.root / "config" / "paths.sh"),
+        "SANNUX_UPDATE_INBOX": "none",
+        "XDG_STATE_HOME": str(self.root / "state"),
+        "SANNUX_BUILD_LOCK_DIR": str(self.root),
+        "TMPDIR": str(self.root),
+      },
+      capture_output=True,
+      text=True,
+      timeout=60,
+      check=False,
+    )
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    return calls.read_text(), result.stdout
+
+  def test_sandboxed_builds_share_steps_from_an_emptied_cache(self) -> None:
+    calls, _ = self.run_builds("Linux")
+    lines = calls.splitlines()
+    volume = (
+      "docker volume rm --force buildx_buildkit_sannux-buildkit-sannux-build0_state"
+    )
+    build = lines.index("sannux build agy")
+    # Emptied before the first build and after the last.
+    self.assertIn(volume, lines[:build])
+    self.assertIn(volume, lines[build:])
+    self.assertNotIn("sannux rebuild agy", lines)
+
+  def test_no_cache_builds_where_the_cache_cant_be_emptied(self) -> None:
+    for system, volume_left in (("Darwin", False), ("Linux", True)):
+      with self.subTest(system=system, volume_left=volume_left):
+        calls, out = self.run_builds(system, volume_left=volume_left)
+        self.assertIn("sannux rebuild agy", calls.splitlines())
+        self.assertNotIn("sannux build agy", calls.splitlines())
+        if volume_left:
+          self.assertIn("could not be emptied", out)
+        (self.root / "calls.log").unlink()
 
 
 if __name__ == "__main__":
