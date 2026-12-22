@@ -21,7 +21,9 @@ resolve_agent_home() (
   # shellcheck disable=SC1091
   source .env
 
-  local agent_home="${AGENT_HOME_PATH:-${HOME}/sannux-data/agent-homes/${template}}"
+  # SANNUX_AGENT_HOME (caller's environment) beats the template's .env: runs that
+  # read untrusted text start from a home without the user's login or history.
+  local agent_home="${SANNUX_AGENT_HOME:-${AGENT_HOME_PATH:-${HOME}/sannux-data/agent-homes/${template}}}"
   agent_home="${agent_home/#\~/$HOME}"
   printf '%s\n' "$agent_home"
 )

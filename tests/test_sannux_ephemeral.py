@@ -88,26 +88,32 @@ class SannuxEphemeralTests(unittest.TestCase):
       "HOME_LISTING": str(self.root / "home-listing.json"),
       "CLAUDE_SNAPSHOT": str(self.root / "claude-snapshot.json"),
       "PATH": f"{self.fake_bin}{os.pathsep}{os.environ['PATH']}",
+      # The secret-proxy sandbox has its own tests (test_sannux_proxy).
+      "SANNUX_PROXY": "0",
     }
 
-  def run_script(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+  def run_script(
+    self, *arguments: str, **variables: str
+  ) -> subprocess.CompletedProcess[str]:
     # Safe: fixed repository script, test-supplied literals, and fake Docker PATH.
     return subprocess.run(  # noqa: S603
       [str(SANNUX_EPHEMERAL), *arguments],
       stdin=subprocess.DEVNULL,
       text=True,
       capture_output=True,
-      env=self.environment(),
+      env={**self.environment(), **variables},
       check=False,
     )
 
   def docker_invocations(self) -> list[list[str]]:
     if not self.docker_log.exists():
       return []
-    return [
+    invocations = [
       json.loads(line)
       for line in self.docker_log.read_text(encoding="utf-8").splitlines()
     ]
+    # On Linux the launcher first asks whether the image exists.
+    return [call for call in invocations if call[:2] != ["image", "inspect"]]
 
   def test_pi_home_uses_a_private_namespace_and_cleans_only_its_run(self) -> None:
     ephemeral_root = Path(f"{self.pi_home}.ephemeral-runs")
@@ -182,6 +188,30 @@ class SannuxEphemeralTests(unittest.TestCase):
         )
         self.assertEqual(run_home.parent, Path(f"{home}.ephemeral-runs"))
         self.assertFalse(run_home.exists())
+
+  def test_sannux_agent_home_replaces_the_templates_home(self) -> None:
+    usual, clean = (self.root / "agent-homes" / name for name in ("agy", "agy-clean"))
+    template_dir = self.sannux / "templates" / "agy"
+    template_dir.mkdir()
+    (template_dir / ".env").write_text(f"AGENT_HOME_PATH={usual}\n", encoding="utf-8")
+    for home, name in ((usual, "login"), (clean, "settings.json")):
+      home.mkdir()
+      (home / name).write_text("{}", encoding="utf-8")
+
+    result = self.run_script("agy", "-p", "hello", SANNUX_AGENT_HOME=str(clean))
+
+    self.assertEqual(result.returncode, 0, result.stderr)
+    listing = json.loads((self.root / "home-listing.json").read_text(encoding="utf-8"))
+    self.assertIn("settings.json", listing)
+    self.assertNotIn("login", listing)
+
+  def test_a_missing_sannux_agent_home_starts_no_container(self) -> None:
+    result = self.run_script(
+      "pi", "-p", "hello", SANNUX_AGENT_HOME=str(self.root / "missing")
+    )
+
+    self.assertNotEqual(result.returncode, 0)
+    self.assertEqual(self.docker_invocations(), [])
 
   def test_claude_code_run_gets_the_current_delete_guard_hook(self) -> None:
     # The host hook path (~/dotfiles) doesn't exist in the container, so each
