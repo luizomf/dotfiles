@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,9 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 GUARD = REPOSITORY / "scripts/agent_command_guard"
 # It loads its shell parser from scripts/agent_delete_guard, so a change there
 # runs these tests too.
+NAMES = (
+  "grep -oE '^(export )?[A-Za-z_][A-Za-z0-9_]*='"  # the names-only filter it teaches
+)
 
 
 def decide(
@@ -185,10 +189,17 @@ class SecretTests(unittest.TestCase):
 
   def test_lets_through_what_shows_no_value(self):
     for command in (
-      "env | cut -d= -f1",
-      "env | cut -d= -f1 | sort",
-      "env | cut -d= -f1 | grep -i proxy",
-      "printenv | cut -d= -f1",
+      "awk 'BEGIN{for (k in ENVIRON) print k}'",
+      "ssh host \"awk 'BEGIN{for (k in ENVIRON) print k}'\"",
+      f"env | {NAMES}",
+      "env | grep -oE '^[A-Za-z_][A-Za-z0-9_]*='",
+      "env | grep -oE '^\\w+='",
+      "env | grep -oE '^[_0-9][A-Z]*='",
+      f"env | {NAMES} | sort | grep -i proxy",
+      f"{NAMES} .env",
+      f"cat .env | {NAMES}",
+      f"tmux show-environment | {NAMES}",
+      f"docker inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}' web | {NAMES}",
       "env -u FAKE_NAME some-command --flag",
       "env FAKE_VAR=1 some-command",
       "env -i PATH=/usr/bin true",
@@ -224,29 +235,24 @@ class SecretTests(unittest.TestCase):
       "systemd-creds --user decrypt --name=fake_NAME fake.cred - | wc -c",
       "systemd-creds --user decrypt fake.cred /run/user/1000/fake.out",
       "systemd-creds --user encrypt --name=fake - fake.cred",
-      "tmux show-environment | cut -d= -f1",
       "tmux show-environment -g TERM",
       "docker inspect -f '{{.State.Status}}' web",
       "docker volume inspect -f '{{.Name}} {{.Options.device}}' data",
       "docker volume ls",
       "docker inspect --format '{{json .State}}' web",
-      "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f1",
       "docker compose config --services",
       "docker compose config -q",
       "docker exec web ls /app",
       "docker ps",
       "ssh host uptime",
-      "ssh host 'env | cut -d= -f1'",
       "cat .env.example",
       "cat .env.sample .env.template",
       "cat example.env",
-      "cut -d= -f1 .env",
       "grep -c . .env",
       "grep -l FAKE_TOKEN .env",
       "wc -l .env",
       "jq keys ~/.codex/auth.json",
       "jq 'paths | map(tostring) | join(\".\")' auth.json",
-      "cat .env | cut -d= -f1",
       "set -a; . ./.env; set +a; some-command",
       "cat inventory/hosts.yml",
       "cat ~/.ssh/id_ed25519.pub",
@@ -257,20 +263,11 @@ class SecretTests(unittest.TestCase):
       "env | grep '^HOME='",
       "grep -o '^[A-Z_]*=' .env",
       "grep -oE '^[A-Z_]+=' .env",
-      "grep -Eo '^[^#=]*=' host.env",
-      "cut -d= -f1 .env",
-      "sed 's/=.*//' .env",
-      "awk -F= '{print $1}' .env",
-      "env | sed 's/=.*//'",
-      "env | awk -F= '{print $1}'",
       "sed -i.bak 's/^PORT=.*/PORT=8080/' .env",
-      "sed 's/=.*/=<redacted>/' .env",
-      "head -5 .env | sed 's/=.*/=…/'",
       "{ printf 'PASS='; security find-generic-password -s x -w; } | ssh h 'cat >f'",
       '{ echo head; echo "$(security find-generic-password -s x -w)"; } > out.csv',
       'v=$(security find-generic-password -s x -w); echo "t=$(date +%T)"',
       "(printenv FAKE_TOKEN; echo) | wc -c",
-      "sed -n 's/=.*//p' .env",
       '{ cat .env; echo "(x)"; } >/dev/null',
       "grep '^export PORT=' x.env",
       "if true; then cat .env; fi > /dev/null",
@@ -296,12 +293,71 @@ class SecretTests(unittest.TestCase):
       with self.subTest(command=command):
         self.assertEqual(decide(command), "", command)
 
+  def test_name_filters_that_print_a_multi_line_value_block(self):
+    # They print whole any line without `=`: the rest of a PEM key (dotfiles#44).
+    for command in (
+      "env | cut -d= -f1",
+      "env | cut -d= -f1 | sort",
+      "env | cut -d= -f1 | grep -i proxy",
+      "printenv | cut -d= -f1",
+      "tmux show-environment | cut -d= -f1",
+      "ssh host 'env | cut -d= -f1'",
+      "cut -d= -f1 .env",
+      "cat .env | cut -d= -f1",
+      "sed 's/=.*//' .env",
+      "awk -F= '{print $1}' .env",
+      "env | sed 's/=.*//'",
+      "env | awk -F= '{print $1}'",
+      "sed 's/=.*/=<redacted>/' .env",
+      "head -5 .env | sed 's/=.*/=…/'",
+      "sed -n 's/=.*//p' .env",
+      "grep -Eo '^[^#=]*=' host.env",
+      "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f1",
+      "grep -oE '^[^=]+' .env",
+      "grep -oE '^[A-Za-z0-9_+/]+' .env",
+      "env | grep -oE '^[A-Za-z_]+'",
+      "env | grep -oE '^[0-Z]*='",
+      "env | grep -oE '^ABC[a-][0-Z]*'",
+    ):
+      with self.subTest(command=command):
+        self.assertTrue(decide(command).startswith("Blocked"), command)
+
+  def test_the_hinted_ways_to_list_names_show_no_value(self):
+    # Run what the messages say, on a value with several lines.
+    pem = "-----BEGIN KEY-----\nZmFrZQ+/abcDEF\nc2VjcmV0\n-----END KEY-----"
+    env = {"PATH": os.environ["PATH"], "FAKE_KEY": pem, "FAKE_PORT": "80"}
+    reason = decide("env")
+    from_env = re.search(r"Names only: `(.+?)`", reason)
+    from_file = re.search(r"Its names: `(.+?) FILE`", decide("cat .env"))
+    if from_env is None or from_file is None:
+      self.fail(reason)
+    with tempfile.TemporaryDirectory() as tmp:
+      path = Path(tmp) / "fake.env"
+      path.write_text(f'export FAKE_PORT=80\nFAKE_KEY="{pem}"\n', encoding="utf-8")
+      for command in (from_env[1], f"{from_file[1]} {path}"):
+        with self.subTest(command=command):
+          self.assertEqual(decide(command), "")
+          # Safe: the guard's own hint, run on this test's dummy values.
+          out = subprocess.run(  # noqa: S603
+            ["/bin/bash", "-c", command],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+          ).stdout
+          names = {
+            line.removeprefix("export ").rstrip("=") for line in out.splitlines()
+          }
+          self.assertLessEqual({"FAKE_KEY", "FAKE_PORT"}, names)
+          self.assertFalse([n for n in names if not re.fullmatch(r"\w+", n)])
+          self.assertNotIn("c2VjcmV0", out)
+
   def test_messages_teach_the_safe_alternative(self):
     reason = decide("printenv FAKE_API_KEY")
-    self.assertIn("env | cut -d= -f1", reason)
+    self.assertIn("for (k in ENVIRON) print k", reason)
     self.assertIn("secret-proxy check NAME", reason)
     self.assertIn("cred run NAME -- COMMAND", reason)
-    self.assertIn("cut -d= -f1 FILE", decide("cat .env"))
+    self.assertIn(f"{NAMES} FILE", decide("cat .env"))
     self.assertIn("$(security", decide("security find-generic-password -s x -w"))
 
   def test_read_tool_on_credential_files(self):
@@ -474,7 +530,7 @@ class EnvFileContentTests(unittest.TestCase):
     self.write("app.env", "APP_PORT=8080\nFAKE_API_KEY=x\n")
     reason = decide("cat app.env", self.dir)
     self.assertIn("line 2 looks secret", reason)
-    self.assertIn("cut -d= -f1 FILE", reason)
+    self.assertIn(f"{NAMES} FILE", reason)
     self.assertNotIn("\n", reason)
     self.assertIn("line 2", decide(file_path=str(self.dir / "app.env")))
 

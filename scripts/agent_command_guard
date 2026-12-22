@@ -12,7 +12,9 @@ to run instead:
   show-environment`, `docker inspect`, `gh auth token`, reading `auth.json`, or
   an env file whose settings look secret or can't be checked). Output that
   never reaches the screen
-  passes: `X=$(security ... -w)`, `> file`, `| cut -d= -f1`, `| wc`.
+  passes: `X=$(security ... -w)`, `> file`, `| grep -oE '^[A-Za-z_]+='`,
+  `| wc`. `cut -d= -f1` and its sed and awk forms don't: they print whole every
+  line without `=`, such as those of a multi-line PEM key.
 - shared checkouts (SHARED_CHECKOUTS): `git add -A`/`.`, `git commit -a`, a
   `git commit` without `-- <files>`, and `git stash`/`reset --hard`/`clean`/
   `restore .`/`pull|rebase|merge --autostash`, which sweep in, throw away or
@@ -182,15 +184,20 @@ GH_API_VALUE_OPTIONS = (
 # The checkout's CLAUDE.md is the one place that says how (a script there
 # commits and pushes without stashing or rebasing over other agents' edits).
 GIT_RULE = './commit "<msg>" <files>'
+# Prints only what looks like `NAME=`. `cut -d= -f1` prints whole any line
+# without `=`: the rest of a multi-line value. Best effort all the same: a
+# value's line that itself looks like `NAME=` shows that much.
+NAMES_FILTER = "grep -oE '^(export )?[A-Za-z_][A-Za-z0-9_]*='"
 SAFE_WAYS = (
-  " Names only: `env | cut -d= -f1`; one plain variable: `printenv NAME`."
+  " Names only: `awk 'BEGIN{for (k in ENVIRON) print k}'`; one plain variable:"
+  " `printenv NAME`."
   ' Is it set: `[ -n "$NAME" ] && echo set`.'
   " Does the key work: `secret-proxy check NAME`. To use it, put `$NAME` in the"
   " command that needs it, or `cred run NAME -- COMMAND`."
 )
 FILE_WAYS = {
   "env": (
-    " Its names: `cut -d= -f1 FILE`; one plain setting: `grep '^NAME=' FILE`;"
+    f" Its names: `{NAMES_FILTER} FILE`; one plain setting: `grep '^NAME=' FILE`;"
     " change one: `sed -i.bak 's/^NAME=.*/NAME=VALUE/' FILE`. To use the"
     " values, load them in the command that needs them (`set -a; . ./FILE;"
     " set +a; COMMAND`) or `cred run NAME -- COMMAND`. Templates such as"
@@ -344,18 +351,22 @@ def grep_patterns(args: list[str]) -> tuple[set[str], list[str] | None, list[str
 
 
 def names_only(pattern: str) -> bool:
-  """A `grep -o` pattern that matches a name at line start and stops at `=`."""
-  body = pattern.removesuffix("=")
-  if not body.startswith("^") or re.search(r"\.|\||\\[SWDsd]", body):
+  """A `grep -o` pattern that prints a name at line start and nothing else.
+
+  Only name characters, and either the `=` after them or a literal prefix
+  (`^IMMICH[A-Z_]*`): a line inside a multi-line value has neither, as a rule.
+  """
+  match = re.fullmatch(
+    r"\^(?:\(export \)\?)?(\w*)((?:(?:\[[\w-]+\]|\\w)[*+]?|\w)*)(=?)", pattern
+  )
+  if match is None:
     return False
-  if "=" in re.sub(r"\[[^\]]*\]", "", body) or "[:" in body:
-    return False
-  for negated, chars in re.findall(r"\[(\^?)([^\]]*)\]", body):
-    ranges = re.findall(r"(.)-(.)", chars)
-    spans = "=" in chars or any(a <= "=" <= b for a, b in ranges)
-    if spans != bool(negated):  # a class must exclude `=`
+  prefix, _, equals = match.groups()
+  for chars in re.findall(r"\[([^\]]*)\]", pattern):
+    # `[0-Z]` takes the `=` too and goes on into the value.
+    if any(a <= "=" <= b for a, b in re.findall(r"(.)-(.)", chars)):
       return False
-  return True
+  return bool(equals) or len(prefix) >= 3  # noqa: PLR2004
 
 
 def matches_anything(pattern: str) -> bool:
@@ -405,37 +416,6 @@ def grep_hides(args: list[str]) -> bool:  # noqa: C901, PLR0911
   return True
 
 
-def option_values(args: list[str], option: str) -> list[str]:
-  """Values of `-d X` or `-dX`."""
-  out: list[str] = []
-  for n, word in enumerate(args):
-    if word == option and n + 1 < len(args):
-      out.append(args[n + 1])
-    elif word.startswith(option) and word != option:
-      out.append(word[len(option) :])
-  return out
-
-
-def keeps_names(name: str, args: list[str]) -> bool:
-  """cut, sed or awk that keep only what comes before `=`."""
-  flags, values, positional = split_args(name, args)
-  if name == "cut":
-    delimiter, fields = option_values(args, "-d"), option_values(args, "-f")
-    bad = {"-c", "-b", "c", "b", "--complement", "--output-delimiter"}
-    return delimiter == ["="] and fields == ["1"] and not flags & bad
-  if name == "sed":
-    scripts = values if flags & {"-e", "--expression"} else positional[:1]
-    return bool(scripts) and all(
-      re.fullmatch(r"\s*s(.)=\.\*\$?\1(?:(?!\1)[^\\&;])*\1g?p?\s*", s) for s in scripts
-    )
-  if name in {"awk", "gawk"}:
-    program = positional[0] if positional else ""
-    printing = re.fullmatch(r"\s*\{\s*print\s+\$1\s*;?\s*\}\s*", program)
-    assigns = any(re.match(r"\w+=", w) for w in positional[1:])
-    return values == ["="] and bool(printing) and not assigns
-  return False
-
-
 def hides(words: list[str]) -> bool:
   """True when output piped into this command no longer shows a secret."""
   if not words:
@@ -446,8 +426,6 @@ def hides(words: list[str]) -> bool:
     return True
   if name in GREP_COMMANDS:
     return grep_hides(args)
-  if name in {"cut", "sed", "awk", "gawk"}:
-    return keeps_names(name, args)
   if name == "jq":
     _, _, positional = split_args("jq", args)
     return bool(positional) and safe_jq(positional[0])
@@ -706,7 +684,7 @@ def credential_file(  # noqa: PLR0911
   return None
 
 
-def file_leak(  # noqa: C901, PLR0912
+def file_leak(  # noqa: C901
   name: str, args: list[str], io: Streams, cwd: Path | None, *, checkable: bool
 ) -> Leak | None:
   if name in GREP_COMMANDS:
@@ -732,12 +710,6 @@ def file_leak(  # noqa: C901, PLR0912
   for word in files:
     kind = credential_file(word, cwd, checkable=checkable)
     if kind is None:
-      continue
-    if (
-      kind == "env"
-      and name in {"cut", "sed", "awk", "gawk"}
-      and keeps_names(name, args)
-    ):
       continue
     if kind == "env":
       what = f"an env file {env_message(word, cwd if checkable else None)}"
@@ -953,7 +925,7 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
     if not names or secret_names(names):
       return Leak(
         "Blocked: `tmux show-environment` prints values, API keys included."
-        " Names only: `tmux show-environment | cut -d= -f1`; one plain"
+        f" Names only: `tmux show-environment | {NAMES_FILTER}`; one plain"
         " variable: `tmux show-environment NAME`."
       )
   elif name == "gh" and args[:1] == ["auth"]:
@@ -1037,7 +1009,7 @@ def inspect_leak(name: str, args: list[str]) -> Leak | None:
       " (Config.Env), secrets included. Ask for the field you need:"
       f" `{name} inspect -f '{{{{.State.Status}}}}' NAME`; env names only:"
       f" `{name} inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}'"
-      " NAME | cut -d= -f1`."
+      f" NAME | {NAMES_FILTER}`."
     )
   return None
 
