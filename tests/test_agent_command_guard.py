@@ -1091,6 +1091,70 @@ class ScannedPostTests(unittest.TestCase):
         self.assertEqual(self.decide(command, cwd), "")
 
 
+class UnpushedMergeTests(unittest.TestCase):
+  """`gh pr merge --delete-branch` also deletes the local branch."""
+
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.root = Path(tmp.name)
+    self.repo = self.root / "repo"
+    self.git("init", "-q", "--bare", str(self.root / "remote"), cwd=self.root)
+    self.git("init", "-q", str(self.repo), cwd=self.root)
+    self.git("remote", "add", "origin", str(self.root / "remote"))
+    self.git("checkout", "-qb", "feat")
+    self.commit()
+    self.git("push", "-q", "origin", "feat")
+    self.gh('echo "feat https://github.com/luizomf/tool/pull/5"')
+
+  def git(self, *args: str, cwd: Path | None = None) -> None:
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(  # noqa: S603
+      ["git", *who, "-c", "commit.gpgsign=false", *args],  # noqa: S607
+      cwd=cwd or self.repo,
+      check=True,
+      capture_output=True,
+    )
+
+  def commit(self) -> None:
+    self.git("commit", "-q", "--allow-empty", "--no-verify", "-m", "x")
+
+  def gh(self, script: str) -> None:
+    (self.root / "bin").mkdir(exist_ok=True)
+    (self.root / "bin/gh").write_text(f"#!/bin/sh\n{script}\n")
+    (self.root / "bin/gh").chmod(0o755)
+
+  def decide(self, command: str) -> str:
+    path = f"{self.root}/bin:{os.environ['PATH']}"
+    return decide(command, self.repo, {"PATH": path})
+
+  def test_blocks_only_when_commits_would_be_lost(self):
+    merge = "gh pr merge 5 --squash --delete-branch"
+    self.assertEqual(self.decide(merge), "")
+    self.commit()
+    for command in (merge, "gh pr merge -sd", "n=5; gh pr merge $n -sd"):
+      with self.subTest(command=command):
+        told = self.decide(command)
+        self.assertIn("1 commit(s) that are on no remote", told)
+        self.assertIn(f"git -C {self.repo} push origin feat\n", told)
+        self.assertIn("`-R luizomf/tool`", told)
+    for command in (
+      "gh pr merge 5 --squash",
+      f"{merge} -R luizomf/tool",
+      f"git push && {merge}",
+      "for n in 5 6; do gh pr merge $n -sd; done",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.decide(command), "")
+
+  def test_lets_it_through_when_it_cannot_tell(self):
+    self.commit()
+    for script in ("exit 1", "echo 'elsewhere https://github.com/o/r/pull/5'", "true"):
+      with self.subTest(script=script):
+        self.gh(script)
+        self.assertEqual(self.decide("gh pr merge 5 -sd"), "")
+
+
 class ProcessKillTests(unittest.TestCase):
   # The case that took a Mac's GUI apps and tmux server down: the runner was
   # gone, so the substitution fell back to 1 and -P 1 matched launchd's children.

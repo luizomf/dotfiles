@@ -22,7 +22,8 @@ to run instead:
 - GitHub: `gh` issue/PR/api writes aimed outside the allowed owners (a fork's
   `gh` defaults to its upstream), and issue and PR text for a repo whose
   justfile has a `gh-post` recipe: that recipe scans it for private names
-  first. The refusal prints the recipe's command.
+  first. The refusal prints the recipe's command. Also a merge that would
+  delete a local branch whose commits are on no remote.
 - processes: kills that reach past what the agent started: `kill` of pid 1 or
   -1, or of a `$pid`/`$(...)` that could come out empty or as 1 (`${pid:?}`
   passes, unless the value came from an `|| echo 1` fallback or a parent
@@ -1869,6 +1870,41 @@ def gh_post_rule(raw: list[str], inner: list[str], shell: Any) -> str | None:  #
   )
 
 
+def output_of(argv: list[str], cwd: Path) -> str:
+  """What a read-only command prints; "" when it fails."""
+  try:
+    result = subprocess.run(  # noqa: S603 - our own argv, no shell
+      argv, cwd=cwd, capture_output=True, text=True, timeout=3, check=False
+    )
+  except (OSError, subprocess.SubprocessError):
+    return ""
+  return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def unpushed_merge_rule(words: list[str], shell: Any, command: str) -> str | None:  # noqa: ANN401
+  """`gh pr merge --delete-branch` without -R deletes the local branch too."""
+  post = gh_post_of(words)
+  if post is None or post.action != "merge" or post.repo or shell.cwd is None:
+    return None
+  target = shell.expand(post.target)
+  unknown = P.GUARDED in target or bool(post.target) != bool(target)
+  if "--delete-branch" not in post.names() or unknown or "push" in command:
+    return None
+  view = ["gh", "pr", "view", *([target] if target else []), "--json"]
+  view += ["headRefName,url", "-q", '.headRefName + " " + .url']
+  branch, _, url = output_of(view, shell.cwd).partition(" ")
+  only_here = ["git", "log", "--oneline", f"refs/heads/{branch}", "--not", "--remotes"]
+  if not branch or not (commits := output_of(only_here, shell.cwd)):
+    return None
+  repo = "/".join(url.split("/")[3:5])
+  return (
+    f"Blocked: this also deletes the local branch {branch}, with"
+    f" {len(commits.splitlines())} commit(s) that are on no remote. Push them first:"
+    f"\n\ngit -C {shlex.quote(str(shell.cwd))} push origin {shlex.quote(branch)}\n"
+    f"\nOr add `-R {repo}` to the merge: gh then deletes only GitHub's copy."
+  )
+
+
 # --- processes ------------------------------------------------------------------
 
 KILL_WAY = (
@@ -2630,6 +2666,7 @@ def judge_rules(command: str, cwd: Path | None) -> str | None:  # noqa: C901
     elif name == "gh":
       reason = gh_rule(words, streams(inner).args, shell.cwd)
       reason = reason or gh_post_rule(words, inner, shell)
+      reason = reason or unpushed_merge_rule(streams(inner).args, shell, command)
     elif name in P.SHELLS:
       script = P.shell_script(inner, ctx)
       reason = judge_rules(script, shell.cwd) if script else None
