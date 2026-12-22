@@ -2,6 +2,15 @@
 
 set -euo pipefail
 
+# On a host whose bq runs on omq, omqueue_shim answers from omq instead.
+# OMQUEUE_ENGINE=omqueue skips it and always reaches OMQueue itself.
+readonly bq_config="${HOME:-}/.config/bq/config.json"
+readonly omq_engine='"engine"[[:space:]]*:[[:space:]]*"omq"'
+if [[ "${OMQUEUE_ENGINE:-}" != omqueue && -r "$bq_config" &&
+  "$(<"$bq_config")" =~ $omq_engine ]]; then
+  exec "$(dirname -- "${BASH_SOURCE[0]}")/omqueue_shim" "$@"
+fi
+
 readonly repo="${OMQUEUE_REPO:-${HOME}/Desktop/tutoriais_e_cursos/omqueue}"
 readonly entrypoint="${repo}/dist/src/bin.js"
 

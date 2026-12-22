@@ -257,6 +257,10 @@ Use `omqueue schedule disable <id>` to pause and `omqueue schedule enable <id>`
 to resume. Changes affect future occurrences, not already-created Jobs. Keep
 exported Schedule documents local: they include host-specific command paths.
 
+Where `bq` runs on omq (`"engine": "omq"` in `~/.config/bq/config.json`),
+Schedules are not edited, paused or resumed: add one with the new cron through
+`bq`, then remove the old one with `omq unschedule <id>`.
+
 ## Sockets and state directories
 
 `--socket PATH` explicitly selects a server. Without it, commands use `$TMUX`

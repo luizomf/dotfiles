@@ -1,0 +1,526 @@
+{
+  "about": "The shapes of the real OMQueue CLI's answers, one per command. Every name, path, id, digest, time and output in them is invented.",
+  "job list --json": {
+    "ok": true,
+    "operation": "job list",
+    "jobs": [
+      {
+        "jobId": "11111111-1111-4111-8111-111111111111",
+        "state": "succeeded",
+        "createdAt": "2026-06-22T12:00:00.100Z",
+        "queuedAt": "2026-06-22T12:00:00.100Z",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "definitionRevision": 2,
+        "label": "tick",
+        "concurrencyKey": "tick",
+        "origin": {
+          "kind": "schedule"
+        },
+        "latestAttempt": {
+          "attemptId": "00000001-0000-4000-8000-000000000001",
+          "attemptNumber": 1,
+          "state": "succeeded",
+          "claimedAt": "2026-06-22T12:00:01.000Z",
+          "finishedAt": "2026-06-22T12:00:02.000Z",
+          "outcomeCode": "COMMAND_SUCCEEDED",
+          "stdoutArtifactId": "00000002-0000-4000-8000-000000000002",
+          "stderrArtifactId": "00000003-0000-4000-8000-000000000003"
+        }
+      },
+      {
+        "jobId": "22222222-2222-4222-8222-222222222222",
+        "state": "failed",
+        "createdAt": "2026-06-21T12:00:00.100Z",
+        "queuedAt": "2026-06-21T12:00:00.100Z",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "definitionRevision": 1,
+        "label": "nightly report",
+        "concurrencyKey": "reports",
+        "origin": {
+          "kind": "manual"
+        },
+        "latestAttempt": {
+          "attemptId": "00000004-0000-4000-8000-000000000004",
+          "attemptNumber": 1,
+          "state": "failed",
+          "claimedAt": "2026-06-21T12:00:00.200Z",
+          "finishedAt": "2026-06-21T12:05:00.000Z",
+          "outcomeCode": "COMMAND_EXITED_NONZERO",
+          "stdoutArtifactId": "00000005-0000-4000-8000-000000000005",
+          "stderrArtifactId": "00000006-0000-4000-8000-000000000006"
+        }
+      },
+      {
+        "jobId": "33333333-3333-4333-8333-333333333333",
+        "state": "unknown",
+        "createdAt": "2026-06-18T12:00:00.300Z",
+        "queuedAt": "2026-06-18T12:00:00.300Z",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "definitionRevision": 2,
+        "label": "tick",
+        "concurrencyKey": "tick",
+        "origin": {
+          "kind": "schedule"
+        },
+        "latestAttempt": {
+          "attemptId": "00000007-0000-4000-8000-000000000007",
+          "attemptNumber": 1,
+          "state": "unknown",
+          "claimedAt": "2026-06-18T12:00:01.000Z",
+          "finishedAt": "2026-06-18T12:00:30.000Z",
+          "outcomeCode": "EXECUTION_OUTCOME_UNKNOWN",
+          "stdoutArtifactId": "00000008-0000-4000-8000-000000000008",
+          "stderrArtifactId": "00000009-0000-4000-8000-000000000009"
+        }
+      }
+    ],
+    "hasMore": false,
+    "nextAction": "No older matching Jobs."
+  },
+  "job list": [
+    "Job 11111111-1111-4111-8111-111111111111: label=\"tick\" state=succeeded createdAt=2026-06-22T12:00:00.100Z queuedAt=2026-06-22T12:00:00.100Z definition=dddddddd-dddd-4ddd-8ddd-dddddddddddd@2 concurrencyKey=\"tick\" origin=schedule",
+    "  Latest Attempt 1 00000001-0000-4000-8000-000000000001: state=succeeded claimedAt=2026-06-22T12:00:01.000Z finishedAt=2026-06-22T12:00:02.000Z outcome=COMMAND_SUCCEEDED stdout=00000002-0000-4000-8000-000000000002 stderr=00000003-0000-4000-8000-000000000003 result=none",
+    "  Inspect: omqueue job inspect 11111111-1111-4111-8111-111111111111",
+    "Job 22222222-2222-4222-8222-222222222222: label=\"nightly report\" state=failed createdAt=2026-06-21T12:00:00.100Z queuedAt=2026-06-21T12:00:00.100Z definition=dddddddd-dddd-4ddd-8ddd-dddddddddddd@1 concurrencyKey=\"reports\" origin=manual",
+    "  Latest Attempt 1 00000004-0000-4000-8000-000000000004: state=failed claimedAt=2026-06-21T12:00:00.200Z finishedAt=2026-06-21T12:05:00.000Z outcome=COMMAND_EXITED_NONZERO stdout=00000005-0000-4000-8000-000000000005 stderr=00000006-0000-4000-8000-000000000006 result=none",
+    "  Inspect: omqueue job inspect 22222222-2222-4222-8222-222222222222",
+    "Job 33333333-3333-4333-8333-333333333333: label=\"tick\" state=unknown createdAt=2026-06-18T12:00:00.300Z queuedAt=2026-06-18T12:00:00.300Z definition=dddddddd-dddd-4ddd-8ddd-dddddddddddd@2 concurrencyKey=\"tick\" origin=schedule",
+    "  Latest Attempt 1 00000007-0000-4000-8000-000000000007: state=unknown claimedAt=2026-06-18T12:00:01.000Z finishedAt=2026-06-18T12:00:30.000Z outcome=EXECUTION_OUTCOME_UNKNOWN stdout=00000008-0000-4000-8000-000000000008 stderr=00000009-0000-4000-8000-000000000009 result=none",
+    "  Inspect: omqueue job inspect 33333333-3333-4333-8333-333333333333"
+  ],
+  "job inspect FAILED --json": {
+    "ok": true,
+    "operation": "job inspect",
+    "job": {
+      "job": {
+        "jobId": "22222222-2222-4222-8222-222222222222",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "definitionRevision": 1,
+        "label": "nightly report",
+        "origin": {
+          "kind": "manual"
+        },
+        "state": "failed",
+        "createdAt": "2026-06-21T12:00:00.100Z",
+        "queuedAt": "2026-06-21T12:00:00.100Z",
+        "triggerInputBytes": 183,
+        "triggerInputSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "definitionSnapshotSha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "snapshot": {
+        "definition": {
+          "command": {
+            "executable": "/home/me/dotfiles/scripts/bq",
+            "arguments": ["--internal-run"],
+            "workingDirectory": "/home/me"
+          },
+          "triggerInputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["executable", "arguments", "workingDirectory"]
+          },
+          "resourceLimits": {
+            "triggerInputBytes": 1048576,
+            "attemptOutputBytes": 67108864,
+            "resultArtifactBytes": 16777216
+          },
+          "retryPolicy": {
+            "maxAttempts": 1
+          },
+          "concurrencyKey": "reports"
+        },
+        "triggerInput": {
+          "arguments": ["--draft"],
+          "executable": "/home/me/bin/report",
+          "ollamaEnvironment": {
+            "OLLAMA_HOST": "127.0.0.1:11434"
+          },
+          "workingDirectory": "/home/me/site"
+        }
+      },
+      "attempts": [
+        {
+          "attemptId": "00000004-0000-4000-8000-000000000004",
+          "jobId": "22222222-2222-4222-8222-222222222222",
+          "attemptNumber": 1,
+          "state": "failed",
+          "claimedAt": "2026-06-21T12:00:00.200Z",
+          "output": {
+            "stdout": {
+              "artifactId": "00000005-0000-4000-8000-000000000005",
+              "totalBytes": 25,
+              "omittedBytes": 0,
+              "first": {
+                "encoding": "utf8",
+                "text": "wrote /home/me/report.md\n"
+              },
+              "tail": {
+                "encoding": "utf8",
+                "text": ""
+              },
+              "availability": "available",
+              "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+              "expiresAt": "2026-06-28T12:05:00.000Z",
+              "expiredAt": null
+            },
+            "stderr": {
+              "artifactId": "00000006-0000-4000-8000-000000000006",
+              "totalBytes": 28,
+              "omittedBytes": 0,
+              "first": {
+                "encoding": "utf8",
+                "text": "step one\nstep two\nlast line\n"
+              },
+              "tail": {
+                "encoding": "utf8",
+                "text": ""
+              },
+              "availability": "available",
+              "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+              "expiresAt": "2026-06-28T12:05:00.000Z",
+              "expiredAt": null
+            }
+          },
+          "result": null,
+          "finishedAt": "2026-06-21T12:05:00.000Z",
+          "outcome": {
+            "code": "COMMAND_EXITED_NONZERO",
+            "diagnostic": "Command exited with status 1.",
+            "exitCode": 1,
+            "exitSignal": null
+          }
+        }
+      ],
+      "automaticRetries": [],
+      "manualRetries": [],
+      "deadLetter": true,
+      "executionHold": null,
+      "cancellation": null,
+      "executionTimeout": null
+    }
+  },
+  "job inspect UNKNOWN --json": {
+    "ok": true,
+    "operation": "job inspect",
+    "job": {
+      "job": {
+        "jobId": "33333333-3333-4333-8333-333333333333",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "definitionRevision": 2,
+        "label": "tick",
+        "origin": {
+          "kind": "schedule",
+          "scheduleId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "scheduleRevision": 1,
+          "occurrenceId": "00000014-0000-4000-8000-000000000014",
+          "scheduledAt": "2026-06-18T12:00:00.000Z",
+          "localMinute": "2026-06-18T09:00",
+          "timeZone": "America/Sao_Paulo",
+          "latenessMs": 0
+        },
+        "state": "unknown",
+        "createdAt": "2026-06-18T12:00:00.300Z",
+        "queuedAt": "2026-06-18T12:00:00.300Z",
+        "triggerInputBytes": 183,
+        "triggerInputSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "definitionSnapshotSha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "snapshot": {
+        "definition": {
+          "command": {
+            "executable": "/home/me/dotfiles/scripts/bq",
+            "arguments": ["--internal-run"],
+            "workingDirectory": "/home/me"
+          },
+          "triggerInputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["executable", "arguments", "workingDirectory"]
+          },
+          "resourceLimits": {
+            "triggerInputBytes": 1048576,
+            "attemptOutputBytes": 67108864,
+            "resultArtifactBytes": 16777216
+          },
+          "retryPolicy": {
+            "maxAttempts": 1
+          },
+          "concurrencyKey": "tick",
+          "executionTimeoutMs": 120000
+        },
+        "triggerInput": {
+          "arguments": ["--draft"],
+          "executable": "/home/me/bin/report",
+          "ollamaEnvironment": {
+            "OLLAMA_HOST": "127.0.0.1:11434"
+          },
+          "workingDirectory": "/home/me/site"
+        }
+      },
+      "attempts": [
+        {
+          "attemptId": "00000007-0000-4000-8000-000000000007",
+          "jobId": "33333333-3333-4333-8333-333333333333",
+          "attemptNumber": 1,
+          "state": "unknown",
+          "claimedAt": "2026-06-18T12:00:01.000Z",
+          "output": {
+            "stdout": {
+              "artifactId": "00000008-0000-4000-8000-000000000008",
+              "totalBytes": 0,
+              "omittedBytes": 0,
+              "first": {
+                "encoding": "utf8",
+                "text": ""
+              },
+              "tail": {
+                "encoding": "utf8",
+                "text": ""
+              },
+              "availability": "available",
+              "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+              "expiresAt": "2026-06-28T12:05:00.000Z",
+              "expiredAt": null
+            },
+            "stderr": {
+              "artifactId": "00000009-0000-4000-8000-000000000009",
+              "totalBytes": 0,
+              "omittedBytes": 0,
+              "first": {
+                "encoding": "utf8",
+                "text": ""
+              },
+              "tail": {
+                "encoding": "utf8",
+                "text": ""
+              },
+              "availability": "available",
+              "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+              "expiresAt": "2026-06-28T12:05:00.000Z",
+              "expiredAt": null
+            }
+          },
+          "result": null,
+          "finishedAt": "2026-06-18T12:00:30.000Z",
+          "outcome": {
+            "code": "EXECUTION_OUTCOME_UNKNOWN",
+            "diagnostic": "Attempt outcome is unknown, but a changed host-boot identity confirms that its local process tree ended.",
+            "exitCode": null,
+            "exitSignal": null,
+            "terminationEvidence": "host_reboot"
+          }
+        }
+      ],
+      "automaticRetries": [],
+      "manualRetries": [],
+      "deadLetter": false,
+      "executionHold": null,
+      "cancellation": null,
+      "executionTimeout": {
+        "requestId": "00000015-0000-4000-8000-000000000015",
+        "attemptId": "00000007-0000-4000-8000-000000000007",
+        "jobId": "33333333-3333-4333-8333-333333333333",
+        "timeoutMs": 120000,
+        "startedAt": "2026-06-18T12:00:01.000Z",
+        "requestedAt": null,
+        "status": "not_reached",
+        "signalDeliveredAt": null,
+        "resolvedAt": "2026-06-18T12:00:30.000Z",
+        "automaticRetryEligible": false
+      }
+    }
+  },
+  "output follow FAILED --json": [
+    {
+      "ok": true,
+      "operation": "output follow",
+      "output": {
+        "jobId": "22222222-2222-4222-8222-222222222222",
+        "attemptId": "00000004-0000-4000-8000-000000000004",
+        "attemptNumber": 1,
+        "artifactId": "00000005-0000-4000-8000-000000000005",
+        "stream": "stdout",
+        "startByte": 0,
+        "endByte": 25,
+        "endpoint": 25,
+        "payload": {
+          "encoding": "utf8",
+          "text": "wrote /home/me/report.md\n"
+        }
+      }
+    },
+    {
+      "ok": true,
+      "operation": "output follow",
+      "output": {
+        "jobId": "22222222-2222-4222-8222-222222222222",
+        "attemptId": "00000004-0000-4000-8000-000000000004",
+        "attemptNumber": 1,
+        "artifactId": "00000006-0000-4000-8000-000000000006",
+        "stream": "stderr",
+        "startByte": 0,
+        "endByte": 28,
+        "endpoint": 28,
+        "payload": {
+          "encoding": "utf8",
+          "text": "step one\nstep two\nlast line\n"
+        }
+      }
+    }
+  ],
+  "schedules --json": {
+    "ok": true,
+    "operation": "schedule list",
+    "schedules": [
+      {
+        "scheduleId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "currentRevision": 1,
+        "status": "enabled",
+        "createdAt": "2026-06-11T09:00:00.100Z",
+        "updatedAt": "2026-06-11T09:00:00.200Z",
+        "completion": null,
+        "label": "tick",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "timeZone": "America/Sao_Paulo",
+        "latePolicy": "fire_once",
+        "cron": "*/5 * * * *"
+      },
+      {
+        "scheduleId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "currentRevision": 1,
+        "status": "enabled",
+        "createdAt": "2026-06-10T09:00:00.100Z",
+        "updatedAt": "2026-06-10T09:00:00.200Z",
+        "completion": null,
+        "label": "renewal",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "timeZone": "UTC",
+        "latePolicy": "fire_once",
+        "at": "2030-01-02T12:00:00.000Z"
+      }
+    ],
+    "hasMore": false,
+    "nextAction": "No further matching Schedules."
+  },
+  "schedules": [
+    "Schedules in canonical identity order, not a next-to-run agenda.",
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa \"tick\" enabled cron=\"*/5 * * * *\" zone=America/Sao_Paulo latePolicy=fire_once",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb \"renewal\" enabled at=2030-01-02T12:00:00.000Z zone=UTC latePolicy=fire_once"
+  ],
+  "schedule inspect CRON --json": {
+    "ok": true,
+    "operation": "schedule inspect",
+    "schedule": {
+      "scheduleId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "revision": 1,
+      "currentRevision": 1,
+      "status": "enabled",
+      "createdAt": "2026-06-11T09:00:00.100Z",
+      "completion": null,
+      "label": "tick",
+      "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "triggerInput": {
+        "arguments": ["--draft"],
+        "executable": "/home/me/bin/report",
+        "ollamaEnvironment": {
+          "OLLAMA_HOST": "127.0.0.1:11434"
+        },
+        "workingDirectory": "/home/me/site"
+      },
+      "timeZone": "America/Sao_Paulo",
+      "cron": "*/5 * * * *",
+      "latePolicy": "fire_once"
+    }
+  },
+  "schedule export CRON": {
+    "label": "tick",
+    "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    "triggerInput": {
+      "arguments": ["--draft"],
+      "executable": "/home/me/bin/report",
+      "ollamaEnvironment": {
+        "OLLAMA_HOST": "127.0.0.1:11434"
+      },
+      "workingDirectory": "/home/me/site"
+    },
+    "timeZone": "America/Sao_Paulo",
+    "cron": "*/5 * * * *",
+    "latePolicy": "fire_once"
+  },
+  "schedule export CRON --json": {
+    "ok": true,
+    "operation": "schedule export",
+    "schedule": {
+      "scheduleId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "revision": 1,
+      "schedule": {
+        "label": "tick",
+        "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "triggerInput": {
+          "arguments": ["--draft"],
+          "executable": "/home/me/bin/report",
+          "ollamaEnvironment": {
+            "OLLAMA_HOST": "127.0.0.1:11434"
+          },
+          "workingDirectory": "/home/me/site"
+        },
+        "timeZone": "America/Sao_Paulo",
+        "cron": "*/5 * * * *",
+        "latePolicy": "fire_once"
+      }
+    }
+  },
+  "definition inspect CRON --json": {
+    "ok": true,
+    "operation": "definition inspect",
+    "definition": {
+      "definitionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "revision": 2,
+      "currentRevision": 2,
+      "status": "enabled",
+      "createdAt": "2026-06-01T08:00:00.100Z",
+      "command": {
+        "executable": "/home/me/dotfiles/scripts/bq",
+        "arguments": ["--internal-run"],
+        "workingDirectory": "/home/me"
+      },
+      "triggerInputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["executable", "arguments", "workingDirectory"]
+      },
+      "resourceLimits": {
+        "triggerInputBytes": 1048576,
+        "attemptOutputBytes": 67108864,
+        "resultArtifactBytes": 16777216
+      },
+      "retryPolicy": {
+        "maxAttempts": 1
+      },
+      "executionTimeoutMs": 120000,
+      "concurrencyKey": "tick"
+    }
+  },
+  "definition export CRON": {
+    "command": {
+      "executable": "/home/me/dotfiles/scripts/bq",
+      "arguments": ["--internal-run"],
+      "workingDirectory": "/home/me"
+    },
+    "triggerInputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["executable", "arguments", "workingDirectory"]
+    },
+    "resourceLimits": {
+      "triggerInputBytes": 1048576,
+      "attemptOutputBytes": 67108864,
+      "resultArtifactBytes": 16777216
+    },
+    "retryPolicy": {
+      "maxAttempts": 1
+    },
+    "concurrencyKey": "tick",
+    "executionTimeoutMs": 120000
+  }
+}
