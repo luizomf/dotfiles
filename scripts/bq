@@ -52,6 +52,9 @@ from typing import NoReturn, TextIO, TypedDict, TypeGuard  # noqa: E402
 CONFIG_PATH = Path.home() / ".config" / "bq" / "config.json"
 CONFIG_LOCK_PATH = CONFIG_PATH.with_name("config.lock")
 OMQUEUE = os.environ.get("BQ_OMQUEUE", "omqueue")
+# Bare words typed to ask about the queue that are also programs: `bq ls` ran ls
+# and `bq cron` ran /usr/sbin/cron, whose failure became an alert (2026-12-22).
+QUEUE_QUESTIONS = frozenset({"at", "cron", "jobs", "list", "ls", "ps", "status", "top"})
 # The "engine" key of config.json; without it the engine is OMQueue.
 ENGINE_OMQUEUE = "omqueue"
 ENGINE_OMQ = "omq"
@@ -1273,6 +1276,13 @@ def main() -> None:
   if not arguments:
     usage(sys.stderr)
     raise SystemExit(2)
+  if len(arguments) == 1 and arguments[0] in QUEUE_QUESTIONS:
+    fail(
+      f"bq only submits commands, so {arguments[0]!r} would run as a job. To see"
+      " the queue: omqueue jobs or schedules (omq ls or schedules where omq"
+      f" runs it). To run the program anyway: bq -- {arguments[0]}",
+      2,
+    )
   submit(arguments)
 
 

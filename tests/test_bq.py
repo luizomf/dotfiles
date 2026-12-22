@@ -825,6 +825,31 @@ class BqCliTests(unittest.TestCase):
     self.assertIn("Do not use it for", result.stdout)
     self.assertIn("secrets", result.stdout)
 
+  def run_bq(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+      [sys.executable, str(BQ), *arguments],
+      env=self.environment(),
+      capture_output=True,
+      text=True,
+      check=False,
+    )
+
+  def test_a_bare_question_about_the_queue_is_refused_not_run(self) -> None:
+    for word in ("ls", "cron"):
+      with self.subTest(word=word):
+        result = self.run_bq(word)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(f"bq -- {word}", result.stderr)
+        self.assertFalse(self.capture_path.exists())
+
+  def test_ls_still_runs_with_arguments_or_a_separator(self) -> None:
+    for arguments in (("--", "ls"), ("ls", "-l")):
+      with self.subTest(arguments=arguments):
+        self.capture_path.unlink(missing_ok=True)
+        result = self.run_bq(*arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.capture_path.exists())
+
   def test_default_immediate_submission_keeps_human_acceptance_line(self) -> None:
     # BQ is repository-owned and this test controls every literal argument.
     result = subprocess.run(  # noqa: S603
