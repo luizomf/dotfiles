@@ -718,6 +718,164 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(decide(command, cwd), "", command)
 
 
+class ProcessKillTests(unittest.TestCase):
+  # The case that took a Mac's GUI apps and tmux server down: the runner was
+  # gone, so the substitution fell back to 1 and -P 1 matched launchd's children.
+  INCIDENT = 'pkill -f "^just check$" -P $(pgrep -f run-lane.sh 2>/dev/null || echo 1)'
+
+  def test_blocks_the_incident_locally_and_over_ssh(self):
+    for command in (
+      self.INCIDENT,
+      f"ssh host '{self.INCIDENT}'",
+      "ssh host \"pkill -f '^just check$' -P $(pgrep -f run-lane.sh || echo 1)\"",
+      f"ssh -p 2222 host bash <<'EOF'\n{self.INCIDENT}\nEOF",
+      "ssh host -- 'sudo pkill -P 1'",
+    ):
+      with self.subTest(command=command):
+        reason = decide(command)
+        self.assertIn("Blocked", reason)
+        self.assertIn('kill "${pid:?}"', reason)
+        self.assertIn('kill -- -"${pgid:?}"', reason)
+
+  def test_blocks_kills_that_reach_past_what_the_agent_started(self):
+    for command in (
+      # pid 1, pid -1, -P 1
+      "kill 1",
+      "kill -9 1",
+      "kill -s TERM 1",
+      "kill -9 -1",
+      "kill -- -1",
+      "kill -KILL -- -1",
+      "sudo kill -9 1",
+      "pid=1; kill $pid",
+      "kill ${pid:-1}",
+      "pkill -P 1",
+      "pkill -P1 -f worker.py",
+      "pkill -P 123,1",
+      "pkill --parent=1 node",
+      "pkill -P 0",
+      "pkill -g 1",
+      # a pid that may come out empty or as 1
+      "kill $(pgrep -f server.py)",
+      "kill -9 $(pgrep x || echo 1)",
+      "kill `cat run.pid`",
+      'kill "$pid"',
+      "kill -TERM $PID",
+      'kill -- -"$pgid"',
+      'kill -9 -"$(ps -o pgid= -p 123)"',
+      'pid=$(cat run.pid); kill "$pid"',
+      'pkill -P "$parent"',
+      "pkill -P $(pgrep -f run.sh)",
+      "X=$(kill $(pgrep foo))",
+      "bash -c 'kill $(pgrep foo)'",
+      "eval 'kill -9 $pid'",
+      "timeout 5 kill $PID",
+      # killall, every user's process, the default tmux server
+      "killall node",
+      "killall -9 python3",
+      "sudo killall universalaccessd",
+      "killall5 -9",
+      "pkill -u me",
+      "pkill -U 501",
+      "pkill -9 -u $USER",
+      "tmux kill-server",
+      "tmux -L default kill-server",
+      "tmux kill-ser",
+      # a pkill pattern that matches too much
+      "pkill -f pytest",
+      "pkill -f 'just check'",
+      'pkill -f "^just check$"',
+      "pkill -fx 'just check'",
+      "pkill -9 -f keepwarm",
+      "pkill -f 'python -m http.server'",
+      "pkill -f /opt/homebrew/bin/node",
+      "pkill -f .venv/bin/pytest",
+      "pkill -f /Users",
+      "pkill -f 'run.sh|python'",
+      "pkill -f 'gh auth login'",
+      'pkill -f "$dir"',
+      "ssh box 'pkill -f \"$PATTERN\"'",
+      'pkill -f "$name"',
+      "pkill -f ''",
+      "pkill '.*'",
+      "pkill .",
+      "pkill -v sshd",
+      "ssh box 'killall node'",
+      "ssh box tmux kill-server",
+    ):
+      with self.subTest(command=command):
+        reason = decide(command)
+        self.assertIn("Blocked", reason)
+
+  def test_lets_through_kills_of_what_the_agent_started(self):
+    for command in (
+      "kill 1234",
+      "kill -9 1234 5678",
+      "kill -1 1234",  # HUP to 1234
+      "kill -HUP 1234",
+      "kill -- -4321",
+      "kill -TERM -4321",
+      "kill %1",
+      "kill -l",
+      "kill -0 $pid",
+      "kill -s 0 $pid",
+      'kill -0 "$(cat run.pid)" 2>/dev/null && echo alive',
+      'kill "${pid:?}"',
+      'pid=$(cat run.pid); kill "${pid:?}"',
+      'kill -- -"${pgid:?}"',
+      ': "${pid:?}"; kill "$pid"',
+      '[ -n "$pid" ] && kill "$pid"',
+      '[ -z "$pid" ] || kill "$pid"',
+      "set -u; kill $pid",
+      "pid=4321; kill -9 $pid",
+      "sleep 60 & kill $!",
+      "sleep 60 & pid=$!; kill $pid",
+      "kill $$",
+      "pkill -P $$",
+      'pkill -P "${pid:?}"',
+      "pkill -P 4321",
+      "pkill -F run.pid",
+      "pkill -x ollama",
+      "pkill ollama",
+      "pkill -f run-lane.sh",
+      "pkill -f scripts/keepwarm",
+      "pkill -9 -f '^python3 serve.py --port 8000'",
+      "pkill -f '/tmp/lane-12/worker'",
+      "pkill -f 'http.server 8765'",
+      "pkill -f 'astro dev --port 4321'",
+      "ssh box 'pkill -f \"user-data-dir=$HOME/.cache/xvfb/profile\"'",
+      "pkill -u me -f build.sh",
+      'pkill -f "${pattern:?}"',
+      'pkill -f "just check" -P "${pid:?}"',
+      "pgrep -f pytest",
+      "pgrep -P 1",
+      "docker kill abc123",
+      "docker exec app kill 1",
+      "podman kill web",
+      "tmux kill-session -t lane-3",
+      "tmux kill-window -t lane:2",
+      "tmux -L test-sock kill-server",
+      "tmux -S /tmp/tmux-test/sock kill-server",
+      "ssh box 'kill 4321'",
+      "ssh box 'pkill -f scripts/keepwarm'",
+      "lsof -ti :3000 | xargs kill",
+      "echo 'pkill -P 1 is what took the GUI down'",
+      "grep -rn 'killall' docs",
+      "git commit -m 'guard: block killall and tmux kill-server' -- a",
+      "cat > notes.md <<'EOF'\nkill -9 -1\nEOF",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(decide(command), "")
+
+  def test_the_message_names_the_unknown_value(self):
+    reason = decide("kill $(pgrep -f server.py)")
+    self.assertIn("$(...) is empty or unknown", reason)
+    self.assertIn("`kill $(...)`", reason)
+    self.assertIn("$pid is empty or unknown", decide('kill "$pid"'))
+    self.assertIn("pid 1", decide("kill -9 1"))
+    self.assertIn("children of pid 1", decide("pkill -P 1"))
+
+
 class HookTests(unittest.TestCase):
   def test_bad_input_passes(self):
     for payload in ("", "not json", "[]", '{"tool_input": 3}', '{"tool_input": {}}'):

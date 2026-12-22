@@ -18,6 +18,12 @@ to run instead:
   `restore .`, which sweep in or throw away other agents' edits.
 - GitHub: `gh` issue/PR/api writes aimed outside the allowed owners (a fork's
   `gh` defaults to its upstream).
+- processes: kills that reach past what the agent started: `kill` of pid 1 or
+  -1, or of a `$pid`/`$(...)` that could come out empty or as 1 (`${pid:?}`
+  passes); `pkill -P 1` (or an unknown parent), `-u`/`-U` with no pattern,
+  `-v`, an empty pattern, or a `-f` pattern that names no script, path or
+  port; any `killall`; `tmux kill-server` on the default server. Also inside
+  `ssh host '...'`, `bash -c` and `eval`.
 
 An anti-accident guard, not a sandbox: it reads the command without running it,
 with agent_delete_guard's parser, and lets through anything it can't read.
@@ -224,6 +230,8 @@ P: Any = try_load()
 
 def show(words: list[str]) -> str:
   text = " ".join(words)
+  for placeholder, shown in ((P.SUBST, "$(...)"), (P.MKTEMP, "$(mktemp)")):
+    text = text.replace(placeholder, shown)
   return text if len(text) <= 60 else text[:57] + "..."  # noqa: PLR2004
 
 
@@ -1065,8 +1073,12 @@ def docker_leak(
   return None
 
 
-def ssh_leak(args: list[str], cwd: Path | None, ctx: Any) -> Leak | None:  # noqa: ANN401
-  """The remote command in `ssh [options] host [options] command...`."""
+def ssh_scripts(args: list[str], ctx: Any) -> list[str]:  # noqa: ANN401
+  """What `ssh [options] host [options] command...` runs on the host.
+
+  Here-document bodies fed to it (`ssh host bash <<'EOF'`), then the remote
+  command line itself.
+  """
   host = ""
   rest = list(args)
   while rest:
@@ -1083,13 +1095,22 @@ def ssh_leak(args: list[str], cwd: Path | None, ctx: Any) -> Leak | None:  # noq
     if host:
       break
     host, rest = word, rest[1:]
-  del cwd
-  for word in rest:  # `ssh host bash <<'EOF' ... EOF`
-    token = P.HEREDOC_TOKEN_RE.fullmatch(word)
-    if token and (leak := nested(ctx.bodies[int(token.group(1))], None)):
-      return leak
+  bodies = [
+    ctx.bodies[int(token.group(1))]
+    for token in map(P.HEREDOC_TOKEN_RE.fullmatch, rest)
+    if token
+  ]
   remote = [w for w in rest if not P.HEREDOC_TOKEN_RE.fullmatch(w)]
-  return nested(" ".join(remote), None)
+  return [*bodies, " ".join(remote)]
+
+
+def ssh_leak(args: list[str], cwd: Path | None, ctx: Any) -> Leak | None:  # noqa: ANN401
+  """A leak in the remote command reaches this command's output."""
+  del cwd
+  for script in ssh_scripts(args, ctx):
+    if leak := nested(script, None):
+      return leak
+  return None
 
 
 def nested(script: str, cwd: Path | None, *, pure: bool = True) -> Leak | None:
@@ -1455,6 +1476,322 @@ def gh_rule(raw: list[str], words: list[str], cwd: Path | None) -> str | None:  
   )
 
 
+# --- processes ------------------------------------------------------------------
+
+KILL_WAY = (
+  " Kill only what you started: record its pid when you start it (`COMMAND &"
+  ' echo $! > run.pid`), then `pid=$(cat run.pid); kill "${pid:?}"`, or its'
+  ' children with `pkill -P "${pid:?}"` (`${pid:?}` stops the shell when pid is'
+  ' empty); for a process group, `kill -- -"${pgid:?}"` with a pgid you checked'
+  ' (`ps -o pgid= -p "$pid"`). If the wider kill is really meant, it\'s for the'
+  " user to run."
+)
+# The shell fills these in: never empty, never 1 in the agent's shell.
+SHELL_PIDS = {"!", "$", "BASHPID"}
+KILL_VALUE_OPTIONS = {"-s", "-n", "--signal", "-q", "--queue", "--timeout"}
+# pkill letters that take a value (`-P 1`, `-P1`), and long names for letters.
+PKILL_VALUE_LETTERS = set("PuUgGstFJMN")
+PKILL_LONG = {
+  "--parent": "P",
+  "--euid": "u",
+  "--uid": "U",
+  "--pgroup": "g",
+  "--group": "G",
+  "--session": "s",
+  "--terminal": "t",
+  "--pidfile": "F",
+  "--signal": "",
+  "--ns": "",
+  "--nslist": "",
+  "--queue": "",
+  "--full": "f",
+  "--exact": "x",
+  "--inverse": "v",
+}
+PKILL_LONG_FLAGS = {"--full", "--exact", "--inverse"}
+SIGNAL_WORD_RE = re.compile(r"-(?:\d+|(?:SIG)?[A-Z]{2,}[0-9+-]*)")  # -9, -KILL
+SCRIPT_NAME_RE = re.compile(
+  r"[\w.+-]*[\w-]{2,}\.(?:sh|bash|zsh|fish|py|rb|pl|php|lua|js|mjs|cjs|ts|mts"
+  r"|jsx|tsx|go|rs|jar|exs?|swift|kts?)"
+)
+BIN_DIRS = {"bin", "sbin", ".bin"}
+# What the shell `ssh host` starts surely has; anything else there is unknown.
+REMOTE_NAMES: tuple[str, ...] = ("HOME", "USER", "LOGNAME", "PATH", "SHELL")
+TMUX_VALUE_OPTIONS = {"-L", "-S", "-f", "-c", "-T"}
+PID_TARGETS = {
+  "1": "pid 1 (launchd or init: on macOS that reaches every app, Docker"
+  " Desktop and the tmux server)",
+  "-1": "pid -1, every process you may signal",
+}
+PARENT_TARGETS = {
+  "1": "the children of pid 1 (on macOS: every app, Docker Desktop and the"
+  " tmux server)",
+  "0": "pid 0, whose child is launchd or init itself",
+}
+
+
+def expand(word: str, shell: Any) -> tuple[str, str]:  # noqa: ANN401
+  """(the word's value, the expansions in it the hook can't resolve)."""
+  unknown: list[str] = []
+  shell.empty = unknown  # expand appends what it can't resolve
+  value: str = shell.expand(word)
+  return value, ", ".join(dict.fromkeys(unknown))
+
+
+def pid_value(word: str, shell: Any, bad: dict[str, str]) -> str | None:  # noqa: ANN401
+  """What a pid (or `-P` value) may reach beyond the agent's own, or None.
+
+  An expansion the hook can't resolve counts as empty, like `"$DIR"/*` in
+  agent_delete_guard: `$(pgrep x || echo 1)` or a pid file already gone can
+  come out empty or as 1. `${pid:?}` stops the shell on empty; `$!` and `$$`
+  are always filled in.
+  """
+  value, names = expand(word, shell)
+  if names:
+    return (
+      f"{names} is empty or unknown here: if it comes out empty or as 1 (a run"
+      " already gone, a `|| echo 1` fallback), the kill reaches far past what"
+      " you started."
+    )
+  parts = re.split(r"[\s,]+", value.replace(P.GUARDED, " "))
+  hit = next((bad[p] for p in parts if p in bad), None)
+  return f"that's {hit}." if hit else None
+
+
+def kill_rule(args: list[str], shell: Any) -> str | None:  # noqa: ANN401, C901
+  """`kill [-SIG | -s SIG] [--] pid...`: the first dash word is the signal,
+  so `kill -1 1234` sends HUP, while `kill -9 -1` signals every process."""
+  targets: list[str] = []
+  signal: str | None = None
+  options = True
+  rest = list(args)
+  while rest:
+    word, rest = rest[0], rest[1:]
+    if options and word == "--":
+      options = False
+    elif options and word in {"-l", "-L", "--list", "--table"}:
+      return None  # lists signals
+    elif options and word in KILL_VALUE_OPTIONS and rest:
+      signal = rest[0] if word in {"-s", "-n", "--signal"} else signal
+      rest = rest[1:]
+    elif options and word.startswith("--signal="):
+      signal = word.split("=", 1)[1]
+    elif options and signal is None and word.startswith("-") and len(word) > 1:
+      signal = word[1:]
+    else:
+      options = False
+      targets.append(word)
+  if signal is not None and signal.upper() in {"0", "SIG0"}:
+    return None  # `kill -0 PID` only asks whether it's alive
+  for target in targets:
+    if target.startswith("%"):
+      continue  # a job of this shell
+    why = pid_value(target, shell, PID_TARGETS)
+    if why:
+      return f"Blocked: `kill {show(args)}`: {why}" + KILL_WAY
+  return None
+
+
+def names_program(pattern: str) -> bool:
+  """Every branch of a `pkill -f` pattern names one program or instance.
+
+  A tool name (`pytest`, `just check`, `node`), anchored or not, matches every
+  agent's run of it on a shared host; a script file (`run-tests.sh`), a path
+  (`scripts/keepwarm`) or a port or id of 4+ digits (`http.server 8765`)
+  names one. A path in a `bin` directory names a tool, not a script.
+  """
+  for branch in re.split(r"\\?\|", pattern):
+    text = re.sub(r"\\([^A-Za-z0-9])", r"\1", branch)  # `\.` is a dot
+    text = re.sub(r"\[[^\]]*\]|\.[*+?]|[\^$*+?(){}\\]", " ", text)
+    if not any(names_one(token) for token in text.split()):
+      return False
+  return True
+
+
+def names_one(token: str) -> bool:
+  token = token.strip("'\"")
+  if SCRIPT_NAME_RE.fullmatch(Path(token).name) or re.search(r"\d{4,}", token):
+    return True
+  if "/" not in token or token.endswith("/"):
+    return False
+  path = Path(os.path.expanduser(token))  # noqa: PTH111
+  protected = path.is_absolute() and P.is_in(path, P.PROTECTED)
+  return len(path.name) >= 3 and path.parent.name not in BIN_DIRS and not protected  # noqa: PLR2004
+
+
+def pkill_options(  # noqa: C901
+  args: list[str],
+) -> tuple[set[str], dict[str, list[str]], list[str]]:
+  """(flag letters, values by letter, patterns) of a pkill command line."""
+  flags: set[str] = set()
+  values: dict[str, list[str]] = {}
+  patterns: list[str] = []
+  rest = list(args)
+  while rest:
+    word, rest = rest[0], rest[1:]
+    if word == "--":
+      patterns += rest
+      break
+    if word.startswith("--"):
+      key, eq, value = word.partition("=")
+      letter = PKILL_LONG.get(key, "")
+      if key in PKILL_LONG_FLAGS:
+        flags.add(letter)
+        continue
+      if not eq and rest and key in PKILL_LONG:
+        value, rest = rest[0], rest[1:]
+      if letter:
+        values.setdefault(letter, []).append(value)
+    elif SIGNAL_WORD_RE.fullmatch(word):
+      continue
+    elif word.startswith("-") and len(word) > 1:
+      for n, letter in enumerate(word[1:], 2):
+        if letter in PKILL_VALUE_LETTERS:
+          value = word[n:]
+          if not value and rest:
+            value, rest = rest[0], rest[1:]
+          values.setdefault(letter, []).append(value)
+          break
+        flags.add(letter)
+    else:
+      patterns.append(word)
+  return flags, values, patterns
+
+
+def pkill_rule(args: list[str], shell: Any) -> str | None:  # noqa: ANN401, C901, PLR0911
+  flags, values, patterns = pkill_options(args)
+  shown = f"`pkill {show(args)}`"
+  if "v" in flags:
+    return f"Blocked: {shown} signals every process that does *not* match." + KILL_WAY
+  for letter in ("P", "g", "s"):
+    for value in values.get(letter, []):
+      why = pid_value(value, shell, PARENT_TARGETS if letter == "P" else PID_TARGETS)
+      if why:
+        return f"Blocked: {shown}: {why}" + KILL_WAY
+  if "F" in values:
+    return None  # a pid file names the process
+  if not patterns:
+    broad = [f"-{k}" for k in ("u", "U", "G", "t") if k in values]
+    if broad and not {"P", "g", "s"} & values.keys():
+      return (
+        f"Blocked: {shown} signals every process of that user, group or"
+        " terminal: the user's apps, sessions and other agents included." + KILL_WAY
+      )
+    return None
+  value, names = expand(patterns[0], shell)
+  pattern = value.replace(P.GUARDED, "")  # `${X:?}`, `$HOME`: known, not empty
+  if not pattern.strip():
+    if not names and P.GUARDED in value:
+      return None
+    unknown = f" {names} is empty or unknown here, and" if names else ""
+    return (
+      f"Blocked: {shown}:{unknown} an empty pattern matches every process." + KILL_WAY
+    )
+  if "f" in flags:
+    if "P" in values or names_program(pattern):
+      return None
+    return (
+      f"Blocked: {shown} matches every command line that contains"
+      f" `{pattern}`, other agents' runs included (anchoring doesn't make it"
+      " yours). Name your own script, path or port (`pkill -f"
+      " scripts/run-tests.sh`, `pkill -f 'http.server 8765'`), or better:" + KILL_WAY
+    )
+  if any(
+    not re.sub(r"[\^$.*+?()\[\]{}\\]", "", b) for b in re.split(r"\\?\|", pattern)
+  ):
+    return f"Blocked: {shown}: `{pattern}` matches every process name." + KILL_WAY
+  return None
+
+
+def tmux_rule(args: list[str]) -> str | None:
+  """`tmux kill-server` on the default server, the one the user's sessions
+  live in; `-L NAME` or `-S PATH` pick a private server."""
+  private = False
+  rest = list(args)
+  while rest and rest[0].startswith("-") and len(rest[0]) > 1:
+    option, rest = rest[0], rest[1:]
+    value = option[2:]
+    if option in TMUX_VALUE_OPTIONS and rest:
+      value, rest = rest[0], rest[1:]
+    if option[:2] in {"-L", "-S"}:
+      private = value != "default"
+  command = rest[0] if rest else ""
+  if private or not (
+    command.startswith("kill-ser") and "kill-server".startswith(command)
+  ):
+    return None
+  return (
+    "Blocked: `tmux kill-server` ends every tmux session on this host, the"
+    " user's included. End your own: `tmux kill-session -t NAME`; a server you"
+    " started for a test: `tmux -L NAME kill-server`."
+  )
+
+
+def kill_words(words: list[str], shell: Any, ctx: Any) -> str | None:  # noqa: ANN401, C901, PLR0911
+  everything_assigns = all(P.ASSIGNMENT_RE.match(w) for w in words)
+  inner: list[str] = words if everything_assigns else P.unwrap(words)
+  if not inner or P.track(inner, shell):
+    return None
+  name = Path(inner[0]).name
+  args = streams(inner).args[1:]
+  if name == "kill":
+    return kill_rule(args, shell)
+  if name == "pkill":
+    return pkill_rule(args, shell)
+  if name in {"killall", "killall5"}:
+    if all(w in {"-l", "--list", "-V", "--version"} for w in args):
+      return None
+    return (
+      f"Blocked: `{name} {show(args)}` signals every process with that name,"
+      " other agents' and the user's included." + KILL_WAY + " A system daemon"
+      " that launchd or systemd restarts on its own: `sudo pkill -x NAME`."
+    )
+  if name == "tmux":
+    return tmux_rule(args)
+  if name == "ssh":
+    for script in ssh_scripts(args, ctx):
+      remote = cast("dict[str, str]", dict.fromkeys(REMOTE_NAMES, P.GUARDED))
+      if reason := judge_kills(script, None, remote):
+        return reason
+    return None
+  if name in P.SHELLS:
+    script = P.shell_script(inner, ctx)
+    return judge_kills(script, shell.cwd, shell.known(child=True)) if script else None
+  if name == "eval":
+    return judge_kills(" ".join(args), shell.cwd, shell.known())
+  return None
+
+
+def judge_kills(
+  command: str, cwd: Path | None, env: dict[str, str] | None = None
+) -> str | None:
+  """The first kill that can reach past what the agent started.
+
+  Read like agent_delete_guard reads deletes: by command position (after
+  `sudo`, `timeout`, `xargs`...), following assignments, `${X:?}`,
+  `: "${X:?}"`, `set -u` and `[ -n "$X" ] &&`, and into `$(...)`, `bash -c`,
+  `eval` and the command `ssh host` runs, whose variables are all unknown.
+  """
+  ctx = P.Scan()
+  commands = P.split_commands(command, ctx)
+  for sub in ctx.subs:  # `x=$(kill ...)` still kills
+    if reason := judge_kills(sub, cwd, env):
+      return reason
+  shell = P.Shell(cwd) if env is None else P.Shell(cwd, dict(env))
+  shell.env.update(dict.fromkeys(SHELL_PIDS, P.GUARDED))
+  for raw, sep in commands:
+    words: list[str] = P.segment(raw, shell).words
+    is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
+    if is_test:
+      negated = ("!" in words) != ("-z" in words)
+      P.track_test(shell, words, sep, exits=False, negated=negated)
+    elif words and (reason := kill_words(words, shell, ctx)):
+      return reason
+    if sep != "&&" and not (is_test and sep == "||"):
+      shell.chain_guards = set()
+  return None
+
+
 # --- the hook -------------------------------------------------------------------
 
 
@@ -1497,8 +1834,14 @@ def judge_rules(command: str, cwd: Path | None) -> str | None:  # noqa: C901
 def judge(command: str, cwd: Path | None) -> str | None:
   try:
     leak = judge_secrets(command, cwd)
-    return leak.reason if leak else judge_rules(command, cwd)
+    reason = leak.reason if leak else judge_rules(command, cwd)
   except Exception:  # noqa: BLE001 - unreadable: let it run
+    reason = None
+  if reason:
+    return reason
+  try:  # on its own, so a bug on either side leaves the other working
+    return judge_kills(command, cwd)
+  except Exception:  # noqa: BLE001
     return None
 
 
