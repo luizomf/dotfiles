@@ -1603,6 +1603,7 @@ class KillScan:
   pgreps: list[tuple[list[str], Any, frozenset[str] | None]] = field(
     default_factory=lambda: []  # noqa: PIE807
   )
+  kills: bool = False  # it really signals something (not `kill -0`)
   kill_vars: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
   loops: dict[str, set[str]] = field(default_factory=lambda: {})  # noqa: PIE807
 
@@ -1887,7 +1888,8 @@ def tmux_rule(args: list[str]) -> str | None:
   if command.startswith("kill-ser") and "kill-server".startswith(command):
     what = "`tmux kill-server` ends every tmux session"
   elif command in {"kill-session", "kill-ses"} and any(
-    re.fullmatch(r"-[a-zA-Z]*a[a-zA-Z]*", w) for w in rest[1:]
+    "a" in short_flags(w, "t")
+    for w in rest[1:]  # `-tmain` is a target
   ):
     what = "`tmux kill-session -a` ends every other tmux session"
   else:
@@ -1925,7 +1927,13 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     return None
   name = Path(inner[0]).name
   args = streams(inner).args[1:]
-  if name in {"kill", "pkill"}:
+  if name == "kill":
+    call = kill_call(args)
+    signals = call is not None and not no_signal(call[0])
+  else:
+    signals = name == "pkill" and not no_signal(pkill_options(args)[3])
+  if signals:
+    scan.kills = True
     scan.kill_vars |= {n for w in args for n in P.var_names(w)}
   if name == "kill":
     return kill_rule(args, shell, sep)
@@ -2094,15 +2102,15 @@ def pipes_into_kill(commands: list[tuple[list[str], str]], n: int) -> bool:
 
 
 def sub_feeds(raw: list[str]) -> bool | frozenset[str]:
-  """What the `$(...)` in this command feeds: a kill or a `for` list (True),
-  the variables an assignment sets, or nothing."""
+  """What the `$(...)` in this command feeds: a kill (True), the variables an
+  assignment or a `for` loop sets, or nothing."""
   words = list(raw)
   while words and words[0] in P.KEYWORDS | {"(", "time"}:
     words = words[1:]
   if not words:
     return False
-  if words[0] in {"for", "select"}:
-    return True
+  if words[0] in {"for", "select"}:  # feeds a kill only if the loop variable does
+    return frozenset(words[1:2])
   assigns = words[1:] if words[0] in P.ASSIGNERS else words
   if assigns and all(P.ASSIGNMENT_RE.match(w) for w in assigns):
     return frozenset(w.split("=", 1)[0] for w in assigns)
@@ -2176,9 +2184,8 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
     is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
     following: list[str] = commands[n + 1][0] if n + 1 < len(commands) else []
     counted = sep == "|" and following[:1] == ["wc"]
-    note_pgrep(
-      words, shell, scan, pipes_into_kill(commands, n) or (feed and not counted)
-    )
+    fed = True if pipes_into_kill(commands, n) else (False if counted else feed)
+    note_pgrep(words, shell, scan, fed)
     if words and words[0] in {"for", "select"} and len(words) > 1:
       scan.loops.setdefault(words[1], set()).update(P.var_names(" ".join(words[2:])))
     if is_test:
@@ -2200,7 +2207,7 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
     if loop_var in reach:
       reach |= sources
   for args, where, names in scan.pgreps:
-    reaches = names is None or bool(names & reach)
+    reaches = scan.kills if names is None else bool(names & reach)
     if reaches and (reason := pkill_rule(args, where, "pgrep")):
       return reason
   return None
