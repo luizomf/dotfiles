@@ -38,7 +38,6 @@ overrides before editing.
 | `~/.ollama/service/homebrew.mxcl.ollama.plist` and actual service overrides | Context and parallelism policy                                                      | Template values alone do not prove the running daemon's environment; Linux has its own service configuration           |
 | `~/.pi/agent/models.json`                                                   | Host Pi model catalog, transport compatibility, reasoning, modalities, token limits | Pi reloads the catalog when opening `/model`; it does not automatically select the new model                           |
 | `~/.pi/agent/settings.json`                                                 | Host Pi default provider/model                                                      | Separate from the Ollama shell default; do not replace a cloud default incidentally                                    |
-| `~/.ollama/service/ollama_models.json`                                      | Ollama catalog (built for Codex, removed 2026-12-15)                                | Optionally mounted read-only into Sannux                                                                               |
 | `~/.ollama/config.json` → `integrations`                                    | Model selections for `ollama launch` integrations                                   | Separate from catalog generation and shell defaults                                                                    |
 | `$PROJECTS_DIR/sannux/templates/pi/.env` → `AGENT_HOME_PATH`                | Actual persistent Pi home                                                           | Default: `~/sannux-data/agent-homes/pi`; inspect the configured override without dumping secrets                       |
 | `$AGENT_HOME_PATH/.pi/agent/models.json` and `settings.json`                | Sannux Pi catalog and defaults                                                      | `sannux_ephemeral pi` copies the persistent home into a private per-run home; editing host Pi alone does not update it |
@@ -158,12 +157,12 @@ map. Omnews `has_tool_access` describes the runner contract, not `/api/show`.
 ### Generator limits
 
 The generator's reference check is not a complete runner audit. It recognizes
-Omnews argv beginning with `pi` or `codex-ollama`; it misses a Pi wrapper whose
-argv begins with `-p --model ...`. It also assumes the project's
-`.omnews-data/omnews.db`, rather than discovering the deployed database via
-`OMNEWS_DATA_DIR`/`OMNEWS_DB_PATH`. It does not validate every Pi settings file,
-Claude template selection, Daily pin, image, or custom persistent-home override.
-Check these consumers explicitly even when it reports success.
+Omnews argv beginning with `pi`; it misses a Pi wrapper whose argv begins with
+`-p --model ...`. It also assumes the project's `.omnews-data/omnews.db`, rather
+than discovering the deployed database via `OMNEWS_DATA_DIR`/`OMNEWS_DB_PATH`.
+It does not validate every Pi settings file, Claude template selection, Daily
+pin, image, or custom persistent-home override. Check these consumers explicitly
+even when it reports success.
 
 ## Synchronization
 

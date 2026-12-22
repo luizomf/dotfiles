@@ -329,7 +329,6 @@ sync_data_home() {
     excludes=(
       --exclude='/workspaces/'
       --exclude='/worktrees/'
-      --exclude='/backups/fedora-network/'
       # Pi-hole backups hold its .env, TLS key, query log and client list.
       --exclude='/backups/pi-hole/'
       --exclude='/backups/pihole/'

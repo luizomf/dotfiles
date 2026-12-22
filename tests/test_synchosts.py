@@ -561,7 +561,6 @@ class SyncHostsTests(unittest.TestCase):
       "sannux-data/services/immich/.env",
       "Desktop/tutoriais_e_cursos/pi-hole/.env",
       "Desktop/tutoriais_e_cursos/pi-hole/etc-pihole/tls.pem",
-      "sannux-data/backups/fedora-network/snapshot/system-connections/private.conf",
       "sannux-data/backups/pi-hole/update-1/.env",
       "sannux-data/backups/pi-hole/state-move/etc-pihole/pihole-FTL.db",
       "sannux-data/backups/pihole/clients.sql",
