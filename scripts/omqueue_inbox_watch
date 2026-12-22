@@ -28,6 +28,9 @@ Environment:
                        ${XDG_STATE_HOME:-~/.local/state}/omqueue-inbox-watch/seen).
                        Both engines share it, each keeping its own keys, so
                        switching back and forth alerts nothing twice.
+  OMQUEUE_WATCH_ENGINE omqueue or omq: look at that engine's Jobs instead, and
+                       leave its health alone. A last look at the engine a host
+                       has just left, or its last failures would go unnoticed.
   BQ_OMQ               omq executable (default: omq on PATH or in ~/.local/bin).
 
 Each run ends with a check-in (POST /api/checkins/queue-<host>), so the
@@ -245,7 +248,13 @@ OMQUEUE = OmqueueQueue()
 
 
 def host_queue() -> Queue:
-  """The engine bq uses on this host."""
+  """The engine bq uses on this host, or the one asked for a last look."""
+  asked = os.environ.get("OMQUEUE_WATCH_ENGINE")
+  if asked == "omqueue":
+    os.environ["OMQUEUE_ENGINE"] = "omqueue"  # or `omqueue` answers from omq
+    return OMQUEUE
+  if asked == "omq":
+    return OmqQueue()
   path = Path.home() / ".config" / "bq" / "config.json"
   try:
     config = obj(json.loads(path.read_text(encoding="utf-8")))
@@ -510,7 +519,7 @@ def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
     watch_jobs(queue, inbox, host, skip, path)
   finally:
     # Also when the Jobs can't be read: the engine's own problem explains why.
-    if inbox:
+    if inbox and not os.environ.get("OMQUEUE_WATCH_ENGINE"):
       watch_health(queue, inbox, host)
 
 

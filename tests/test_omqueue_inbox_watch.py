@@ -178,7 +178,7 @@ class OmqTests(unittest.TestCase):
     )
     return job_id
 
-  def run_watch(self) -> tuple[list[dict[str, Any]], bool]:
+  def run_watch(self, **more: str) -> tuple[list[dict[str, Any]], bool]:
     """One run: the alerts it posted, and whether it checked in."""
     document = {"jobs": self.jobs, "schedules": [], "status": self.status}
     self.state.write_text(json.dumps(document))
@@ -205,6 +205,7 @@ class OmqTests(unittest.TestCase):
       "OMQUEUE_WATCH_STATE": str(self.seen),
       "BQ_OMQ": str(FAKE_OMQ),
       "FAKE_OMQ_STATE": str(self.state),
+      **more,
     }
     with (
       mock.patch.object(module, "post", fake_post),
@@ -273,6 +274,24 @@ class OmqTests(unittest.TestCase):
     self.assertEqual(self.run_watch()[0], [])
     self.config.write_text('{"engine": "omq"}')
     self.assertEqual(self.run_watch()[0], [])
+
+  def test_a_last_look_at_the_engine_a_host_left_reports_its_last_failures(
+    self,
+  ) -> None:
+    # On omq now, and OMQueue's last job failed after the last regular run.
+    self.seen.write_text("")
+    self.old_failures = [OLD_FAILURE]
+    self.assertEqual(self.run_watch()[0], [])
+    self.assertEqual(len(self.run_watch(OMQUEUE_WATCH_ENGINE="omqueue")[0]), 1)
+    self.assertEqual(self.run_watch(OMQUEUE_WATCH_ENGINE="omqueue")[0], [])
+
+    # Back on OMQueue. Of omq, only its failures matter: it is stopped.
+    self.config.write_text('{"definitionId": "d"}')
+    self.add_job(1)
+    self.status = {"healthy": False, "problems": ["the loop isn't running"]}
+    self.assertEqual(self.run_watch()[0], [])
+    [alert] = self.run_watch(OMQUEUE_WATCH_ENGINE="omq")[0]
+    self.assertEqual(alert["dedupe_key"], "omqueue-host1-nightly")
 
   def test_an_unhealthy_engine_is_one_high_alert_and_still_a_check_in(self) -> None:
     self.seen.write_text("")
