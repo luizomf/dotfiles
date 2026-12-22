@@ -411,6 +411,10 @@ loginfo "Configurando o release cooldown dos gerenciadores de pacotes..."
 "$REPO_DIR/scripts/release_cooldown" apply ||
   logerror "Release cooldown incompleto: veja release_cooldown check."
 
+loginfo "Desligando a telemetria das ferramentas instaladas..."
+"$REPO_DIR/scripts/telemetry_off" apply ||
+  logerror "Telemetria ainda ligada em alguma ferramenta: veja telemetry_off check."
+
 if [[ -n "$python_failure" ]]; then
   loginfo "Independent installation steps completed. Open a new terminal to load the configuration."
   exit 1

@@ -64,6 +64,10 @@ The installer ends with `scripts/release_cooldown apply`: package managers skip
 versions under 7 days old. It runs after the Mason bootstrap because Mason
 installs exact npm versions; rerun it by hand on an existing host.
 
+Last, it runs `scripts/telemetry_off apply`, which turns off the usage data and
+crash reports of the tools it finds. Run it again after installing one of them;
+`scripts/telemetry_off check` shows each tool's state.
+
 On a new Mac, run `scripts/mac_settings apply` by hand after the installer: it
 sets what `config/macos-settings.list` holds (Dock, Finder, trackpad, zoom,
 Siri, Spotlight) and saves the old values first. `scripts/mac_settings check`

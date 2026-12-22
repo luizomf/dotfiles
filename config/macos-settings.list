@@ -27,6 +27,9 @@ com.apple.assistant.support  "Siri Data Sharing Opt-In Status"  int  2  # don't 
 com.apple.assistant.support  "Search Queries Data Sharing Status"  int  2  # don't send searches to Apple
 
 [Privacy, AirDrop and Apple's extras]
+"/Library/Application Support/CrashReporter/DiagnosticMessagesHistory"  AutoSubmit  bool  false  # no crash reports or Mac usage data to Apple
+"/Library/Application Support/CrashReporter/DiagnosticMessagesHistory"  ThirdPartyDataSubmit  bool  false  # nor to the apps' developers
+com.apple.Safari  UniversalSearchEnabled  bool  false  # Safari doesn't send what is typed to Apple for suggestions
 com.apple.AdLib  allowApplePersonalizedAdvertising  bool  false  # Apple's ads don't use your data
 com.apple.assistant.support  "Dictation Enabled"  bool?  false  # Apple's dictation off
 com.apple.HIToolbox  AppleDictationAutoEnable  int?  0  # the same: its shortcut doesn't turn it on

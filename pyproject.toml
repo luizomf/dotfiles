@@ -40,6 +40,7 @@ include = [
   "scripts/omqueue_shim",
   "scripts/password_generator",
   "scripts/sannux_token_guard",
+  "scripts/telemetry_off",
   "scripts/termbench",
   "scripts/vuln_check",
 ]
@@ -91,6 +92,7 @@ include = [
   "scripts/omqueue_shim",
   "scripts/password_generator",
   "scripts/sannux_token_guard",
+  "scripts/telemetry_off",
   "scripts/termbench",
   "scripts/vuln_check",
 ]

@@ -1,4 +1,7 @@
 # Global bunfig, linked from ~/.bunfig.toml by scripts/release_cooldown.
 # Release cooldown: install only versions published at least 7 days ago.
+# Top-level keys go before [install].
+telemetry = false # no usage data or crash reports to bun
+
 [install]
 minimumReleaseAge = 604800 # seconds; bun 1.3 rejects unit strings like "7d"
