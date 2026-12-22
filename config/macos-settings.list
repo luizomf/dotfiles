@@ -1,0 +1,168 @@
+# macOS settings that a person chose, read by scripts/mac_settings.
+#
+#   domain  key  type  value  # what it does
+#
+# [Section] is where System Settings shows the ones below it.
+# domain  a preferences domain. "host:" in front means this Mac's own copy
+#         (defaults -currentHost); a path under /Library needs sudo.
+#         @spotlight-index is not a preference: it is mdutil's switch.
+# key     "a>b" goes into a dictionary. Quote what has spaces.
+# type    bool, int, float, string; "has" means a list that must contain the
+#         value. "?" at the end: the value is also macOS's own default, so a Mac
+#         where the key was never set already matches.
+#
+# One Mac can differ on purpose: ~/.config/mac-settings.list (same format, stays
+# out of this repository) replaces the line with the same domain and key, and
+# the type "skip" (no value) leaves that setting alone.
+#
+# Keep out what macOS writes by itself (window positions, dates, counters), and
+# anything private: this repository is public.
+
+[Siri]
+com.apple.assistant.support  "Assistant Enabled"  bool  false  # Siri off
+com.apple.Siri  StatusMenuVisible  bool  false  # no Siri icon in the menu bar
+com.apple.voicetrigger  "VoiceTrigger Enabled"  bool  false  # does not listen for "Hey Siri"
+com.apple.siri.generativeassistantsettings  isEnabled  bool  false  # ChatGPT extension off
+com.apple.assistant.support  "Siri Data Sharing Opt-In Status"  int  2  # don't send Siri recordings to Apple
+com.apple.assistant.support  "Search Queries Data Sharing Status"  int  2  # don't send searches to Apple
+
+[Spotlight]
+@spotlight-index  /  bool  false  # don't index the disks (app search still works)
+com.apple.Spotlight  PasteboardHistoryEnabled  bool  false  # no searchable history of what was copied
+# This list holds what is switched OFF in the results. Only apps stay on.
+com.apple.Spotlight  EnabledPreferenceRules  has  Custom.relatedContents  # web cards: they send what is typed to Apple
+com.apple.Spotlight  EnabledPreferenceRules  has  System.files  # files
+com.apple.Spotlight  EnabledPreferenceRules  has  System.folders  # folders
+com.apple.Spotlight  EnabledPreferenceRules  has  System.menuItems  # menu items of the open app
+com.apple.Spotlight  EnabledPreferenceRules  has  System.iphoneApps  # apps of a nearby iPhone
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.AppStore  # App Store
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.shortcuts  # Shortcuts
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.iCal  # Calendar
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.AddressBook  # Contacts
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.tips  # Tips
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.Dictionary  # Dictionary
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.Photos  # Photos
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.VoiceMemos  # Voice Memos
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.reminders  # Reminders
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.iBooksX  # Books
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.mail  # Mail
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.MobileSMS  # Messages
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.Notes  # Notes
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.podcasts  # Podcasts
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.Safari  # Safari
+com.apple.Spotlight  EnabledPreferenceRules  has  com.apple.mobilephone  # Phone
+
+[Accessibility > Zoom]
+com.apple.universalaccess  closeViewScrollWheelToggle  bool  true  # hold a key and scroll to zoom the screen
+com.apple.AppleMultitouchTrackpad  HIDScrollZoomModifierMask  int  262144  # that key is Control (built-in trackpad)
+com.apple.driver.AppleBluetoothMultitouch.trackpad  HIDScrollZoomModifierMask  int  262144  # the same, Bluetooth trackpad
+com.apple.universalaccess  closeViewZoomMode  int?  0  # style: full screen
+com.apple.universalaccess  closeViewPanningMode  int?  1  # the picture moves when the pointer reaches the edge
+com.apple.universalaccess  closeViewRestoreZoomFactorOnStartup  bool  true  # keep the zoom level after a login
+com.apple.universalaccess  closeViewZoomScreenShareEnabledKey  bool  true  # recordings and shared screens show the zoom
+com.apple.universalaccess  closeViewHotkeysEnabled  bool?  false  # no keyboard shortcuts for zoom
+
+[Trackpad]
+com.apple.AppleMultitouchTrackpad  TrackpadThreeFingerTapGesture  int  0  # no dictionary lookup on a three-finger tap
+com.apple.driver.AppleBluetoothMultitouch.trackpad  TrackpadThreeFingerTapGesture  int  0  # the same, Bluetooth trackpad
+host:NSGlobalDomain  com.apple.trackpad.threeFingerTapGesture  int  0  # the same, this Mac's copy
+com.apple.AppleMultitouchTrackpad  FirstClickThreshold  int  2  # firm click
+com.apple.AppleMultitouchTrackpad  SecondClickThreshold  int  2  # firm force click
+com.apple.AppleMultitouchTrackpad  Clicking  bool?  false  # a tap is not a click
+NSGlobalDomain  AppleEnableSwipeNavigateWithScrolls  bool  false  # a two-finger swipe doesn't go back a page
+
+[Mouse]
+NSGlobalDomain  com.apple.mouse.scaling  string  10  # pointer speed, past the slider's end
+
+[Keyboard]
+NSGlobalDomain  KeyRepeat  int  1  # repeat rate, faster than the slider allows
+NSGlobalDomain  InitialKeyRepeat  int  15  # short wait before repeating
+NSGlobalDomain  ApplePressAndHoldEnabled  bool?  true  # holding a letter offers its accents
+# macOS's own screenshot shortcuts are off: a screenshot app takes these keys.
+com.apple.symbolichotkeys  AppleSymbolicHotKeys>28>enabled  bool  false  # Cmd+Shift+3
+com.apple.symbolichotkeys  AppleSymbolicHotKeys>29>enabled  bool  false  # Ctrl+Cmd+Shift+3
+com.apple.symbolichotkeys  AppleSymbolicHotKeys>30>enabled  bool  false  # Cmd+Shift+4
+com.apple.symbolichotkeys  AppleSymbolicHotKeys>31>enabled  bool  false  # Ctrl+Cmd+Shift+4
+com.apple.symbolichotkeys  AppleSymbolicHotKeys>184>enabled  bool  false  # Cmd+Shift+5
+com.apple.TextInputMenu  visible  bool  false  # no input source in the menu bar
+
+[Desktop & Dock]
+com.apple.dock  autohide  bool  true  # the Dock hides
+com.apple.dock  autohide-delay  float  0.1  # and shows up almost at once
+com.apple.dock  autohide-time-modifier  float  0.1  # with a short animation
+com.apple.dock  orientation  string  left  # on the left
+com.apple.dock  tilesize  float  54  # icon size
+com.apple.dock  magnification  bool  true  # icons grow under the pointer
+com.apple.dock  largesize  float  98  # up to this size
+com.apple.dock  minimize-to-application  bool  true  # windows minimize into their app's icon
+com.apple.dock  show-recents  bool  false  # no recent apps
+com.apple.dock  mru-spaces  bool  false  # Spaces stay in their order
+com.apple.dock  enterMissionControlByTopWindowDrag  bool  false  # dragging a window to the top doesn't open Mission Control
+com.apple.dock  wvous-tl-corner  int?  1  # hot corner, top left: nothing
+com.apple.dock  wvous-tr-corner  int  2  # hot corner, top right: Mission Control
+com.apple.dock  wvous-bl-corner  int  4  # hot corner, bottom left: desktop
+com.apple.dock  wvous-br-corner  int  1  # hot corner, bottom right: nothing (macOS opens a Quick Note)
+NSGlobalDomain  AppleActionOnDoubleClick  string  None  # double-click on a title bar does nothing
+NSGlobalDomain  AppleWindowTabbingMode  string  always  # new documents open as tabs
+NSGlobalDomain  AppleSpacesSwitchOnActivate  bool?  true  # opening an app goes to the Space with its windows
+com.apple.WindowManager  EnableTilingByEdgeDrag  bool  false  # no tiling at the screen's sides
+com.apple.WindowManager  EnableTopTilingByEdgeDrag  bool  false  # nor at the top
+com.apple.WindowManager  EnableTilingOptionAccelerator  bool  false  # nor with Option held
+com.apple.WindowManager  EnableTiledWindowMargins  bool  false  # no gaps between tiled windows
+com.apple.WindowManager  EnableStandardClickToShowDesktop  bool  false  # a click on the wallpaper doesn't hide the windows
+com.apple.WindowManager  StandardHideWidgets  bool  true  # no widgets on the desktop
+com.apple.WindowManager  StageManagerHideWidgets  bool  true  # nor in Stage Manager
+
+[Appearance]
+NSGlobalDomain  AppleInterfaceStyle  string  Dark  # dark mode
+NSGlobalDomain  AppleDisableTagBasedIconTinting  bool  true  # tags don't tint folder icons
+
+[Menu Bar]
+com.apple.controlcenter  AutoHideMenuBarOption  int?  2  # hide the menu bar: only in full screen (0 always, 3 never)
+NSGlobalDomain  _HIHideMenuBar  bool?  false  # the same, older key
+NSGlobalDomain  AppleMenuBarVisibleInFullscreen  bool?  false  # the same, in full screen
+NSGlobalDomain  SLSMenuBarUseBlurredAppearance  bool  true  # the menu bar has a background
+com.apple.menuextra.clock  ShowDate  int  1  # always show the date
+host:com.apple.controlcenter  BatteryShowPercentage  bool  true  # battery percentage
+host:com.apple.controlcenter  Sound  int  18  # sound: always shown
+host:com.apple.controlcenter  Display  int  8  # display: not shown
+host:com.apple.controlcenter  FocusModes  int  8  # Focus: not shown
+host:com.apple.controlcenter  ScreenMirroring  int  8  # screen mirroring: not shown
+host:com.apple.controlcenter  Spotlight  int  8  # Spotlight: not shown
+
+[Finder (its own settings)]
+NSGlobalDomain  AppleShowAllExtensions  bool  true  # every file shows its extension
+com.apple.finder  FXPreferredViewStyle  string  clmv  # column view
+com.apple.finder  NewWindowTarget  string  PfHm  # new windows open the home folder
+com.apple.finder  ShowPathbar  bool  true  # path bar
+com.apple.finder  ShowStatusBar  bool  true  # status bar
+com.apple.finder  ShowRecentTags  bool  false  # no tags in the sidebar
+com.apple.finder  _FXSortFoldersFirst  bool  true  # folders first
+com.apple.finder  _FXSortFoldersFirstOnDesktop  bool  true  # on the desktop too
+com.apple.finder  FXDefaultSearchScope  string  SCcf  # search the current folder
+com.apple.finder  FXRemoveOldTrashItems  bool  true  # the Trash drops items after 30 days
+com.apple.finder  ShowHardDrivesOnDesktop  bool  false  # no disks on the desktop
+com.apple.finder  ShowExternalHardDrivesOnDesktop  bool  false  # no external disks
+com.apple.finder  ShowRemovableMediaOnDesktop  bool  false  # no removable media
+com.apple.finder  ShowMountedServersOnDesktop  bool?  false  # no servers
+com.apple.desktopservices  DSDontWriteNetworkStores  bool  true  # no .DS_Store on network folders
+com.apple.desktopservices  DSDontWriteUSBStores  bool  true  # nor on USB disks
+
+[Sound]
+NSGlobalDomain  com.apple.sound.beep.sound  string  /System/Library/Sounds/Tink.aiff  # alert sound
+NSGlobalDomain  com.apple.sound.beep.feedback  int?  0  # no sound when the volume changes
+
+[Screenshot toolbar > Options]
+com.apple.screencapture  target  string  clipboard  # screenshots go to the clipboard
+
+[Lock Screen]
+host:com.apple.screensaver  idleTime  int  0  # no screen saver
+
+[General > Software Update]
+/Library/Preferences/com.apple.SoftwareUpdate  AutomaticallyInstallMacOSUpdates  bool  false  # an update never restarts the Mac by itself
+/Library/Preferences/com.apple.SoftwareUpdate  AutomaticDownload  bool?  true  # but it downloads
+/Library/Preferences/com.apple.SoftwareUpdate  CriticalUpdateInstall  bool?  true  # and security data installs
+/Library/Preferences/com.apple.SoftwareUpdate  ConfigDataInstall  bool?  true  # the same, system data
+
+[Restart dialog]
+com.apple.loginwindow  TALLogoutSavesState  bool  false  # don't reopen windows after a restart

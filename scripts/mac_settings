@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Otávio Miranda
+"""mac_settings: put a Mac on the settings in config/macos-settings.list.
+
+  mac_settings check          show what differs; changes nothing
+  mac_settings apply          change only what differs, then say what to do next
+  mac_settings apply FILE     use FILE alone (how an apply is undone, below)
+
+A Mac that differs on purpose says so in ~/.config/mac-settings.list. The
+list's header has the format of both files.
+
+apply first saves what it is about to change, in the same format, under
+~/.local/state/mac-settings/, and prints the command that puts it back. Each
+value is read again after the write: macOS can refuse one in silence (Full Disk
+Access missing for this terminal), and that one is printed with the place to
+set it by hand. Log out and in to see it all. sudo asks for a password only when
+a system setting differs.
+
+What no script can set on a new Mac: FileVault, Touch ID, the Apple account, the
+privacy consents (they show up as each app asks), the lock screen's password
+delay, Night Shift, and what each app keeps in its own settings.
+
+Exit status: 0 nothing differs, 1 something does (or was refused), 2 wrong usage
+or a broken list. Test: python3 -m unittest tests.test_mac_settings
+"""
+
+# Runs on a new Mac with Apple's own Python 3.9: standard library only.
+
+from __future__ import annotations
+
+import math
+import os
+import plistlib
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, NamedTuple, NoReturn, cast
+
+LIST = Path(__file__).resolve().parents[1] / "config/macos-settings.list"
+LOCAL = Path.home() / ".config/mac-settings.list"
+BACKUPS = Path.home() / ".local/state/mac-settings"
+CONTAINERS = Path.home() / "Library/Containers"
+
+INDEX = "@spotlight-index"
+UNSET = None
+TYPES = ("bool", "int", "float", "string", "has", "plist", "unset", "skip")
+NO_VALUE = ("unset", "skip")
+
+
+class Setting(NamedTuple):
+  section: str
+  domain: str
+  key: str
+  kind: str
+  value: Any
+  unset_matches: bool
+  about: str
+
+  @property
+  def name(self) -> str:
+    return f"{self.domain} {self.key}"
+
+
+class ListError(Exception):
+  pass
+
+
+Settings = dict[tuple[str, ...], Setting]
+
+
+def parse_value(kind: str, text: str) -> Any:  # noqa: ANN401
+  if kind == "bool":
+    return {"true": True, "false": False}[text]
+  if kind == "plist":
+    return plistlib.loads(f"<plist>{text}</plist>".encode())
+  return {"int": int, "float": float}.get(kind, str)(text)
+
+
+def parse_line(line: str, section: str) -> Setting:
+  fields = shlex.split(line, comments=True)
+  about = line.rpartition("  # ")[2].strip() if "  # " in line else ""
+  domain, key, kind = fields[:3]
+  unset_matches = kind.endswith("?")
+  kind = kind.rstrip("?")
+  if kind not in TYPES or len(fields) != (3 if kind in NO_VALUE else 4):
+    raise ValueError(line)
+  value = None if kind in NO_VALUE else parse_value(kind, fields[3])
+  return Setting(section, domain, key, kind, value, unset_matches, about)
+
+
+def read_list(path: Path) -> Settings:
+  settings: Settings = {}
+  section = ""
+  for number, line in enumerate(path.read_text().splitlines(), 1):
+    text = line.strip()
+    if not text or text.startswith("#"):
+      continue
+    if text.startswith("["):
+      section = text.strip("[]")
+      continue
+    try:
+      setting = parse_line(text, section)
+    except (ValueError, KeyError, plistlib.InvalidFileException) as e:
+      msg = f"{path}:{number}: can't read this line: {text}"
+      raise ListError(msg) from e
+    identity = (setting.domain, setting.key)
+    if setting.kind == "has":
+      identity += (setting.value,)
+    if identity in settings:
+      msg = f"{path}:{number}: listed twice: {setting.name}"
+      raise ListError(msg)
+    settings[identity] = setting
+  return settings
+
+
+def load(only: Path | None) -> list[Setting]:
+  if only:
+    return list(read_list(only).values())
+  settings = read_list(LIST)
+  if LOCAL.exists():
+    for identity, own in read_list(LOCAL).items():
+      shared = settings.get(identity)
+      settings[identity] = own._replace(section=shared.section) if shared else own
+  return [s for s in settings.values() if s.kind != "skip"]
+
+
+def run(*command: str) -> subprocess.CompletedProcess[bytes]:
+  return subprocess.run(command, capture_output=True, check=False)  # noqa: S603
+
+
+def defaults(domain: str, action: str, *args: str) -> list[str]:
+  host = ["-currentHost"] if domain.startswith("host:") else []
+  sudo = ["sudo"] if domain.startswith("/") and action != "export" else []
+  name = domain[len("host:") :] if host else domain
+  return [*sudo, "defaults", *host, action, name, *args]
+
+
+class Mac:
+  """What this Mac has now. Each domain is read once until forget()."""
+
+  def __init__(self) -> None:
+    self.domains: dict[str, dict[str, Any]] = {}
+
+  def forget(self) -> None:
+    self.domains = {}
+
+  def domain(self, name: str) -> dict[str, Any]:
+    if name not in self.domains:
+      result = run(*defaults(name, "export", "-"))
+      if result.returncode != 0:
+        sys.exit(f"mac_settings: can't read {name}: {result.stderr.decode().strip()}")
+      self.domains[name] = plistlib.loads(result.stdout)
+    return self.domains[name]
+
+  def unreadable(self, name: str) -> bool:
+    """macOS answers an empty domain when it won't show a sandboxed app's own."""
+    return not self.domain(name) and (CONTAINERS / name).exists()
+
+  def value(self, setting: Setting) -> Any:  # noqa: ANN401
+    if setting.domain == INDEX:
+      status = run("mdutil", "-s", setting.key).stdout.decode()
+      return "Indexing enabled" in status
+    found: Any = self.domain(setting.domain)
+    for part in setting.key.split(">"):
+      if not isinstance(found, dict) or part not in found:
+        return UNSET
+      found = found[part]  # pyright: ignore[reportUnknownVariableType]
+    return found  # pyright: ignore[reportUnknownVariableType]
+
+
+def matches(setting: Setting, now: Any) -> bool:  # noqa: ANN401
+  if now is UNSET:
+    return setting.unset_matches or setting.kind == "unset"
+  if setting.kind == "unset":
+    return False
+  if setting.kind == "has":
+    return isinstance(now, list) and setting.value in now
+  if setting.kind in ("bool", "int", "float"):
+    # macOS itself writes one setting as true, 1 or 1.0, depending on the pane.
+    return isinstance(now, (bool, int, float)) and math.isclose(
+      now, setting.value, abs_tol=1e-6
+    )
+  return bool(now == setting.value)
+
+
+def show(value: Any) -> str:  # noqa: ANN401
+  if value is UNSET:
+    return "not set"
+  if isinstance(value, bool):
+    return "on" if value else "off"
+  if isinstance(value, float):
+    return f"{value:g}"
+  if isinstance(value, (list, dict)):
+    return f"{len(value)} items"  # pyright: ignore[reportUnknownArgumentType]
+  return str(value)
+
+
+def describe(setting: Setting, now: Any) -> str:  # noqa: ANN401
+  if setting.kind == "has":
+    change = "missing from the list"
+  else:
+    if setting.kind == "bool" and isinstance(now, (int, float)):
+      now = bool(now)
+    want = UNSET if setting.kind == "unset" else setting.value
+    change = f"{show(now)} -> {show(want)}"
+  about = f"{setting.about}: " if setting.about else ""
+  name = f"{setting.name} {setting.value}" if setting.kind == "has" else setting.name
+  return f"  {about}{change}  ({name})"
+
+
+def print_settings(settings: list[Setting], mac: Mac) -> None:
+  section = None
+  for setting in settings:
+    if setting.section != section:
+      section = setting.section
+      print(f"\n{section}" if section else "")
+    print(describe(setting, mac.value(setting)))
+
+
+def fragment(value: Any) -> str:  # noqa: ANN401
+  """Return the value as the one-line XML that `defaults write` takes."""
+  xml = plistlib.dumps(value, sort_keys=False).decode()
+  body = re.sub(r"^.*?<plist[^>]*>|</plist>\s*$", "", xml, flags=re.DOTALL)
+  return re.sub(r">\n\t*<", "><", body.strip("\n")).replace("\n", "&#10;")
+
+
+def backup_line(setting: Setting, now: Any) -> str:  # noqa: ANN401
+  line = f"{shlex.quote(setting.domain)} {shlex.quote(setting.key)}"
+  if setting.domain == INDEX:
+    return f"{line} bool {str(now).lower()}"
+  if now is UNSET:
+    return f"{line} unset"
+  return f"{line} plist {shlex.quote(fragment(now))}"
+
+
+def save_backup(changes: list[Setting], mac: Mac) -> Path:
+  BACKUPS.mkdir(parents=True, exist_ok=True, mode=0o700)
+  path = BACKUPS / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.list"
+  lines = dict.fromkeys(backup_line(s, mac.value(s)) for s in changes)
+  with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+    f.write("# What an apply replaced. To put it back: mac_settings apply FILE\n")
+    f.write("\n".join(lines) + "\n")
+  return path
+
+
+def write(setting: Setting, mac: Mac) -> None:
+  """Write one setting; the caller reads it back, so a failure shows there."""
+  if setting.domain == INDEX:
+    run("sudo", "mdutil", "-a", "-i", "on" if setting.value else "off")
+    return
+  top, *path = setting.key.split(">")
+  if setting.kind == "unset" and not path:
+    run(*defaults(setting.domain, "delete", top))
+    return
+  value = setting.value
+  if setting.kind == "has":
+    now = mac.value(setting)
+    value = [*cast("list[Any]", now if isinstance(now, list) else []), value]
+  if path:
+    # The rest of the dictionary goes back as it was.
+    whole = mac.domain(setting.domain).get(top, {})
+    inner = whole
+    for part in path[:-1]:
+      inner = inner.setdefault(part, {})
+    if setting.kind == "unset":
+      inner.pop(path[-1], None)
+    else:
+      inner[path[-1]] = value
+    value = whole
+  run(*defaults(setting.domain, "write", top, fragment(value)))
+
+
+def differing(settings: list[Setting], mac: Mac) -> list[Setting]:
+  return [s for s in settings if not matches(s, mac.value(s))]
+
+
+def check(settings: list[Setting], mac: Mac) -> int:
+  hidden = {
+    s.domain for s in settings if s.domain != INDEX and mac.unreadable(s.domain)
+  }
+  for domain in sorted(hidden):
+    print(f"Can't read {domain} here: this terminal needs Full Disk Access.")
+  changes = [s for s in differing(settings, mac) if s.domain not in hidden]
+  if changes:
+    print("Now -> in the list:")
+    print_settings(changes, mac)
+  print(f"\n{len(changes)} of {len(settings)} settings differ.")
+  return 1 if changes or hidden else 0
+
+
+def apply(settings: list[Setting], mac: Mac) -> int:
+  changes = differing(settings, mac)
+  if not changes:
+    print("Nothing to change.")
+    return 0
+  needs_root = any(s.domain == INDEX or s.domain.startswith("/") for s in changes)
+  if needs_root and subprocess.run(["sudo", "true"], check=False).returncode:  # noqa: S607
+    sys.exit("mac_settings: sudo refused; nothing was changed.")
+  backup = save_backup(changes, mac)
+  print_settings(changes, mac)
+  for setting in changes:
+    mac.forget()
+    write(setting, mac)
+  mac.forget()
+  refused = differing(changes, mac)
+  print(f"\n{len(changes) - len(refused)} changed. Log out and in to see them all.")
+  print(f"To undo: mac_settings apply {shlex.quote(str(backup))}")
+  if refused:
+    print(
+      f"\nmacOS refused {len(refused)}. Give this terminal Full Disk Access and run it"
+      " again, or set them by hand in System Settings:"
+    )
+    print_settings(refused, mac)
+    return 1
+  return 0
+
+
+def usage(status: int) -> NoReturn:
+  print((__doc__ or "").strip(), file=sys.stderr if status else sys.stdout)
+  sys.exit(status)
+
+
+def main(args: list[str]) -> int:
+  if args[:1] in (["-h"], ["--help"]):
+    usage(0)
+  most = {"check": 1, "apply": 2}
+  if not args or len(args) > most.get(args[0], 0):
+    usage(2)
+  if sys.platform != "darwin" and "MAC_SETTINGS_TEST" not in os.environ:
+    print("mac_settings: only on macOS", file=sys.stderr)
+    return 2
+  try:
+    settings = load(Path(args[1]) if len(args) > 1 else None)
+  except (ListError, OSError) as e:
+    print(f"mac_settings: {e}", file=sys.stderr)
+    return 2
+  return (check if args[0] == "check" else apply)(settings, Mac())
+
+
+if __name__ == "__main__":
+  sys.exit(main(sys.argv[1:]))

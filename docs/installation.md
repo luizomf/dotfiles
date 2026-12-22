@@ -64,6 +64,12 @@ The installer ends with `scripts/release_cooldown apply`: package managers skip
 versions under 7 days old. It runs after the Mason bootstrap because Mason
 installs exact npm versions; rerun it by hand on an existing host.
 
+On a new Mac, run `scripts/mac_settings apply` by hand after the installer: it
+sets what `config/macos-settings.list` holds (Dock, Finder, trackpad, zoom,
+Siri, Spotlight) and saves the old values first. `scripts/mac_settings check`
+shows what differs on any Mac. The installer doesn't call it, since it changes
+the desktop of whoever runs it.
+
 `homebrew/Brewfile` is a small Ruby reader of the catalog, so
 `brew bundle --file=~/dotfiles/homebrew/Brewfile` works on macOS. Never run
 `brew bundle dump --force` over it.
