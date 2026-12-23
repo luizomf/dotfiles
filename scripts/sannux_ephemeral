@@ -202,8 +202,8 @@ mkdir -p "$tmp_workspace"
 # the fixed container workspace through the ephemeral Git configuration.
 git config --file "$tmp_home/.gitconfig" --add safe.directory /workspace
 
-host_git_name="$(git config --global --get user.name || true)"
-host_git_email="$(git config --global --get user.email || true)"
+host_git_name="$(git config --global --includes --get user.name || true)"
+host_git_email="$(git config --global --includes --get user.email || true)"
 if [[ -n "$host_git_name" && -n "$host_git_email" ]]; then
   git config --file "$tmp_home/.gitconfig" user.name "$host_git_name"
   git config --file "$tmp_home/.gitconfig" user.email "$host_git_email"
