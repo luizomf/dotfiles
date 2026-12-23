@@ -103,6 +103,23 @@ class AlertTests(unittest.TestCase):
     self.assertIn("omqueue output read art-1", alert["body"])
     self.assertLess(len(json.dumps(alert["context"])), 16 * 1024)
 
+  def test_a_job_that_reported_itself_is_not_reported_twice(self):
+    watch = load_watch()
+
+    def reported(stderr: str, **outcome: object) -> bool:
+      output = {"stderr": {"availability": "available", "first": {"text": stderr}}}
+      return watch.reported_itself(
+        {"attempts": [{"outcome": outcome, "output": output}]}
+      )
+
+    said = f"boom\n{watch.REPORTED_LINE}\none more line\n"
+    self.assertTrue(reported(said, exitCode=65))
+    self.assertFalse(reported(said, exitCode=None, exitSignal="SIGKILL"))
+    self.assertFalse(reported("boom\n", exitCode=65))
+    self.assertFalse(reported(f"echo {watch.REPORTED_LINE}\n", exitCode=65))
+    self.assertFalse(reported(said + "x\n" * 30, exitCode=65))
+    self.assertFalse(watch.reported_itself({}))
+
   def test_non_ascii_stderr_fits_the_inbox_context_in_bytes(self):
     lines = [f"{i:02d} " + "日本語" * 130 for i in range(25)]
     alert = self.alert("\n".join(lines))

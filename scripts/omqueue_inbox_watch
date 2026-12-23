@@ -11,7 +11,13 @@ alert per new failure: label, outcome, exit code and the commands to inspect
 it in the body, the last stderr lines in context.stderr_tail (one per item).
 A Job cancelled by a person is not a failure. Labels starting with "try-" are
 an agent's own trial runs (bq --label try-foo -- just check): never posted, the
-agent reads the result with omqueue_follow.
+agent reads the result with omqueue_follow. A Job that posts its own failure
+says so by printing, once the inbox took it, the line
+
+  omqueue-inbox-watch: already reported
+
+among its last 20 stderr lines: if it then exits by itself, it isn't posted
+again. Killed by a signal, or no line, and the alert comes from here.
 
 The dedupe_key is per host and label, so a Job failing every hour is one inbox
 message with a repeat count until it is marked done. With omq, an unhealthy
@@ -69,6 +75,7 @@ ALWAYS_SKIP = {OWN_LABEL, "sannux-update-smoke"}
 # Labels with this prefix are an agent's own trial runs, never alerted.
 TRIAL_PREFIX = "try-"
 DEFAULT_SKIP = ""
+REPORTED_LINE = "omqueue-inbox-watch: already reported"
 STATES = "failed,unknown"
 PAGE_LIMIT = 200
 MAX_PAGES = 10
@@ -513,6 +520,15 @@ def is_skipped(label: object, skip: set[str]) -> bool:
   return label in skip or label.startswith(TRIAL_PREFIX)
 
 
+def reported_itself(detail: Json) -> bool:
+  """Whether the Job said it posted its own failure, and then exited by itself."""
+  attempts: list[Any] = detail.get("attempts") or [None]
+  attempt = obj(attempts[-1])
+  if obj(attempt.get("outcome")).get("exitCode") is None:
+    return False
+  return REPORTED_LINE in stderr_tail(obj(obj(attempt.get("output")).get("stderr")))
+
+
 def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
   queue = host_queue()
   try:
@@ -555,7 +571,11 @@ def watch_jobs(
       if posted >= MAX_POSTS or time.monotonic() - started > RUN_BUDGET:
         break
       try:
-        alert = build_alert(job, queue.job_detail(job["jobId"]), host, queue)
+        detail = queue.job_detail(job["jobId"])
+        if reported_itself(detail):
+          seen.add(queue.job_key(job))
+          continue
+        alert = build_alert(job, detail, host, queue)
       except Exception as error:  # noqa: BLE001 - one bad Job must not block the rest.
         warn(f"job {job.get('jobId')}: details unavailable ({type(error).__name__})")
         alert = minimal_alert(job, host, error, queue)
