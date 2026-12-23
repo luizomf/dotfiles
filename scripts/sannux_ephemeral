@@ -6,6 +6,10 @@ set -euo pipefail
 # echo "Testing. Please, answer: 'OK'" | sannux_ephemeral claude-code --no-session-persistence --dangerously-skip-permissions -p - 2>/dev/null
 # sannux_ephemeral --refresh-pi-resources  # Sync host Pi extensions, skills, AGENTS.md
 # sannux_ephemeral pi --shell              # Open Bash with the same ephemeral mounts
+#
+# SANNUX_THROWAWAY_WORKSPACE=1  /workspace is an empty folder deleted with the run,
+#                               not CURDIR: for runs that read untrusted text, so
+#                               none can leave a file (a CLAUDE.md) for the next.
 
 CURDIR="${CURDIR:-"$(pwd)"}"
 
@@ -186,6 +190,11 @@ tmp_workspace="$CURDIR"
 
 # THE HOME WILL BE REMOVED AFTER DONE
 trap 'rm -rf "$tmp_home"' EXIT
+
+if [[ "${SANNUX_THROWAWAY_WORKSPACE:-0}" == 1 ]]; then
+  tmp_workspace="$(mktemp -d "${ephemeral_home_root}/run.XXXXXX")"
+  trap 'rm -rf "$tmp_home" "$tmp_workspace"' EXIT
+fi
 
 mkdir -p "$tmp_workspace"
 

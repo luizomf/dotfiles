@@ -138,6 +138,36 @@ class SannuxEphemeralTests(unittest.TestCase):
     self.assertEqual(stat.S_IMODE(ephemeral_root.stat().st_mode), 0o700)
     self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
+  def test_a_throwaway_workspace_replaces_the_shared_one_and_goes(self) -> None:
+    (self.workspace / "CLAUDE.md").write_text("planted", encoding="utf-8")
+
+    for variables, shared in (
+      ({"SANNUX_THROWAWAY_WORKSPACE": "1"}, False),
+      ({"SANNUX_THROWAWAY_WORKSPACE": "1"}, False),
+      ({"SANNUX_THROWAWAY_WORKSPACE": "0"}, True),
+      ({}, True),
+    ):
+      result = self.run_script("pi", "--list-models", **variables)
+      self.assertEqual(result.returncode, 0, result.stderr)
+      [mount] = [
+        argument
+        for argument in self.docker_invocations()[-1]
+        if argument.endswith(":/workspace")
+      ]
+      workspace = Path(mount.removesuffix(":/workspace"))
+      self.assertEqual(workspace == self.workspace, shared)
+      self.assertEqual(workspace.exists(), shared)
+
+    workspaces = {
+      argument
+      for call in self.docker_invocations()
+      for argument in call
+      if argument.endswith(":/workspace")
+    }
+    self.assertEqual(len(workspaces), 3, "each throwaway run has its own")
+    self.assertEqual(list(Path(f"{self.pi_home}.ephemeral-runs").iterdir()), [])
+    self.assertEqual((self.workspace / "CLAUDE.md").read_text("utf-8"), "planted")
+
   def test_pi_ephemeral_uses_its_own_login(self) -> None:
     (self.pi_home / ".pi/agent").mkdir(parents=True)
     auth = self.pi_home / ".pi/agent/auth.json"
