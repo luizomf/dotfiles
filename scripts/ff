@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# ff: convert every video in a folder to an MP4 that Apple TV and iPhone play
+# without transcoding: HEVC video (tagged hvc1) and AAC audio. HDR stays HDR:
+# the source's 10 bits and colors (HLG, PQ) are kept.
+#
+# Usage: ff [options] [folder]     (default: the current folder)
+#
+#   ff                    convert the mov, mkv, mp4, m4v and webm files here
+#   ff --quality 60 trip  better and bigger files, from the folder trip
+#   ff --copy             video already HEVC or H.264: only repack it, fast
+#
+# clip.mov becomes clip.OM.mp4 beside it. Originals are never touched, and an
+# output that already exists is skipped: delete it to convert that file again.
+#
+# Options:
+#   -q, --quality N  1 to 100, higher = better and bigger (default 45). A 4K60
+#                    phone clip of 54 Mbit/s became: 45 -> 19 Mbit/s,
+#                    55 -> 49, 60 -> 64, 70 -> 150
+#   --copy           keep the video stream as it is, convert only the audio
+#   --loudnorm       also even out the loudness, in one pass (`norm` does it
+#                    better, in two)
+#   --subs           keep text subtitles (image ones, such as PGS, fail)
+#   -h, --help       show this help
+#
+# Needs macOS (it encodes on the Mac's video chip) and ffmpeg.
+
+set -euo pipefail
+
+quality=45 copy=0 loudnorm=0 subs=0 folder=""
+
+die() { echo "ff: $*" >&2; exit 1; }
+misuse() { echo "ff: $* (see ff --help)" >&2; exit 2; }
+
+options=1
+while (($#)); do
+  if ((options)) && [[ $1 == -* ]]; then
+    case $1 in
+      -h | --help)
+        sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+        exit 0
+        ;;
+      -q | --quality)
+        [[ ${2:-} =~ ^([1-9][0-9]?|100)$ ]] ||
+          misuse "$1 needs a whole number from 1 to 100, got '${2:-}'"
+        quality=$2
+        shift
+        ;;
+      --copy) copy=1 ;;
+      --loudnorm) loudnorm=1 ;;
+      --subs) subs=1 ;;
+      --) options=0 ;;
+      *) misuse "unknown option: $1" ;;
+    esac
+  else
+    [[ -z $folder ]] || misuse "one folder at a time, got '$folder' and '$1'"
+    [[ -d $1 ]] || misuse "not a folder: '$1'"
+    folder=$1
+  fi
+  shift
+done
+
+[[ $(uname) == Darwin ]] ||
+  die "needs macOS: it encodes with hevc_videotoolbox, the Mac's video chip"
+for tool in ffmpeg ffprobe; do
+  command -v "$tool" >/dev/null ||
+    die "$tool isn't installed; nothing was done (brew install ffmpeg)"
+done
+
+folder=${folder:-.}
+CDPATH='' cd -- "$folder"
+shopt -s nullglob nocaseglob
+inputs=()
+for input in *.{mov,mkv,mp4,m4v,webm}; do
+  [[ $input == *.OM.* ]] || inputs+=("$input")
+done
+((${#inputs[@]})) ||
+  die "no video to convert in '$folder' (mov, mkv, mp4, m4v or webm)"
+
+# First value of a field of the video stream; empty when there is none.
+probe() {
+  ffprobe -v error -select_streams v:0 -show_entries "stream=$1" \
+    -of default=nw=1:nk=1 "./$2" 2>/dev/null | sed -n 1p || true
+}
+
+# Each file is written in a hidden folder and renamed when complete, so a
+# partial one is never taken for done.
+work=$(mktemp -d ./.ff.XXXXXX)
+trap 'rm -f "$work/out.mp4"; rmdir "$work"' EXIT
+trap 'exit 130' INT # Ctrl-C ends the batch, not only the current file
+
+failed=0
+for input in "${inputs[@]}"; do
+  output="${input%.*}.OM.mp4"
+  if [[ -e $output ]]; then
+    echo "!! $input: $output already exists, skipped" >&2
+    continue
+  fi
+
+  codec=$(probe codec_name "$input")
+  if [[ -z $codec ]]; then
+    echo "!! $input: no video found in it (broken file?), skipped" >&2
+    failed=1
+    continue
+  fi
+
+  if ((copy)); then
+    video=(-c:v copy)
+    [[ $codec == hevc ]] && video+=(-tag:v hvc1)
+  else
+    video=(-c:v hevc_videotoolbox -q:v "$quality" -tag:v hvc1)
+    if [[ $(probe pix_fmt "$input") == *1[0246][lb]e ]]; then
+      video+=(-profile:v main10 -pix_fmt p010le)
+    else
+      video+=(-profile:v main -pix_fmt yuv420p)
+    fi
+    # Keep the source's color labels (HLG = arib-std-b67, PQ = smpte2084).
+    for pair in color_range:color_range color_primaries:color_primaries \
+      color_transfer:color_trc color_space:colorspace; do
+      value=$(probe "${pair%%:*}" "$input")
+      [[ -n $value && $value != unknown ]] && video+=("-${pair##*:}" "$value")
+    done
+  fi
+
+  audio=(-c:a aac -b:a 256k -ar 48000)
+  ((loudnorm)) && audio+=(-af "loudnorm=I=-16:TP=-1.5:LRA=11")
+
+  subtitles=(-sn)
+  ((subs)) && subtitles=(-map '0:s?' -c:s mov_text)
+
+  echo ">> $input -> $output"
+  if ffmpeg -nostdin -hide_banner -loglevel warning -stats -y \
+    -fflags +genpts -hwaccel videotoolbox -i "./$input" \
+    -map 0:v:0 -map '0:a?' "${subtitles[@]}" \
+    "${video[@]}" "${audio[@]}" \
+    -movflags +faststart \
+    "$work/out.mp4"; then
+    mv -n "$work/out.mp4" "$output" || true
+    if [[ -e $work/out.mp4 ]]; then
+      echo "!! $input: $output appeared meanwhile, kept that one" >&2
+      failed=1
+    fi
+  else
+    echo "!! $input: ffmpeg failed, nothing written" >&2
+    failed=1
+  fi
+  rm -f "$work/out.mp4"
+done
+exit "$failed"

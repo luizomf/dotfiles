@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# norm: even out loudness across files, like YouTube's "Stable volume", so a
+# playlist doesn't jump between too loud and too quiet.
+#
+# Usage: norm [options] file...
+#
+#   norm *.mkv                 every video here, to YouTube's loudness
+#   norm --target -18 film.mp4 softer
+#   norm --no-leveler *.flac   music: one fixed gain, its dynamics stay
+#
+# It writes a new file beside each one and never touches the original:
+#   video           name.NORM.mkv
+#   lossy audio     name.NORM.mka
+#   lossless audio  name.NORM.flac
+# An output that already exists is skipped: delete it to redo that file.
+#
+# Video, subtitles, chapters, attachments and tags are copied; only the audio
+# is encoded again (AAC 256k, or FLAC when it was lossless). Every audio track
+# is measured after a gentle leveler, then gets one fixed gain to reach the
+# target and a limiter against peaks.
+#
+# Options:
+#   --target LUFS  loudness to reach (default -14, YouTube's; -16 to -18 is
+#                  softer)
+#   --peak DB      limiter ceiling, -24 to 0 (default -1.5)
+#   --max-gain N   how far the leveler may raise quiet passages, 1 to 100
+#                  times (default 8, which is +18 dB). Lower it if quiet parts
+#                  pump or bring up hiss
+#   --no-leveler   only the fixed gain and the limiter
+#   -h, --help     show this help
+#
+# Needs ffmpeg.
+
+set -euo pipefail
+
+target=-14 peak=-1.5 max_gain=8 leveler=1
+
+misuse() { echo "norm: $* (see norm --help)" >&2; exit 2; }
+
+# number OPTION VALUE MIN MAX: refuse a value that isn't a number in the range.
+number() {
+  if ! [[ $2 =~ ^-?[0-9]+(\.[0-9]+)?$ ]] ||
+    ! awk -v n="$2" -v a="$3" -v b="$4" 'BEGIN { exit !(n >= a && n <= b) }'
+  then
+    misuse "$1 needs a number from $3 to $4, got '$2'"
+  fi
+}
+
+files=() given=0 options=1
+while (($#)); do
+  if ((options)) && [[ $1 == -* ]]; then
+    case $1 in
+      -h | --help)
+        sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+        exit 0
+        ;;
+      --target)
+        number "$1" "${2:-}" -60 0
+        target=$2
+        shift
+        ;;
+      --peak)
+        number "$1" "${2:-}" -24 0
+        peak=$2
+        shift
+        ;;
+      --max-gain)
+        number "$1" "${2:-}" 1 100
+        max_gain=$2
+        shift
+        ;;
+      --no-leveler) leveler=0 ;;
+      --) options=0 ;;
+      *) misuse "unknown option: $1" ;;
+    esac
+  else
+    [[ -f $1 ]] || misuse "no such file: '$1'"
+    given=1
+    [[ ${1##*/} == *.NORM.* ]] || files+=("$1") # our own output
+  fi
+  shift
+done
+((given)) || misuse "which files?"
+((${#files[@]})) || misuse "nothing to do, only .NORM. files, its own output"
+
+for tool in ffmpeg ffprobe; do
+  command -v "$tool" >/dev/null || {
+    echo "norm: $tool isn't installed; nothing was done (install ffmpeg)" >&2
+    exit 1
+  }
+done
+
+level=anull
+((leveler)) && level="dynaudnorm=f=150:g=15:p=0.9:m=$max_gain:b=1"
+
+aac=aac # macOS has a better encoder, aac_at
+[[ $(ffmpeg -hide_banner -encoders 2>/dev/null) == *" aac_at "* ]] && aac=aac_at
+
+probe() { # probe FILE STREAMS ENTRIES: one value per line
+  ffprobe -v error -select_streams "$2" -show_entries "$3" \
+    -of default=nw=1:nk=1 "$1" 2>/dev/null || true
+}
+
+# Integrated loudness (LUFS) of audio track $2 after the leveler. ebur128
+# measures the same as loudnorm, many times faster. Silence reads as -70.
+measure() {
+  { ffmpeg -nostdin -hide_banner -nostats -i "$1" -map "0:a:$2" \
+    -af "$level,ebur128=framelog=quiet" -f null - 2>&1 || true; } |
+    awk '/Integrated loudness/ { f = 1 } f && $1 == "I:" { print $2; f = 0 }'
+}
+
+# Each file is written in a hidden folder and renamed when complete, so a
+# partial one is never taken for done.
+work="" partial=""
+cleanup() {
+  [[ -z $partial ]] || rm -f "$partial"
+  [[ -z $work ]] || rmdir "$work"
+  work="" partial=""
+}
+trap cleanup EXIT
+trap 'exit 130' INT # Ctrl-C ends the batch, not only the current file
+
+failed=0
+for file in "${files[@]}"; do
+  name=${file##*/}
+  # With a slash, so ffmpeg never takes a name for an option or a protocol.
+  in=$file
+  [[ $in == */* ]] || in=./$in
+  dir=${in%/*}
+  stem=$dir/${name%.*}
+
+  codecs=()
+  while IFS= read -r codec; do
+    codecs+=("$codec")
+  done < <(probe "$in" a stream=codec_name)
+  if ((${#codecs[@]} == 0)); then
+    echo "!! $file: no audio, skipped" >&2
+    continue
+  fi
+  # Real video, not just cover art (an attached picture).
+  video=$(probe "$in" v stream_disposition=attached_pic | grep -c '^0$' || true)
+
+  dither=""
+  if ((video == 0)) &&
+    [[ ${codecs[0]} =~ ^(flac|alac|pcm_|wavpack|tta) ]]; then
+    out=$stem.NORM.flac
+    bits=$(probe "$in" a:0 stream=bits_per_raw_sample,bits_per_sample |
+      awk '/^(16|24|32)$/ && !found++')
+    if [[ $bits == 16 ]]; then
+      format=(-sample_fmt s16)
+      dither=",aresample=dither_method=triangular"
+    else
+      format=(-sample_fmt s32 -bits_per_raw_sample 24)
+    fi
+    # Cover art travels as an attached picture; tags copy by default.
+    args=(-map 0:a:0 -map '0:v?' -c:v copy -c:a flac "${format[@]}")
+    tracks=1
+  else
+    out=$stem.NORM.mka
+    ((video)) && out=$stem.NORM.mkv
+    # Everything but data streams (timecode, GPS), which Matroska can't hold,
+    # and cover art, which it would turn into a one-frame video track.
+    args=(-map 0 -map -0:d -map -0:disp:attached_pic
+      -c:v copy -c:t copy -c:a "$aac" -b:a 256k)
+    # MP4 text subtitles must become SRT in Matroska; the rest is copied.
+    s=0
+    while IFS= read -r codec; do
+      [[ $codec == mov_text ]] && codec=srt || codec=copy
+      args+=("-c:s:$s" "$codec")
+      s=$((s + 1))
+    done < <(probe "$in" s stream=codec_name)
+    tracks=${#codecs[@]}
+  fi
+
+  if [[ -e $out ]]; then
+    echo "!! $file: ${out##*/} already exists, skipped" >&2
+    continue
+  fi
+
+  # Pass 1: measure each track; pass 2 applies the same leveler plus its gain.
+  gains=() measured=0
+  for ((t = 0; t < tracks; t++)); do
+    lufs=$(measure "$in" "$t")
+    if awk -v l="$lufs" 'BEGIN { exit !(l != "" && l > -60) }'; then
+      gain=$(awk -v l="$lufs" -v i="$target" 'BEGIN { printf "%.2f", i - l }')
+      limiter="alimiter=limit=${peak}dB:level=false:asc=true"
+      args+=("-filter:a:$t" "$level,volume=${gain}dB,$limiter$dither")
+      gains+=("${gain}dB")
+      measured=$((measured + 1))
+    else
+      gains+=("silent") # encoded as it is
+    fi
+  done
+  if ((measured == 0)); then
+    echo "!! $file: can't measure loudness (silent or broken?), skipped" >&2
+    continue
+  fi
+
+  echo ">> $file -> ${out##*/} (gain ${gains[*]})"
+  work=$(mktemp -d "$dir/.norm.XXXXXX")
+  partial=$work/out.${out##*.}
+  if ffmpeg -nostdin -hide_banner -loglevel warning -stats -y \
+    -fflags +genpts -i "$in" "${args[@]}" "$partial"; then
+    mv -n "$partial" "$out" || true
+    if [[ -e $partial ]]; then
+      echo "!! $file: ${out##*/} appeared meanwhile, kept that one" >&2
+      failed=1
+    fi
+  else
+    echo "!! $file: ffmpeg failed, nothing written" >&2
+    failed=1
+  fi
+  cleanup
+done
+exit "$failed"

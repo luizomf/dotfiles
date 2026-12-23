@@ -64,6 +64,17 @@ _om_own_commands() {
       _arguments '--skip-pull[no Git updates, only files]' \
         '--sync-auth[also publish Pi logins from here]' \
         '--additional-hosts[hosts that only receive]:host:_hosts' ;;
+    ff)
+      _arguments '(-q --quality)'{-q,--quality}'[1 to 100, higher = better and bigger]:quality (default 45)' \
+        '--copy[keep the video as it is, convert only the audio]' \
+        '--loudnorm[also even out the loudness]' '--subs[keep text subtitles]' \
+        '1:folder:_files -/' ;;
+    norm)
+      _arguments '--target[loudness to reach]:LUFS (default -14)' \
+        '--peak[limiter ceiling]:dB (default -1.5)' \
+        '--max-gain[how far quiet passages may rise]:times (default 8)' \
+        '--no-leveler[only a fixed gain and the limiter, for music]' \
+        '*:file:_files' ;;
     secret-proxy)
       if (( CURRENT == 2 )); then
         _values command 'doctor[check everything, with the fix for each problem]' \
@@ -97,5 +108,5 @@ _om_own_commands() {
       fi ;;
   esac
 }
-compdef _om_own_commands sweep homedns sudo_for synchosts secret-proxy cred omq sannux
+compdef _om_own_commands sweep homedns sudo_for synchosts secret-proxy cred omq sannux ff norm
 return 0
