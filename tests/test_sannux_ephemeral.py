@@ -57,6 +57,9 @@ class SannuxEphemeralTests(unittest.TestCase):
                     if arg.endswith(":/home/agent"):
                         home = Path(arg.removesuffix(":/home/agent"))
                         auth = home / ".pi/agent/auth.json"
+                        gitconfig = home / ".gitconfig"
+                        copy = Path(os.environ["DOCKER_LOG"] + ".gitconfig")
+                        copy.write_text(gitconfig.read_text())
                         snapshot = auth.read_text() if auth.exists() else None
                         Path(os.environ["AUTH_SNAPSHOT"]).write_text(json.dumps(snapshot))
                         files = [str(p.relative_to(home)) for p in home.rglob("*")]
@@ -218,6 +221,20 @@ class SannuxEphemeralTests(unittest.TestCase):
         )
         self.assertEqual(run_home.parent, Path(f"{home}.ephemeral-runs"))
         self.assertFalse(run_home.exists())
+
+  def test_the_container_gets_an_identity_kept_in_an_included_file(self) -> None:
+    (self.home / ".gitconfig").write_text(
+      "[include]\n\tpath = ~/.gitconfig.local\n", encoding="utf-8"
+    )
+    (self.home / ".gitconfig.local").write_text(
+      "[user]\n\tname = Ada\n\temail = ada@example.com\n", encoding="utf-8"
+    )
+
+    result = self.run_script("pi", "--list-models")
+
+    self.assertEqual(result.returncode, 0, result.stderr)
+    seen = Path(f"{self.docker_log}.gitconfig").read_text(encoding="utf-8")
+    self.assertIn("email = ada@example.com", seen)
 
   def test_sannux_agent_home_replaces_the_templates_home(self) -> None:
     usual, clean = (self.root / "agent-homes" / name for name in ("agy", "agy-clean"))
