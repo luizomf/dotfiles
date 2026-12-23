@@ -68,6 +68,8 @@ vim.cmd([[
 -- highlight on yank
 vim.api.nvim_create_autocmd("TextYankPost", {
   callback = function()
-    vim.highlight.on_yank({ higroup = "IncSearch", timeout = 1000 })
+    -- hl_op replaced on_yank in Neovim 0.13
+    local highlight = vim.hl.hl_op or vim.hl.on_yank
+    highlight({ higroup = "IncSearch", timeout = 1000 })
   end,
 })
