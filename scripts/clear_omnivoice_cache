@@ -2,6 +2,20 @@
 
 set -euo pipefail
 
+case "${1:-}" in
+  '') ;;
+  -h | --help)
+    printf '%s\n' \
+      'Usage: clear_omnivoice_cache' \
+      'Delete the OmniVoice cache for good. No preview.'
+    exit 0
+    ;;
+  *)
+    printf 'clear_omnivoice_cache: takes no arguments, got: %s\n' "$1" >&2
+    exit 2
+    ;;
+esac
+
 export PROJECTS_DIR="${PROJECTS_DIR:-$HOME/Desktop/tutoriais_e_cursos}"
 export OMNIVOICE_DIR="${PROJECTS_DIR}/omnivoicetts"
 

@@ -84,8 +84,9 @@ if (( capture )); then
   # caller's timeout terminate SSH itself rather than just this wrapper.
   exec ssh -n -T -o BatchMode=yes -o ConnectTimeout=10 "$selected_host" "$cmd"
 fi
-ssh_options=()
-(( ! tty )) || ssh_options=(-t)
+# A host that is asleep or off fails in 10 s instead of the system's minutes.
+ssh_options=(-o ConnectTimeout=10)
+(( ! tty )) || ssh_options+=(-t)
 exit_status=0
 failures=()
 
@@ -94,7 +95,7 @@ for host in "${hosts[@]}"; do
   printf '\e[32mCommand:\e[0m \e[33m%s\e[0m\n\n' "$cmd"
   # cmd is intentionally one caller-supplied remote command, not a local script.
   # shellcheck disable=SC2029
-  if ssh ${ssh_options[@]+"${ssh_options[@]}"} "$host" "$cmd"; then
+  if ssh "${ssh_options[@]}" "$host" "$cmd"; then
     :
   else
     host_status=$?

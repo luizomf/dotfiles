@@ -16,7 +16,27 @@
 
 set -uo pipefail
 
+case "${1:-}" in
+  '') ;;
+  -h | --help)
+    printf '%s\n' \
+      'pullall: fast-forward every checkout this machine has: ~/dotfiles, the' \
+      'private ones under ~/sannux-data, and the projects in PROJECTS_DIR.' \
+      '' \
+      'Usage: pullall' \
+      '' \
+      'A checkout with local changes is skipped and named at the end; one failure' \
+      'does not stop the others. Exit status 1 when a pull failed.'
+    exit 0
+    ;;
+  *)
+    printf 'pullall: takes no arguments, got: %s (see pullall --help)\n' "$1" >&2
+    exit 2
+    ;;
+esac
+
 failures=()
+skipped_dirty=()
 adopt_detail=''
 updated=0
 dirty=0
@@ -39,6 +59,9 @@ finish() {
   fi
   printf '\npullall summary: %s updated, %s dirty, %s non-repository, %s local-only, %s failed.\n' \
     "$updated" "$dirty" "$non_repository" "$local_only" "${#failures[@]}"
+  for item in ${skipped_dirty[@]+"${skipped_dirty[@]}"}; do
+    printf '  not pulled, local changes: %s\n' "$item"
+  done
   for item in ${failures[@]+"${failures[@]}"}; do
     printf '  FAILED: %s\n' "$item"
   done
@@ -320,6 +343,7 @@ pull_repository() {
     if [[ -n "$status" ]] && ! adopt_upstream "$repository"; then
       printf 'Skipping %s (local changes%s).\n' "$repository" "${adopt_detail:+; $adopt_detail}"
       (( dirty += 1 ))
+      skipped_dirty+=("$repository")
       return
     fi
   else

@@ -2,6 +2,21 @@
 
 set -eo pipefail
 
+case "${1:-}" in
+  '') ;;
+  -h | --help)
+    printf '%s\n' \
+      'Usage: restart_terminal' \
+      'Reset this terminal. In a local tmux it also kills everything in this window' \
+      'and starts it again.'
+    exit 0
+    ;;
+  *)
+    printf 'restart_terminal: takes no arguments, got: %s\n' "$1" >&2
+    exit 2
+    ;;
+esac
+
 restart_terminal() {
   fc -W
   . "${HOME}"/dotfiles/zsh/.zshrc

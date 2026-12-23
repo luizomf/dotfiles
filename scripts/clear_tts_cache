@@ -2,6 +2,21 @@
 
 set -euo pipefail
 
+case "${1:-}" in
+  '') ;;
+  -h | --help)
+    printf '%s\n' \
+      'Usage: clear_tts_cache' \
+      'Delete the OmniVoice and EdgeTTS caches, finished Daily Paper TTS jobs and' \
+      'loudterm audio parts, for good. No preview.'
+    exit 0
+    ;;
+  *)
+    printf 'clear_tts_cache: takes no arguments, got: %s\n' "$1" >&2
+    exit 2
+    ;;
+esac
+
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ -n "${OM_PATHS_FILE:-}" || -z "${PROJECTS_DIR:-}" ]]; then
   # shellcheck source=/dev/null

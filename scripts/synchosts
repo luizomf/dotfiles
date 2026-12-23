@@ -23,17 +23,29 @@ for argument in "$@"; do
     sync_auth=1
   elif [[ "$argument" == '--skip-pull' ]]; then
     skip_pull=1
+  elif [[ "$argument" == -* && "$argument" != (--additional-hosts|-h|--help) ]]; then
+    print -u2 -r -- "${0:t}: unknown option: $argument. Nothing was synced; see ${0:t} --help."
+    exit 2
   else
     host_args+=("$argument")
   fi
 done
 set -- "${host_args[@]}"
+if (( $# )) && [[ "$1" != -* ]]; then
+  print -u2 -r -- "${0:t}: unexpected: $1. Extra hosts go after --additional-hosts. Nothing was synced."
+  exit 2
+fi
 if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
   print -r -- "Usage: ${0:t} [--skip-pull] [--sync-auth] [--additional-hosts HOST [HOST ...]]"
-  print -r -- 'Merge the main fleet, then publish to it and any receive-only additional hosts.'
-  print -r -- '--skip-pull skips Git repository updates (pullall), not main-host file collection.'
-  print -r -- '--sync-auth also publishes Pi auth files from this caller to trusted peers.'
-  print -r -- 'Keep consumers idle. Auth is never collected; absent files do not log peers out.'
+  print -r -- 'Give every home host the same files: collect them all here, the newest version'
+  print -r -- 'of each wins, then send the result to every host. It also pulls the Git'
+  print -r -- 'checkouts on each host. Close what writes to these files first.'
+  print -r -- ''
+  print -r -- '--skip-pull         no Git pulls; the files still travel, .git never does'
+  print -r -- '--sync-auth         also send Pi logins from this host to the others'
+  print -r -- '--additional-hosts  hosts that only receive, never collected from'
+  print -r -- ''
+  print -r -- 'The summary at the end names what failed; run it again after fixing that.'
   exit 0
 fi
 tmux_stage=''

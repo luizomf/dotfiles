@@ -2,11 +2,30 @@
 
 set -euo pipefail
 
-message=${1:-}
-if [[ -z "$message" ]]; then
-  printf 'Action cancelled: commit message is required.\n'
-  exit 0
-fi
+usage() {
+  printf '%s\n' \
+    'commit_dotfiles: commit everything in ~/dotfiles, push it, and pull it on' \
+    'every host. The repository is public: so is what you commit.' \
+    '' \
+    'Usage: commit_dotfiles MESSAGE...'
+}
+
+case "${1:-}" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  '')
+    usage >&2
+    exit 2
+    ;;
+  -*)
+    printf 'commit_dotfiles: unknown option: %s (nothing was committed)\n' "$1" >&2
+    exit 2
+    ;;
+esac
+# Unquoted words are one message, not a first word and lost ones.
+message="$*"
 
 readonly dotfiles_dir="${HOME}/dotfiles"
 readonly hosts=(m132 m4128 fedoraair)
@@ -40,7 +59,16 @@ fi
 
 git push
 
+behind=()
 for host in "${hosts[@]}"; do
   printf 'Updating %s...\n' "$host"
-  ssh -T -o BatchMode=yes "$host" 'git -C ~/dotfiles pull --ff-only'
+  ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$host" \
+    'git -C ~/dotfiles pull --ff-only' || behind+=("$host")
 done
+
+if (( ${#behind[@]} > 0 )); then
+  printf 'Pushed, but not pulled on: %s. When it answers, run pullall there.\n' \
+    "${behind[*]}" >&2
+  exit 1
+fi
+printf 'Pushed, and pulled on every host.\n'

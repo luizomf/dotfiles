@@ -86,13 +86,13 @@ clear_contents() {
 main() {
   local dry_run=false
   case "${1-}" in
-    --dry-run) dry_run=true ;;
+    -n|--dry-run) dry_run=true ;;
     -h|--help)
-      printf 'Usage: clear_projects [--dry-run]\n\nRemove all contents of .scratch and release in immediate projects\nand ~/dotfiles. Preserve the directories themselves.\nAlso prune unused local Docker build cache toward 5 GB.\n'
+      printf 'Usage: clear_projects [-n|--dry-run]\n\nRemove all contents of .scratch and release in immediate projects\nand ~/dotfiles. Preserve the directories themselves.\nAlso prune unused local Docker build cache toward 5 GB.\n'
       return 0
       ;;
     '') ;;
-    *) printf 'Unknown argument: %s\n' "$1" >&2; return 1 ;;
+    *) printf 'Unknown argument: %s (nothing was removed; see clear_projects --help)\n' "$1" >&2; return 1 ;;
   esac
   if [[ "$#" -gt 1 ]]; then
     printf 'Expected at most one argument\n' >&2

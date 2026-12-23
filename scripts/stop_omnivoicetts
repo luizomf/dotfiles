@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+case "${1:-}" in
+  '') ;;
+  -h | --help)
+    printf '%s\n' \
+      'Usage: stop_omnivoicetts' \
+      'Stop the OmniVoice TTS workers, then delete the TTS caches (clear_tts_cache).'
+    exit 0
+    ;;
+  *)
+    printf 'stop_omnivoicetts: takes no arguments, got: %s\n' "$1" >&2
+    exit 2
+    ;;
+esac
+
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 pattern='/[o]mnivoicetts'
 
@@ -24,7 +38,7 @@ signal_workers() {
 # Graceful stop first, then bounded escalation; never clear under a writer.
 if workers_running; then
   signal_workers -TERM
-  for attempt in 1 2 3 4 5; do
+  for _ in 1 2 3 4 5; do
     sleep 1
     workers_running || break
   done
