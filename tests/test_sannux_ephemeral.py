@@ -235,6 +235,7 @@ class SannuxEphemeralTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     seen = Path(f"{self.docker_log}.gitconfig").read_text(encoding="utf-8")
     self.assertIn("email = ada@example.com", seen)
+    self.assertIn("useConfigOnly = true", seen)
 
   def test_sannux_agent_home_replaces_the_templates_home(self) -> None:
     usual, clean = (self.root / "agent-homes" / name for name in ("agy", "agy-clean"))
