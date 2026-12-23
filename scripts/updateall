@@ -39,6 +39,15 @@ step() {
   (( result == 0 )) || failed+=("$current (exit $result)")
 }
 
+# Not `omz update`: after a real update it execs $ZSH_ARGZERO, this script, so
+# everything ran twice. Like it, note the day, or new shells stop to ask.
+update_oh_my_zsh() {
+  zsh -f "$ZSH/tools/upgrade.sh" -i -v default || return
+  zmodload zsh/datetime
+  print -r -- "LAST_EPOCH=$(( EPOCHSECONDS / 86400 ))" \
+    >| "${ZSH_CACHE_DIR:-$ZSH/cache}/.zsh-update"
+}
+
 trap 'print -u2 -r -- "updateall: stopped at: $current. Later steps did not run; run updateall again."; exit 130' INT TERM
 
 # At the top level, not in a function: .zshrc declares its variables there.
@@ -65,11 +74,7 @@ if have brew; then
     step sudo "$scripts/docker-noprompt"
   fi
 fi
-# Not `omz update`: after a real update it execs $ZSH_ARGZERO, this script, so
-# everything ran twice.
-if [[ -f "${ZSH:-}/tools/upgrade.sh" ]]; then
-  step zsh -f "$ZSH/tools/upgrade.sh" -i -v default
-fi
+if [[ -f "${ZSH:-}/tools/upgrade.sh" ]]; then step update_oh_my_zsh; fi
 if have brew; then step brew cleanup; fi
 
 if have uv; then

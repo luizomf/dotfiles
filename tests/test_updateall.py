@@ -26,7 +26,8 @@ class UpdateAllTests(unittest.TestCase):
     self.bin = self.home / "bin"
     scripts = self.home / "dotfiles/scripts"
     omz = self.home / "omz/tools"
-    for directory in (self.bin, scripts, omz):
+    self.omz_stamp = self.home / "omz/cache/.zsh-update"
+    for directory in (self.bin, scripts, omz, self.omz_stamp.parent):
       directory.mkdir(parents=True)
     # FAIL holds the start of the call that fails, "brew upgrade" for one.
     fake = (
@@ -72,6 +73,8 @@ class UpdateAllTests(unittest.TestCase):
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn("updateall: done", result.stdout.splitlines()[-1])
     self.assertEqual(self.calls().count("omz -i -v default"), 1)
+    # Without the stamp, the next shell stops at Oh My Zsh's update question.
+    self.assertRegex(self.omz_stamp.read_text(), r"^LAST_EPOCH=\d{5}\n$")
 
   def test_a_failed_step_is_named_and_stops_nothing(self) -> None:
     result = self.run_script(fail="brew upgrade")

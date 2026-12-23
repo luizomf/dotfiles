@@ -11,7 +11,7 @@
 # NOTAFTER (UTC), so it stops working at expiry even if a reboot kills the
 # timer. A background root timer then removes the file; each grant carries a
 # token, so an older timer never cuts a newer grant short. A file the timer
-# missed is inert, and `sudo_for --status` says so.
+# missed is inert, and the next grant or `sudo_for revoke` replaces or removes it.
 
 set -euo pipefail
 
@@ -24,7 +24,8 @@ usage() { sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'; }
 
 case "${1:-}" in
   status | --status)
-    # -n: a live grant needs no password, so asking for one is the answer.
+    # -n: a live grant needs no password, so asking for one is the answer. A
+    # leftover expired file, inert, is only seen while sudo's own cache lasts.
     if ! sudo -n true 2>/dev/null; then
       printf 'No temporary grant: sudo asks for your password.\n'
       exit 0
