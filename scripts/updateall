@@ -1,68 +1,96 @@
 #!/usr/bin/env zsh
+#
+# updateall — update this machine's tools and say what failed.
+#
+#   updateall    run every step below; a few minutes, sudo only if needed
+#
+# Steps: old history backups removed, tmux config reloaded, Neovim logs
+# cleaned, zsh history merged with the other hosts, then Homebrew, Oh My Zsh,
+# uv (itself, its tools, its Pythons), global npm packages, dnf on Fedora, and
+# a check for known vulnerabilities. A tool this machine lacks is skipped, a
+# step that fails doesn't stop the others, and the last lines name each one.
+#
+# Test: python3 -m unittest tests.test_updateall
 
-set -eo pipefail
+case "${1:-}" in
+  '') ;;
+  -h|--help) sed -n '3,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+  *) print -u2 -r -- "updateall: takes no arguments, got: $1 (see updateall --help)"; exit 2 ;;
+esac
 
-fc -W
-sync
+scripts="${HOME}/dotfiles/scripts"
+failed=()
+steps=0
+current=startup
 
-echo "Cleaning ZSH"
-find "${HOME}/.zsh_history_bkp" -type f -mtime +1 -exec rm {} \+
+have() { command -v "$1" >/dev/null 2>&1; }
 
-echo "Sleeping for 1 sec..."
-sleep 1
+# step COMMAND...: run it under its own name; a failure is kept for the end.
+step() {
+  local result
+  current="${*//$HOME/~}"
+  (( steps += 1 ))
+  print -r -- ""
+  print -r -- ">> $current"
+  "$@"
+  result=$?
+  (( result == 0 )) || failed+=("$current (exit $result)")
+}
 
-echo "Writing history to file"
-fc -W
-echo "Sourcing .zshrc"
-# shellcheck source=../.zshrc
-source "${HOME}/.zshrc"
+trap 'print -u2 -r -- "updateall: stopped at: $current. Later steps did not run; run updateall again."; exit 130' INT TERM
 
-echo "Sourcing .tmux.conf"
-# shellcheck source=../tmux/.tmux.conf
-tmux source "${HOME}/.tmux.conf"
+# At the top level, not in a function: .zshrc declares its variables there.
+# shellcheck source=../zsh/.zshrc
+source "${HOME}/.zshrc" || failed+=("source ~/.zshrc")
 
-echo "Cleaning nvim echos..."
-cleanNeovimLogs
-
-echo "Synchronizing ZSH history to local computers..."
-python3 "${HOME}/dotfiles/scripts/zsh_history_sync.py"
-sleep 5
-
-echo "Running brew update"
-brew update
-echo "Running brew upgrade"
-brew upgrade
-# A Docker Desktop upgrade can leave root bits that make it ask for the admin
-# password at every start (and hang `docker desktop stop`); fix them now.
-if [[ $(uname) == Darwin ]] && "${HOME}/dotfiles/scripts/docker-noprompt" -n |
-  grep -c '^fix mode:' >/dev/null; then
-  echo "Fixing Docker Desktop's admin prompt (sudo)"
-  sudo "${HOME}/dotfiles/scripts/docker-noprompt"
+if [[ -d "${HOME}/.zsh_history_bkp" ]]; then
+  step find "${HOME}/.zsh_history_bkp" -type f -mtime +1 -exec rm {} \+
 fi
-echo "Running omz update"
-omz update
-echo "Running brew cleanup"
-brew cleanup
+# Without a tmux server there is nothing to reload.
+if have tmux && command tmux list-sessions >/dev/null 2>&1; then
+  step "${commands[tmux]}" source "${HOME}/.tmux.conf"
+fi
+step "$scripts/cleanNeovimLogs"
+step python3 "$scripts/zsh_history_sync.py"
 
-echo "Running uv self update"
-uv self update
-echo "Running uv upgrade tools: pyright mypy ruff"
-uv tool upgrade pyright mypy ruff
-echo "Running uv python upgrade"
-# From /, so uv reads no uv.toml or .python-version from the caller's directory.
-(cd / && uv python upgrade)
+if have brew; then
+  step brew update
+  step brew upgrade
+  # A Docker Desktop upgrade can leave root bits that make it ask for the admin
+  # password at every start (and hang `docker desktop stop`); fix them now.
+  if [[ $(uname) == Darwin ]] && "$scripts/docker-noprompt" -n |
+    grep -c '^fix mode:' >/dev/null; then
+    step sudo "$scripts/docker-noprompt"
+  fi
+fi
+# Not `omz update`: after a real update it execs $ZSH_ARGZERO, this script, so
+# everything ran twice.
+if [[ -f "${ZSH:-}/tools/upgrade.sh" ]]; then
+  step zsh -f "$ZSH/tools/upgrade.sh" -i -v default
+fi
+if have brew; then step brew cleanup; fi
 
-echo "Running npm upgrade for global packages: gemini npm prettier corepack"
-# Not `npm -g upgrade`: under the release cooldown it downgrades fresh versions.
-"${HOME}/dotfiles/scripts/npm_global_upgrade" @google/gemini-cli npm prettier corepack
+if have uv; then
+  step uv self update
+  step uv tool upgrade pyright mypy ruff
+  # From /, so uv reads no uv.toml or .python-version from the caller's directory.
+  cd /
+  step uv python upgrade
+fi
+if have npm; then
+  # Not `npm -g upgrade`: under the release cooldown it downgrades fresh versions.
+  step "$scripts/npm_global_upgrade" @google/gemini-cli npm prettier corepack
+fi
+if have dnf; then step sudo dnf upgrade -y --refresh; fi
 
 # Known vulnerabilities with a fix: the cue to override the release cooldown
-# for that one package. Quiet when clean, never blocks the update.
-"${HOME}/dotfiles/scripts/vuln_check" || true
+# for that one package. Last, so its lines stay in sight; quiet when clean.
+"$scripts/vuln_check"
 
-echo "Sleeping for 1 sec..."
-sleep 1
-
-if command -v dnf >/dev/null; then
-  sudo dnf upgrade -y --refresh
+print -r -- ""
+if (( ${#failed} )); then
+  print -u2 -r -- "updateall: ${#failed} of $steps steps failed; the others ran. Fix these, or run them alone:"
+  for item in "${failed[@]}"; do print -u2 -r -- "  $item"; done
+  exit 1
 fi
+print -r -- "updateall: done, all $steps steps worked ($(( SECONDS / 60 ))m$(( SECONDS % 60 ))s)."
