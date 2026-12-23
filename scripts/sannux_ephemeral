@@ -201,6 +201,8 @@ mkdir -p "$tmp_workspace"
 # The host-owned bind mount may not match the container user's UID. Trust only
 # the fixed container workspace through the ephemeral Git configuration.
 git config --file "$tmp_home/.gitconfig" --add safe.directory /workspace
+# No identity, no commit: git would sign with the machine's name.
+git config --file "$tmp_home/.gitconfig" user.useConfigOnly true
 
 host_git_name="$(git config --global --includes --get user.name || true)"
 host_git_email="$(git config --global --includes --get user.email || true)"
