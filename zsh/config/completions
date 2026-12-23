@@ -51,4 +51,41 @@ fi
 if (( $+commands[docker] )) && [[ -f "$HOME/.docker/completions/_docker" ]]; then
   compdef _om_lazy_completion docker
 fi
+
+# Our own commands: fixed lists, nothing to run or generate at startup.
+_om_own_commands() {
+  case "${service:t}" in
+    sweep)
+      _arguments '(-n --dry-run)'{-n,--dry-run}'[only list what it would do]' \
+        '--reboot[also stop services and quit apps, right before a reboot]' ;;
+    homedns) _arguments '1:mode:((on\:"Pi-hole, the normal way" off\:"public DNS, while Pi-hole is down"))' ;;
+    sudo_for) _arguments '1:duration or action:((30m\:"30 minutes" 2h\:"2 hours" status\:"the current grant" revoke\:"end it now"))' ;;
+    synchosts)
+      _arguments '--skip-pull[no Git updates, only files]' \
+        '--sync-auth[also publish Pi logins from here]' \
+        '--additional-hosts[hosts that only receive]:host:_hosts' ;;
+    secret-proxy)
+      if (( CURRENT == 2 )); then
+        _values command 'doctor[check everything, with the fix for each problem]' \
+          'check[one real request with a key]' 'list[the keys, never their values]' \
+          'set[replace a value]' 'add[a new key]' 'remove[take a key out]' \
+          'log[what went through]' 'env[lines that opt a shell in]' \
+          'run[run a command opted in]' 'setup[first run]' 'help[everything]'
+      fi ;;
+    cred)
+      if (( CURRENT == 2 )); then
+        _values command 'list[stored names]' 'set[store a value]' 'rm[delete one]' \
+          'run[run a command with a secret]' 'setup[macOS helper, once]' \
+          'unit[systemd lines]'
+      fi ;;
+    omq)
+      if (( CURRENT == 2 )); then
+        _values command 'ls[jobs, newest first]' 'logs[what a job printed]' \
+          'show[one job]' 'cancel[stop a job]' 'status[is the queue working]' \
+          'schedules[what runs later]' 'unschedule[remove a schedule]' \
+          'submit[queue a job]' 'schedule-add[queue it for later]'
+      fi ;;
+  esac
+}
+compdef _om_own_commands sweep homedns sudo_for synchosts secret-proxy cred omq
 return 0

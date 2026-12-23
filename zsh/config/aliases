@@ -31,7 +31,9 @@ alias killadobe='sudo pkill -9 -f "Adobe" ; sudo pkill -9 -f "ACCFinderSync" ; s
 alias cleanmacos='sudo purge; sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder; sudo rm -rf ~/Library/Logs/*; osascript -e "tell app \"Finder\" to empty Trash" &> /dev/null'
 
 alias zs='. ~/.zshenv ; . ~/.zshrc'  # recarregar config rápido
-alias sweep='~/sannux-data/scripts/sweep'  # private cleanup script, synced by synchosts
+# Private scripts, synced by synchosts; only where they exist.
+[ -x ~/sannux-data/scripts/sweep ] && alias sweep='~/sannux-data/scripts/sweep'
+[ -x ~/sannux-data/scripts/homedns ] && alias homedns='~/sannux-data/scripts/homedns'
 alias brewcheck='brew leaves | sort'
 
 # Tree ignorando .git, __pycache__, node_modules, .venv, dist, .DS_Store
