@@ -3,8 +3,8 @@
 # sudo_for DURATION — passwordless sudo for the current user, for a while.
 #
 #   sudo_for 10m      grant (or extend) for 10 minutes (s, m or h; plain = s)
-#   sudo_for --status show the current grant
-#   sudo_for --revoke remove it now
+#   sudo_for status   show the current grant (or --status)
+#   sudo_for revoke   remove it now (or --revoke)
 #
 # The grant is its own drop-in file, so other sudoers files stay untouched.
 # It is validated with visudo before going live. The rule carries sudo's own
@@ -20,14 +20,16 @@ owner="${SUDO_FOR_OWNER:-0:0}"
 user="${USER:-$(id -un)}"
 file="$dir/zz-sudo-for-$user"
 
-usage() {
-  sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//' >&2
-  exit 2
-}
+usage() { sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'; }
 
 case "${1:-}" in
-  --status)
-    grant="$(sudo cat "$file" 2>/dev/null)" || grant=
+  status | --status)
+    # -n: a live grant needs no password, so asking for one is the answer.
+    if ! sudo -n true 2>/dev/null; then
+      printf 'No temporary grant: sudo asks for your password.\n'
+      exit 0
+    fi
+    grant="$(sudo -n cat "$file" 2>/dev/null)" || grant=
     line="$(printf '%s\n' "$grant" | grep '^# expires ')" || {
       printf 'No temporary grant.\n'
       exit 0
@@ -48,15 +50,25 @@ case "${1:-}" in
     fi
     exit 0
     ;;
-  --revoke)
+  revoke | --revoke)
     sudo rm -f -- "$file"
     printf 'Temporary grant revoked.\n'
     exit 0
     ;;
-  -h | --help) usage ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  '')
+    usage >&2
+    exit 2
+    ;;
 esac
 
-[[ $# -eq 1 && "$1" =~ ^([1-9][0-9]*)([smh]?)$ ]] || usage
+if [[ $# -ne 1 || ! "$1" =~ ^([1-9][0-9]*)([smh]?)$ ]]; then
+  printf 'sudo_for: not a duration: %s. Use a number and s, m or h, like: sudo_for 30m\n' "$*" >&2
+  exit 2
+fi
 amount="${BASH_REMATCH[1]}"
 case "${BASH_REMATCH[2]}" in
   m) seconds=$((amount * 60)) ;;

@@ -26,8 +26,12 @@ class SudoForTests(unittest.TestCase):
     self.own.write_text(f"{USER} ALL=(ALL) NOPASSWD: /usr/bin/true\n")
     bin_dir = base / "bin"
     bin_dir.mkdir()
-    # Fake sudo runs the command as the caller; fake visudo can be told to fail.
-    (bin_dir / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
+    # Fake sudo runs the command as the caller, or wants a password (-n fails);
+    # fake visudo can be told to fail.
+    (bin_dir / "sudo").write_text(
+      '#!/bin/sh\nif [ "$1" = -n ]; then shift; '
+      '[ -z "$FAKE_SUDO_LOCKED" ] || exit 1; fi\nexec "$@"\n'
+    )
     (bin_dir / "visudo").write_text(
       '#!/bin/sh\n[ -n "$FAKE_VISUDO_FAIL" ] && exit 1\nexit 0\n'
     )
@@ -130,6 +134,17 @@ class SudoForTests(unittest.TestCase):
   def test_status_flags_grant_without_notafter(self):
     self.write_grant()
     self.assertIn("does not enforce", self.run_script("--status").stdout)
+
+  def test_status_without_a_grant_never_asks_a_password(self):
+    result = self.run_script("status", FAKE_SUDO_LOCKED="1")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("No temporary grant", result.stdout)
+
+  def test_a_mistake_is_named_and_help_succeeds(self):
+    result = self.run_script("10min")
+    self.assertEqual(result.returncode, 2)
+    self.assertIn("10min", result.stderr)
+    self.assertEqual(self.run_script("--help").returncode, 0)
 
   def test_status_reports_grant(self):
     self.assertEqual(self.run_script("--status").stdout.strip(), "No temporary grant.")
