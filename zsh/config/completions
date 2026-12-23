@@ -72,6 +72,16 @@ _om_own_commands() {
           'log[what went through]' 'env[lines that opt a shell in]' \
           'run[run a command opted in]' 'setup[first run]' 'help[everything]'
       fi ;;
+    sannux)
+      if (( CURRENT == 2 )); then
+        _values command 'run[the agent, in a throwaway container]' \
+          'shell[a shell in the container]' 'build[build the image]' \
+          'rebuild[build it from scratch]' 'up[start the long-running service]' \
+          'stop[stop it, keeping its data]' 'logs[follow a service]' \
+          'ps[its containers]' 'templates[list the templates]'
+      elif (( CURRENT == 3 )); then
+        compadd -- "$PROJECTS_DIR"/sannux/templates/*(N/:t)
+      fi ;;
     cred)
       if (( CURRENT == 2 )); then
         _values command 'list[stored names]' 'set[store a value]' 'rm[delete one]' \
@@ -87,5 +97,5 @@ _om_own_commands() {
       fi ;;
   esac
 }
-compdef _om_own_commands sweep homedns sudo_for synchosts secret-proxy cred omq
+compdef _om_own_commands sweep homedns sudo_for synchosts secret-proxy cred omq sannux
 return 0

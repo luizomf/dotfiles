@@ -51,6 +51,29 @@ class SannuxWrapperTests(unittest.TestCase):
         if not runs:
           self.assertIn("docker context use", result.stderr)
 
+  def test_help_names_the_templates_whatever_docker_says(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      (root / "sannux/templates/an-agent").mkdir(parents=True)
+      (root / "sannux/justfile").write_text("")
+      just = root / "just"
+      just.write_text('#!/bin/sh\necho "just $*"\n')
+      just.chmod(0o755)
+      result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(REPOSITORY / "scripts/sannux"), "--help"],
+        env={
+          "PATH": f"{root}:/usr/bin:/bin",
+          "PROJECTS_DIR": str(root),
+          "DOCKER_HOST": "tcp://10.0.0.1:2375",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+      )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("an-agent", result.stdout)
+    self.assertTrue(result.stdout.rstrip().endswith("--list"), result.stdout)
+
 
 if __name__ == "__main__":
   unittest.main()

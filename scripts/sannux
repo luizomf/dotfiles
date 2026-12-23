@@ -12,6 +12,28 @@ justfile="${sannux_dir}/justfile"
   exit 1
 }
 
+# Before the Docker check: help must work with Docker down. Plain `just --help`
+# would print just's own options.
+case "${1:-}" in
+  -h | --help | help)
+    printf '%s\n' \
+      'sannux: run a coding agent in a throwaway container.' \
+      '' \
+      '  sannux run claude-code            the agent, interactive' \
+      '  echo "question" | sannux run claude-code -p     one answer, and out' \
+      '  sannux shell claude-code          a shell in the same container' \
+      '  sannux build claude-code          build its image (rebuild: from scratch)' \
+      '' \
+      'It sees the folder in WORKSPACE_PATH (templates/NAME/.env), not the current one.'
+    printf 'Templates:'
+    for template in "$sannux_dir"/templates/*/; do
+      printf ' %s' "$(basename "$template")"
+    done
+    printf '\n\n'
+    exec just -f "$justfile" --list
+    ;;
+esac
+
 # Sannux bind-mounts this host's paths, so a remote Docker endpoint (a `docker
 # context use` left on a VPS) would build the image there and then fail. Stop
 # instead and say how to get back.
