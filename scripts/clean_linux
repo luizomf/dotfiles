@@ -5,7 +5,7 @@ set -euo pipefail
 
 usage() {
   printf '%s\n' \
-    'Usage: clean_linux [--apply] [--system] [--trim]' \
+    'Usage: clean_linux [-n|--dry-run | --apply] [--system] [--trim]' \
     'Default: show the plan only. Run as the normal user, not with sudo.' \
     '  --apply   Remove listed caches, clean Homebrew, dangling Docker images and' \
     '            local build cache (5 GB budget); tagged images, containers and' \
@@ -17,17 +17,24 @@ usage() {
 }
 
 apply=false
+preview=false
 system=false
 trim=false
 for argument in "$@"; do
   case "$argument" in
     --apply) apply=true ;;
+    -n|--dry-run) preview=true ;;
     --system) system=true ;;
     --trim) trim=true ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
+
+if [[ $apply == true && $preview == true ]]; then
+  printf 'Choose one: --apply or --dry-run.\n' >&2
+  exit 2
+fi
 
 [[ $(uname -s) == Linux ]] || { printf 'Linux only.\n' >&2; exit 1; }
 [[ $(id -u) != 0 ]] || { printf 'Run as the normal user, not root.\n' >&2; exit 1; }

@@ -170,7 +170,11 @@ def clean(
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--apply", action="store_true", help="delete; default previews")
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument("--apply", action="store_true", help="delete; default previews")
+  mode.add_argument(
+    "-n", "--dry-run", action="store_true", help="preview, which is the default"
+  )
   # Older sweep copies still pass this; it no longer changes anything.
   parser.add_argument("--idle-confirmed", action="store_true", help=argparse.SUPPRESS)
   args = parser.parse_args()
