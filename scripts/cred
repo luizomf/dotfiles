@@ -33,6 +33,7 @@ prog=cred
 usage() {
   cat <<'EOF'
 cred: keep a secret in the OS store; hand it only to the command that needs it.
+It never prints a value: the examples show how to use one, or copy it.
 
 usage:
   cred set NAME              store NAME; the value comes from stdin, or a
@@ -54,6 +55,7 @@ usage:
 examples:
   printf '%s' "$value" | cred set SMTP_PASSWORD
   cred run SMTP_PASSWORD -- ./send-report
+  cred run V=wifi -- sh -c 'printf %s "$V" | pbcopy'   copy one to paste it (macOS)
   cred run PGUSER=db-user,PGPASSWORD=db-password -- psql -h db.example.com app
   ExecStart=/path/to/cred run DB_PASSWORD -- /usr/bin/myservice   (a unit needs
                                                              cred's full path)

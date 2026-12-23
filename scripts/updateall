@@ -7,14 +7,16 @@
 # Steps: old history backups removed, tmux config reloaded, Neovim logs
 # cleaned, zsh history merged with the other hosts, then Homebrew, Oh My Zsh,
 # uv (itself, its tools, its Pythons), global npm packages, dnf on Fedora, and
-# a check for known vulnerabilities. A tool this machine lacks is skipped, a
-# step that fails doesn't stop the others, and the last lines name each one.
+# a check for known vulnerabilities. A tool this machine lacks is skipped.
+#
+# A step that fails doesn't stop the others. The end says "done" when all of
+# them worked, or names each failed one to run again alone (exit status 1).
 #
 # Test: python3 -m unittest tests.test_updateall
 
 case "${1:-}" in
   '') ;;
-  -h|--help) sed -n '3,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+  -h|--help) sed -n '3,/^# Test:/s/^# \{0,1\}//p' "$0" | sed '/^Test:/d'; exit 0 ;;
   *) print -u2 -r -- "updateall: takes no arguments, got: $1 (see updateall --help)"; exit 2 ;;
 esac
 

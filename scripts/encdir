@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# encdir: pack a folder (or file) into <name>.tar.gz.gpg next to it, readable
-# with your default GPG key or with a passphrase, prove the archive decrypts
-# and holds every entry, then move the original to the trash. Any failure
-# keeps the original and leaves no output behind. Clears the clipboard at exit.
+# encdir: pack a folder (or file) into <name>.tar.gz.gpg next to it, prove the
+# archive decrypts and holds every entry, then move the original to the trash.
+# It asks for a passphrase; later either that or your default GPG key opens it.
+# Any failure keeps the original and leaves no output behind. Clears the
+# clipboard at exit, in case the passphrase was pasted.
 #
 # Usage: encdir <path>
 # Open:  gpg -d <name>.tar.gz.gpg | tar -xzf -
 set -euo pipefail
 
 if [[ $# -ne 1 || $1 == -h || $1 == --help ]]; then
-  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
   [[ $# -eq 1 ]] && exit 0 || exit 2
 fi
 
