@@ -120,18 +120,23 @@ def is_string_list(value: object) -> TypeGuard[list[str]]:
 
 def usage(stream: TextIO = sys.stdout) -> None:
   print(
+    "bq: run a command in the background, now or later, and get the prompt back.\n"
+    "\n"
+    "  bq COMMAND ...                     now\n"
+    "  bq --in 10m -- COMMAND ...         once, in 10 minutes\n"
+    "  bq --at 2027-01-31T18:00-03:00 -- COMMAND ...\n"
+    "  bq --cron '0 9 * * 1-5' -- COMMAND ...   at 9:00, Monday to Friday\n"
+    "  bq --label NAME -- COMMAND ...     named, to find it later\n"
+    "\n"
+    "See the jobs with omq ls, and what one printed with omq logs ID (omqueue jobs\n"
+    "and omqueue logs on a host whose engine is OMQueue).\n"
+    "\n"
     "Usage:\n"
+    "  bq [OPTIONS] [--] EXECUTABLE [ARGUMENTS...]\n"
+    "  bq [OPTIONS] --in DURATION | --at DATETIME [--every DURATION --count N]"
+    " -- EXECUTABLE [ARGUMENTS...]\n"
+    "  bq [OPTIONS] --cron EXPRESSION [--tz IANA_ZONE] -- EXECUTABLE [ARGUMENTS...]\n"
     "  bq --setup\n"
-    "  bq [--cwd DIR] [--concurrency-key KEY] [--label LABEL] [--timeout DURATION]"
-    " [--stdin] [--json] [--] EXECUTABLE [ARGUMENTS...]\n"
-    "  bq [--cwd DIR] [--concurrency-key KEY] [--label LABEL] [--timeout DURATION]"
-    " [--stdin] --in DURATION [--every DURATION --count N]"
-    " -- EXECUTABLE [ARGUMENTS...]\n"
-    "  bq [--cwd DIR] [--concurrency-key KEY] [--label LABEL] [--timeout DURATION]"
-    " [--stdin] --at DATETIME [--every DURATION --count N]"
-    " -- EXECUTABLE [ARGUMENTS...]\n"
-    "  bq [--cwd DIR] [--concurrency-key KEY] [--label LABEL] [--timeout DURATION]"
-    " [--stdin] --cron EXPRESSION [--tz IANA_ZONE] -- EXECUTABLE [ARGUMENTS...]\n"
     """
 Backend:
   A configured bq installation uses the engine that this host's

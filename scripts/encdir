@@ -15,6 +15,11 @@ fi
 
 die() { echo "encdir: $*" >&2; exit 1; }
 
+# Before any work: trash runs last, when the archive already exists.
+for tool in gpg trash; do
+  command -v "$tool" >/dev/null || die "$tool isn't installed; nothing was done"
+done
+
 src=${1%/}
 [[ -n $src && -e $src ]] || die "no such path: $1"
 dir=$(cd "$(dirname "$src")" && pwd -P)
@@ -59,3 +64,4 @@ got=$(gpg "${extra[@]}" -d "$partial" | tar -tzf - | wc -l)
 mv "$partial" "$out"
 trash "$dir/$name"
 echo "encdir: $out (original in the trash)"
+printf 'open it: gpg -d %q | tar -xzf -\n' "$out"

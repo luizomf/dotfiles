@@ -441,7 +441,7 @@ main() {
   case $cmd in
     set) cmd_set "$@" ;;
     run) cmd_run "$@" ;;
-    list | ls) cmd_list "$@" ;;
+    list | ls | --list) cmd_list "$@" ;;
     rm | remove | delete) cmd_rm "$@" ;;
     unit) cmd_unit "$@" ;;
     setup) cmd_setup "$@" ;;
