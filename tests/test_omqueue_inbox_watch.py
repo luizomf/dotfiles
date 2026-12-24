@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import importlib.machinery
 import importlib.util
 import json
@@ -57,7 +56,7 @@ class CheckInTests(unittest.TestCase):
     self.assertEqual(self.run_main(None), ["queue-testhost"])
 
   def test_crashed_watch_does_not_check_in(self):
-    self.assertEqual(self.run_main(RuntimeError("omqueue job list broke")), [])
+    self.assertEqual(self.run_main(RuntimeError("omq ls broke")), [])
 
   def test_trial_labels_never_alert(self):
     module = load_watch()
@@ -72,23 +71,10 @@ class CheckInTests(unittest.TestCase):
 class AlertTests(unittest.TestCase):
   def alert(self, stderr_text: str) -> dict[str, Any]:
     watch = load_watch()
-    chunk = {
-      "encoding": "base64",
-      "base64": base64.b64encode(stderr_text.encode()).decode(),
-    }
-    stderr = {"availability": "available", "first": chunk, "artifactId": "art-1"}
-    detail = {
-      "attempts": [
-        {
-          "attemptNumber": 1,
-          "state": "failed",
-          "outcome": {"code": "EXIT_NONZERO", "exitCode": 2},
-          "output": {"stderr": stderr},
-        }
-      ]
-    }
-    job = {"jobId": "job-1", "label": "nightly", "state": "failed"}
-    return cast("dict[str, Any]", watch.build_alert(job, detail, "host1"))
+    outcome = {"code": "COMMAND_EXITED_NONZERO", "exitCode": 2}
+    job = {"jobId": "job-1", "label": "nightly", "state": "failed", "outcome": outcome}
+    tail = watch.stderr_tail(stderr_text)
+    return cast("dict[str, Any]", watch.build_alert(job, tail, "host1"))
 
   def test_stderr_tail_goes_to_context_not_body(self):
     lines = [f"Traceback line {i} " + "x" * 150 for i in range(40)] + [
@@ -100,17 +86,14 @@ class AlertTests(unittest.TestCase):
     tail: list[str] = alert["context"]["stderr_tail"]
     self.assertEqual(len(tail), 20)
     self.assertEqual(tail[-1], "token=***")
-    self.assertIn("omqueue output read art-1", alert["body"])
+    self.assertIn("omq logs job-1 --err", alert["body"])
     self.assertLess(len(json.dumps(alert["context"])), 16 * 1024)
 
   def test_a_job_that_reported_itself_is_not_reported_twice(self):
     watch = load_watch()
 
     def reported(stderr: str, **outcome: object) -> bool:
-      output = {"stderr": {"availability": "available", "first": {"text": stderr}}}
-      return watch.reported_itself(
-        {"attempts": [{"outcome": outcome, "output": output}]}
-      )
+      return watch.reported_itself({"outcome": outcome}, watch.stderr_tail(stderr))
 
     said = f"boom\n{watch.REPORTED_LINE}\n\n"
     self.assertTrue(reported(said, exitCode=65))
@@ -120,7 +103,7 @@ class AlertTests(unittest.TestCase):
     # A Job that only quoted the line, then failed, still alerts.
     self.assertFalse(reported(said + "one more line\n", exitCode=65))
     self.assertFalse(reported("\n", exitCode=65))
-    self.assertFalse(watch.reported_itself({}))
+    self.assertFalse(watch.reported_itself({}, [watch.REPORTED_LINE]))
 
   def test_non_ascii_stderr_fits_the_inbox_context_in_bytes(self):
     lines = [f"{i:02d} " + "日本語" * 130 for i in range(25)]
@@ -130,42 +113,22 @@ class AlertTests(unittest.TestCase):
     size = len(json.dumps(alert["context"], ensure_ascii=False).encode())
     self.assertLess(size, 16 * 1024)
 
-  def test_stderr_over_2_kib_keeps_its_newest_lines(self):
-    # OMQueue splits it in first and tail with nothing omitted in between.
-    watch = load_watch()
-    stderr = {
-      "availability": "available",
-      "omittedBytes": 0,
-      "first": {"encoding": "utf8", "text": "old line\nbroken "},
-      "tail": {"encoding": "utf8", "text": "in two\nthe reason\n"},
-    }
-    detail = {"attempts": [{"attemptNumber": 1, "output": {"stderr": stderr}}]}
-    alert = watch.build_alert({"jobId": "job-1", "state": "failed"}, detail, "host1")
-    self.assertEqual(
-      alert["context"]["stderr_tail"], ["old line", "broken in two", "the reason"]
-    )
-
 
 FAKE_OMQ = Path(__file__).resolve().parent / "fake_omq.py"
-OLD_FAILURE = "77777777-7777-4777-8777-777777777777"
 HEALTHY: dict[str, Any] = {"healthy": True, "problems": []}
 
 
 class OmqTests(unittest.TestCase):
-  """Whole runs on a host whose bq config says omq, against tests/fake_omq.py."""
+  """Whole runs against tests/fake_omq.py."""
 
   def setUp(self) -> None:
     temporary = tempfile.TemporaryDirectory()
     self.addCleanup(temporary.cleanup)
     self.root = Path(temporary.name)
-    self.config = self.root / ".config" / "bq" / "config.json"
-    self.config.parent.mkdir(parents=True)
-    self.config.write_text('{"engine": "omq"}')
     self.seen = self.root / "seen"
     self.state = self.root / "omq.json"
     self.jobs: list[dict[str, Any]] = []
     self.status: dict[str, Any] = HEALTHY
-    self.old_failures: list[str] = []
 
   def add_job(self, number: int, **more: object) -> str:
     job_id = f"019b0000-0000-7000-8000-{number:012x}"
@@ -197,7 +160,7 @@ class OmqTests(unittest.TestCase):
     )
     return job_id
 
-  def run_watch(self, **more: str) -> tuple[list[dict[str, Any]], bool]:
+  def run_watch(self) -> tuple[list[dict[str, Any]], bool]:
     """One run: the alerts it posted, and whether it checked in."""
     document = {"jobs": self.jobs, "schedules": [], "status": self.status}
     self.state.write_text(json.dumps(document))
@@ -211,10 +174,6 @@ class OmqTests(unittest.TestCase):
     def fake_check_in(_inbox: str, name: str) -> None:
       check_ins.append(name)
 
-    def fake_old_queue(*_arguments: str) -> dict[str, Any]:
-      rows = [{"jobId": job, "state": "failed"} for job in self.old_failures]
-      return {"jobs": rows, "hasMore": False, "job": {"attempts": []}}
-
     def fake_warn(_message: str) -> None:
       pass
 
@@ -224,14 +183,12 @@ class OmqTests(unittest.TestCase):
       "OMQUEUE_WATCH_STATE": str(self.seen),
       "BQ_OMQ": str(FAKE_OMQ),
       "FAKE_OMQ_STATE": str(self.state),
-      **more,
     }
     with (
       mock.patch.object(module, "post", fake_post),
       mock.patch.object(module, "check_in", fake_check_in),
       mock.patch.object(module, "warn", fake_warn),
       mock.patch.object(module, "host_name", return_value="host1"),
-      mock.patch.object(module.OmqueueQueue, "read", staticmethod(fake_old_queue)),
       mock.patch.object(module.sys, "argv", ["omqueue_inbox_watch"]),
       mock.patch.dict(os.environ, environment),
     ):
@@ -251,7 +208,6 @@ class OmqTests(unittest.TestCase):
     self.assertEqual(alert["context"]["stderr_tail"], ["line one", "password=***"])
     self.assertIn(f"`omq show {job_id}`", alert["body"])
     self.assertIn(f"`omq logs {job_id} --err`", alert["body"])
-    self.assertNotIn("omqueue job", alert["body"])
     self.assertEqual(self.run_watch(), ([], True))
 
   def test_unnamed_jobs_are_told_apart_by_what_they_run(self) -> None:
@@ -275,42 +231,6 @@ class OmqTests(unittest.TestCase):
     self.assertEqual(self.run_watch()[0], [])
     self.add_job(2)
     self.assertEqual(len(self.run_watch()[0]), 1)
-
-  def test_switching_engines_alerts_nothing_twice(self) -> None:
-    self.config.write_text('{"definitionId": "d"}')
-    self.old_failures = [OLD_FAILURE]
-    self.seen.write_text(f"{OLD_FAILURE}:-:failed\n")
-    self.assertEqual(self.run_watch(), ([], True))
-
-    # The switch: what failed in omq meanwhile is news, the old failure isn't.
-    self.config.write_text('{"engine": "omq"}')
-    self.add_job(1)
-    self.assertEqual(len(self.run_watch()[0]), 1)
-    self.assertEqual(self.run_watch()[0], [])
-
-    # The rollback, and the switch again.
-    self.config.write_text('{"definitionId": "d"}')
-    self.assertEqual(self.run_watch()[0], [])
-    self.config.write_text('{"engine": "omq"}')
-    self.assertEqual(self.run_watch()[0], [])
-
-  def test_a_last_look_at_the_engine_a_host_left_reports_its_last_failures(
-    self,
-  ) -> None:
-    # On omq now, and OMQueue's last job failed after the last regular run.
-    self.seen.write_text("")
-    self.old_failures = [OLD_FAILURE]
-    self.assertEqual(self.run_watch()[0], [])
-    self.assertEqual(len(self.run_watch(OMQUEUE_WATCH_ENGINE="omqueue")[0]), 1)
-    self.assertEqual(self.run_watch(OMQUEUE_WATCH_ENGINE="omqueue")[0], [])
-
-    # Back on OMQueue. Of omq, only its failures matter: it is stopped.
-    self.config.write_text('{"definitionId": "d"}')
-    self.add_job(1)
-    self.status = {"healthy": False, "problems": ["the loop isn't running"]}
-    self.assertEqual(self.run_watch()[0], [])
-    [alert] = self.run_watch(OMQUEUE_WATCH_ENGINE="omq")[0]
-    self.assertEqual(alert["dedupe_key"], "omqueue-host1-nightly")
 
   def test_an_unhealthy_engine_is_one_high_alert_and_still_a_check_in(self) -> None:
     self.seen.write_text("")

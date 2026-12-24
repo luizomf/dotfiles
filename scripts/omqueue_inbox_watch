@@ -4,9 +4,8 @@
 
 Usage: omqueue_inbox_watch
 
-Meant to run every few minutes from the Queue itself: OMQueue, or omq when
-~/.config/bq/config.json says "engine": "omq". Each run lists Jobs in the
-failed or unknown state, skips the ones it already saw, and posts one high
+Meant to run every few minutes from the Queue (omq) itself. Each run lists Jobs
+in the failed or unknown state, skips the ones it already saw, and posts one high
 alert per new failure: label, outcome, exit code and the commands to inspect
 it in the body, the last stderr lines in context.stderr_tail (one per item).
 A Job cancelled by a person is not a failure. Labels starting with "try-" are
@@ -21,8 +20,8 @@ again. Killed by a signal, or anything after that line (a Job may only be
 quoting it), and the alert comes from here.
 
 The dedupe_key is per host and label, so a Job failing every hour is one inbox
-message with a repeat count until it is marked done. With omq, an unhealthy
-engine (omq status) is one high alert of its own, deduped per host.
+message with a repeat count until it is marked done. An unhealthy engine (omq
+status) is one high alert of its own, deduped per host.
 
 Environment:
   OMQUEUE_WATCH_INBOX  Inbox URL (default http://127.0.0.1:3788); "" or "none"
@@ -33,11 +32,6 @@ Environment:
                        starting with "try-" are always ignored.
   OMQUEUE_WATCH_STATE  State file (default
                        ${XDG_STATE_HOME:-~/.local/state}/omqueue-inbox-watch/seen).
-                       Both engines share it, each keeping its own keys, so
-                       switching back and forth alerts nothing twice.
-  OMQUEUE_WATCH_ENGINE omqueue or omq: look at that engine's Jobs instead, and
-                       leave its health alone. A last look at the engine a host
-                       has just left, or its last failures would go unnoticed.
   BQ_OMQ               omq executable (default: omq on PATH or in ~/.local/bin).
 
 Each run ends with a check-in (POST /api/checkins/queue-<host>), so the
@@ -53,7 +47,6 @@ can't be inspected, it gets a short alert instead. Obvious secrets in the text
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -68,7 +61,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 OWN_LABEL = "omqueue-inbox-watch"
 # Jobs whose submitter posts its own, more useful alert.
@@ -78,12 +71,9 @@ TRIAL_PREFIX = "try-"
 DEFAULT_SKIP = ""
 REPORTED_LINE = "omqueue-inbox-watch: already reported"
 STATES = "failed,unknown"
-PAGE_LIMIT = 200
-MAX_PAGES = 10
-OMQ_SINCE = "2d"  # by finish time
-OMQ_LIMIT = PAGE_LIMIT * MAX_PAGES
-OMQ_KEY = "omq:"
-OMQ_STDERR_BYTES = 64 * 1024
+SINCE = "2d"  # by finish time
+JOB_LIMIT = 2000
+STDERR_BYTES = 64 * 1024
 MAX_POSTS = 20
 MAX_BACKLOG_LABELS = 30
 MAX_DEDUPE_NAME = 150
@@ -124,9 +114,12 @@ def warn(message: str) -> None:
   print(f"omqueue_inbox_watch: {message}", file=sys.stderr)
 
 
-def run_queue(command: list[str], ok: tuple[int, ...] = (0,)) -> bytes:
+def omq(*arguments: str, ok: tuple[int, ...] = (0,)) -> bytes:
+  # `omq install` leaves it in ~/.local/bin, which a unit's PATH may lack.
+  installed = str(Path.home() / ".local" / "bin" / "omq")
+  executable = os.environ.get("BQ_OMQ") or shutil.which("omq") or installed
   completed = subprocess.run(  # noqa: S603
-    command,
+    [executable, *arguments],
     stdin=subprocess.DEVNULL,
     capture_output=True,
     timeout=QUEUE_TIMEOUT,
@@ -136,139 +129,40 @@ def run_queue(command: list[str], ok: tuple[int, ...] = (0,)) -> bytes:
     output = (completed.stderr or completed.stdout).decode("utf-8", "replace")
     detail = output.strip().splitlines()
     message = detail[-1] if detail else f"exit {completed.returncode}"
-    text = f"{Path(command[0]).name} {command[1]} {command[2]}: {message}"
+    text = f"omq {arguments[0]} {arguments[1]}: {message}"
     raise RuntimeError(text)
   return completed.stdout
 
 
-class Queue(Protocol):
-  """What a run needs from the engine; Jobs and details use OMQueue's shapes."""
-
-  failures_command: str
-
-  def failed_jobs(self) -> tuple[list[Json], bool]:
-    """Return failed/unknown Jobs, newest first, and whether the list is complete."""
-    ...
-
-  def job_detail(self, job_id: str) -> Json: ...
-
-  def job_key(self, job: Json) -> str: ...
-
-  def owns_key(self, key: str) -> bool: ...
-
-  def inspect_hint(self, job_id: str, stderr_artifact: str | None = None) -> str: ...
-
-  def problems(self) -> list[str]: ...
+def failed_jobs() -> tuple[list[Json], bool]:
+  """Return failed/unknown Jobs, newest first, and whether the list is complete."""
+  limit = str(JOB_LIMIT + 1)
+  listed = omq("ls", "--state", STATES, "--since", SINCE, "--limit", limit, "--json")
+  jobs: list[Json] = json.loads(listed)["jobs"]
+  return jobs[:JOB_LIMIT], len(jobs) <= JOB_LIMIT
 
 
-class OmqueueQueue:
-  failures_command = "omqueue jobs --state failed,unknown"
-
-  @staticmethod
-  def read(*arguments: str) -> Json:
-    # The personal wrapper on PATH finds Node, also in the clean Job environment.
-    return obj(json.loads(run_queue(["omqueue", *arguments, "--json"])))
-
-  def failed_jobs(self) -> tuple[list[Json], bool]:
-    jobs: list[Json] = []
-    arguments = ["job", "list", "--state", STATES, "--limit", str(PAGE_LIMIT)]
-    cursor = None
-    for _ in range(MAX_PAGES):
-      page = self.read(*arguments, *(["--cursor", cursor] if cursor else []))
-      jobs.extend(page.get("jobs", []))
-      cursor = page.get("nextCursor") if page.get("hasMore") else None
-      if not cursor:
-        return jobs, True
-    return jobs, False
-
-  def job_detail(self, job_id: str) -> Json:
-    return obj(self.read("job", "inspect", job_id).get("job"))
-
-  def job_key(self, job: Json) -> str:
-    attempt = obj(job.get("latestAttempt"))
-    return f"{job['jobId']}:{attempt.get('attemptId', '-')}:{job['state']}"
-
-  def owns_key(self, key: str) -> bool:
-    return not key.startswith(OMQ_KEY)
-
-  def inspect_hint(self, job_id: str, stderr_artifact: str | None = None) -> str:
-    hint = f"`omqueue job inspect {job_id}`"
-    if stderr_artifact:
-      hint += f"; stderr completo: `omqueue output read {stderr_artifact}`"
-    return hint
-
-  def problems(self) -> list[str]:
-    return []  # a Queue that stops shows up as a missing check-in
+def job_detail(job_id: str) -> tuple[Json, list[str]]:
+  """Return what `omq show` says of a Job, and its last stderr lines."""
+  job = obj(json.loads(omq("show", job_id, "--json")))
+  stderr = omq("logs", job_id, "--err")[-STDERR_BYTES:]
+  return job, stderr_tail(stderr.decode("utf-8", "replace"))
 
 
-class OmqQueue:
-  failures_command = "omq ls --state failed,unknown"
-
-  def __init__(self) -> None:
-    # `omq install` leaves it in ~/.local/bin, which a unit's PATH may lack.
-    installed = str(Path.home() / ".local" / "bin" / "omq")
-    self.omq = os.environ.get("BQ_OMQ") or shutil.which("omq") or installed
-
-  def failed_jobs(self) -> tuple[list[Json], bool]:
-    command = [self.omq, "ls", "--state", STATES, "--since", OMQ_SINCE]
-    limit = ["--limit", str(OMQ_LIMIT + 1), "--json"]
-    jobs: list[Json] = json.loads(run_queue([*command, *limit]))["jobs"]
-    return jobs[:OMQ_LIMIT], len(jobs) <= OMQ_LIMIT
-
-  def job_detail(self, job_id: str) -> Json:
-    job = obj(json.loads(run_queue([self.omq, "show", job_id, "--json"])))
-    stderr = run_queue([self.omq, "logs", job_id, "--err"])[-OMQ_STDERR_BYTES:]
-    ran = json.dumps([job.get("command"), job.get("stdin")])
-    attempt = {
-      "attemptNumber": 1,
-      "state": job.get("state"),
-      "finishedAt": job.get("finishedAt"),
-      "outcome": job.get("outcome"),
-      "output": {
-        "stderr": {
-          "availability": "available",
-          "first": {"text": stderr.decode("utf-8", "replace")},
-        }
-      },
-    }
-    digest = hashlib.sha256(ran.encode()).hexdigest()
-    return {"job": {"triggerInputSha256": digest}, "attempts": [attempt]}
-
-  def job_key(self, job: Json) -> str:
-    return f"{OMQ_KEY}{job['jobId']}:{job['state']}"
-
-  def owns_key(self, key: str) -> bool:
-    return key.startswith(OMQ_KEY)
-
-  def inspect_hint(self, job_id: str, stderr_artifact: str | None = None) -> str:
-    del stderr_artifact  # omq names output by its Job
-    return f"`omq show {job_id}`; stderr completo: `omq logs {job_id} --err`"
-
-  def problems(self) -> list[str]:
-    # Exit 1 means unhealthy, and the JSON says why.
-    status = obj(json.loads(run_queue([self.omq, "status", "--json"], ok=(0, 1))))
-    if status.get("healthy") is True:
-      return []
-    return [str(problem) for problem in status.get("problems") or ["sem motivo"]]
+def job_key(job: Json) -> str:
+  return f"omq:{job['jobId']}:{job['state']}"
 
 
-OMQUEUE = OmqueueQueue()
+def inspect_hint(job_id: str) -> str:
+  return f"`omq show {job_id}`; stderr completo: `omq logs {job_id} --err`"
 
 
-def host_queue() -> Queue:
-  """The engine bq uses on this host, or the one asked for a last look."""
-  asked = os.environ.get("OMQUEUE_WATCH_ENGINE")
-  if asked == "omqueue":
-    os.environ["OMQUEUE_ENGINE"] = "omqueue"  # or `omqueue` answers from omq
-    return OMQUEUE
-  if asked == "omq":
-    return OmqQueue()
-  path = Path.home() / ".config" / "bq" / "config.json"
-  try:
-    config = obj(json.loads(path.read_text(encoding="utf-8")))
-  except (OSError, ValueError):
-    return OMQUEUE
-  return OmqQueue() if config.get("engine") == "omq" else OMQUEUE
+def queue_problems() -> list[str]:
+  # Exit 1 means unhealthy, and the JSON says why.
+  status = obj(json.loads(omq("status", "--json", ok=(0, 1))))
+  if status.get("healthy") is True:
+    return []
+  return [str(problem) for problem in status.get("problems") or ["sem motivo"]]
 
 
 def state_file() -> Path:
@@ -296,23 +190,8 @@ def save_seen(path: Path, seen: set[str]) -> None:
   temporary.replace(path)
 
 
-def preview_text(chunk: Json) -> str:
-  if chunk.get("encoding") == "base64":
-    return base64.b64decode(chunk.get("base64", "")).decode("utf-8", "replace")
-  return str(chunk.get("text", ""))
-
-
-def stderr_tail(output: Json) -> list[str]:
-  """The last stderr lines, masked, or one line saying why there are none."""
-  if not output:
-    return ["(sem stderr registrado)"]
-  if output.get("availability") != "available":
-    return [f"(stderr indisponível: {output.get('availability')})"]
-  text = preview_text(obj(output.get("first")))
-  if output.get("omittedBytes"):
-    text += f"\n[... {output['omittedBytes']} bytes omitidos ...]\n"
-  # Over 2 KiB the newest lines are here, also when nothing was omitted.
-  text += preview_text(obj(output.get("tail")))
+def stderr_tail(text: str) -> list[str]:
+  """The last stderr lines, masked, or one line saying there are none."""
   lines = [
     mask_secrets(one_cut(line, MAX_LINE)) for line in text.splitlines()[-STDERR_LINES:]
   ]
@@ -341,19 +220,16 @@ def host_name() -> str:
   return re.sub(r"[^a-z0-9._-]", "-", name).strip("-.") or "host"
 
 
-def build_alert(job: Json, detail: Json, host: str, queue: Queue = OMQUEUE) -> Json:
+def build_alert(job: Json, tail: list[str], host: str) -> Json:
   job_id = job["jobId"]
   label = job.get("label")
   name = label if label is not None else "(sem rótulo)"
-  attempts: list[Any] = detail.get("attempts") or [None]
-  attempt = obj(attempts[-1])
-  outcome = obj(attempt.get("outcome"))
-  code = outcome.get("code") or obj(job.get("latestAttempt")).get("outcomeCode")
-  stderr_output = obj(obj(attempt.get("output")).get("stderr"))
+  outcome = obj(job.get("outcome"))
+  code = outcome.get("code")
 
   if job["state"] == "unknown":
     what = "terminou sem resultado conhecido"
-  elif attempt.get("state") == "timed_out" or code == "EXECUTION_TIMED_OUT":
+  elif code == "EXECUTION_TIMED_OUT":
     what = "estourou o tempo"
   else:
     what = "falhou"
@@ -363,23 +239,22 @@ def build_alert(job: Json, detail: Json, host: str, queue: Queue = OMQUEUE) -> J
   signal: Any = outcome.get("exitSignal")
   lines = [
     f"- Label: `{name}`",
-    f"- Job: `{job_id}` (tentativa {attempt.get('attemptNumber', '?')})",
+    f"- Job: `{job_id}`",
     f"- Estado: `{job['state']}`, resultado `{code}`"
     + (f", saída {exit_code}" if exit_code is not None else "")
     + (f", sinal {signal}" if signal else ""),
     f"- Diagnóstico: {outcome.get('diagnostic') or '-'}",
-    f"- Terminou: {local_time(attempt.get('finishedAt'))}",
+    f"- Terminou: {local_time(job.get('finishedAt'))}",
   ]
   # The tail goes in context, so the body stays a phone read (infra#11).
-  tail = stderr_tail(stderr_output)
   body = "\n".join(lines)
   body += f"\n\nÚltimas {len(tail)} linhas do stderr em `context.stderr_tail`."
-  hint = queue.inspect_hint(job_id, stderr_output.get("artifactId"))
-  body += f"\nInspecionar no {host}: {hint}\n"
+  body += f"\nInspecionar no {host}: {inspect_hint(job_id)}\n"
   body = mask_secrets(body)
 
-  # Unlabeled: the same command (Trigger input) failing again is one message.
-  digest = str(obj(detail.get("job")).get("triggerInputSha256") or job_id)
+  # Unlabeled: the same command and stdin failing again is one message.
+  ran = json.dumps([job.get("command"), job.get("stdin")])
+  digest = hashlib.sha256(ran.encode()).hexdigest()
   origin = obj(job.get("origin"))
   return {
     "author": f"omqueue-{host}",
@@ -410,7 +285,7 @@ def dedupe_key(host: str, label: Any, digest: str) -> str:  # noqa: ANN401
   return f"omqueue-{host}-{dedupe_name}"
 
 
-def minimal_alert(job: Json, host: str, error: Exception, queue: Queue) -> Json:
+def minimal_alert(job: Json, host: str, error: Exception) -> Json:
   """A short alert for a Job whose details couldn't be read."""
   job_id = str(job.get("jobId"))
   label = job.get("label")
@@ -420,7 +295,7 @@ def minimal_alert(job: Json, host: str, error: Exception, queue: Queue) -> Json:
   body = (
     f"- Label: `{name}`\n- Job: `{job_id}`\n- Estado: `{state}`\n\n"
     f"Detalhes indisponíveis: {reason}\n\n"
-    f"Inspecionar no {host}: {queue.inspect_hint(job_id)}\n"
+    f"Inspecionar no {host}: {inspect_hint(job_id)}\n"
   )
   return {
     "author": f"omqueue-{host}",
@@ -486,9 +361,9 @@ def post(inbox: str, message: Json) -> None:
     signal.signal(signal.SIGALRM, previous)
 
 
-def first_run(inbox: str | None, host: str, path: Path, queue: Queue) -> None:
-  jobs, _ = queue.failed_jobs()
-  save_seen(path, {queue.job_key(job) for job in jobs})
+def first_run(inbox: str | None, host: str, path: Path) -> None:
+  jobs, _ = failed_jobs()
+  save_seen(path, {job_key(job) for job in jobs})
   if not jobs or not inbox:
     return
   labels = sorted({job.get("label") or "(sem rótulo)" for job in jobs})
@@ -498,7 +373,7 @@ def first_run(inbox: str | None, host: str, path: Path, queue: Queue) -> None:
     f"O vigia de falhas da fila começou agora no {host}. Já havia {len(jobs)} "
     f"job(s) falhos ou sem resultado conhecido; não gerei alerta para eles.\n\n"
     f"Labels: {shown}{more}\n\n"
-    f"Ver: `{queue.failures_command}` no {host}.\n"
+    f"Ver: `omq ls --state failed,unknown` no {host}.\n"
   )
   post(
     inbox,
@@ -521,29 +396,25 @@ def is_skipped(label: object, skip: set[str]) -> bool:
   return label in skip or label.startswith(TRIAL_PREFIX)
 
 
-def reported_itself(detail: Json) -> bool:
+def reported_itself(job: Json, tail: list[str]) -> bool:
   """Whether the Job said it posted its own failure, and then exited by itself."""
-  attempts: list[Any] = detail.get("attempts") or [None]
-  attempt = obj(attempts[-1])
-  if obj(attempt.get("outcome")).get("exitCode") is None:
+  if obj(job.get("outcome")).get("exitCode") is None:
     return False
-  tail = stderr_tail(obj(obj(attempt.get("output")).get("stderr")))
   said = [line for line in tail if line.strip()]
   return said[-1:] == [REPORTED_LINE]
 
 
 def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
-  queue = host_queue()
   try:
-    watch_jobs(queue, inbox, host, skip, path)
+    watch_jobs(inbox, host, skip, path)
   finally:
     # Also when the Jobs can't be read: the engine's own problem explains why.
-    if inbox and not os.environ.get("OMQUEUE_WATCH_ENGINE"):
-      watch_health(queue, inbox, host)
+    if inbox:
+      watch_health(inbox, host)
 
 
-def watch_health(queue: Queue, inbox: str, host: str) -> None:
-  problems = queue.problems()
+def watch_health(inbox: str, host: str) -> None:
+  problems = queue_problems()
   if not problems:
     return
   try:
@@ -552,46 +423,43 @@ def watch_health(queue: Queue, inbox: str, host: str) -> None:
     warn(f"inbox unreachable at {inbox} ({error}); will retry next run")
 
 
-def watch_jobs(
-  queue: Queue, inbox: str | None, host: str, skip: set[str], path: Path
-) -> None:
+def watch_jobs(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
   seen = load_seen(path)
   if seen is None:
-    first_run(inbox, host, path, queue)
+    first_run(inbox, host, path)
     return
 
   started = time.monotonic()
-  jobs, complete = queue.failed_jobs()
-  current = {queue.job_key(job) for job in jobs}
+  jobs, complete = failed_jobs()
+  current = {job_key(job) for job in jobs}
   # Oldest first, so the inbox order follows the queue order.
-  new = [job for job in reversed(jobs) if queue.job_key(job) not in seen]
+  new = [job for job in reversed(jobs) if job_key(job) not in seen]
   posted = 0
   try:
     for job in new:
       if is_skipped(job.get("label"), skip) or not inbox:
-        seen.add(queue.job_key(job))
+        seen.add(job_key(job))
         continue
       if posted >= MAX_POSTS or time.monotonic() - started > RUN_BUDGET:
         break
       try:
-        detail = queue.job_detail(job["jobId"])
-        if reported_itself(detail):
-          seen.add(queue.job_key(job))
+        detail, tail = job_detail(job["jobId"])
+        if reported_itself(detail, tail):
+          seen.add(job_key(job))
           continue
-        alert = build_alert(job, detail, host, queue)
+        alert = build_alert(detail, tail, host)
       except Exception as error:  # noqa: BLE001 - one bad Job must not block the rest.
         warn(f"job {job.get('jobId')}: details unavailable ({type(error).__name__})")
-        alert = minimal_alert(job, host, error, queue)
+        alert = minimal_alert(job, host, error)
       post(inbox, alert)
       posted += 1
-      seen.add(queue.job_key(job))
+      seen.add(job_key(job))
   except InboxDownError as error:
     warn(f"inbox unreachable at {inbox} ({error}); will retry next run")
   finally:
-    # Forget keys that left the list, unless the list was cut short or empty. The
-    # other engine's keys stay: a switch back must not alert its failures again.
+    # Forget keys that left the list, unless the list was cut short or empty.
     if complete and jobs:
-      seen = {key for key in seen if key in current or not queue.owns_key(key)}
+      seen &= current
     save_seen(path, seen)
 
 

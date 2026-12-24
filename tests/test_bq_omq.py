@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Otávio Miranda
-"""scripts/bq with "engine": "omq" in its config, against tests/fake_omq.py."""
+"""What scripts/bq asks of omq, against tests/fake_omq.py."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 from typing import Any, cast
@@ -23,11 +22,7 @@ HEALTHY: dict[str, Any] = {
   "loopRunning": True,
   "version": "0.1.0",
 }
-OMQ_CONFIG = {
-  "engine": "omq",
-  "definitionId": "definition-default",
-  "concurrencyDefinitions": {"serial": "definition-serial"},
-}
+OMQ_CONFIG = {"engine": "omq"}
 
 
 class BqCase(unittest.TestCase):
@@ -40,34 +35,6 @@ class BqCase(unittest.TestCase):
     self.config.parent.mkdir(parents=True)
     self.state = self.root / "omq-state.json"
     self.write_state(HEALTHY)
-    self.omqueue_log = self.root / "omqueue.jsonl"
-    self.omqueue = self.root / "omqueue"
-    self.omqueue.write_text(
-      textwrap.dedent(
-        """\
-        #!/usr/bin/env python3
-        import json, os, sys
-        arguments = sys.argv[1:]
-        with open(os.environ["FAKE_OMQUEUE_LOG"], "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(arguments) + "\\n")
-        answers = {
-            "trigger": {"job": {"jobId": "job-old", "state": "queued"}},
-            "definition inspect": {"definition": {"currentRevision": 7}},
-            "definition apply": {"result": {"definitionId": "definition-new"}},
-            "definition enable": {},
-        }
-        name = arguments[0] if arguments[0] == "trigger" else " ".join(arguments[:2])
-        if name == "definition apply":
-            with open(arguments[2], encoding="utf-8") as handle:
-                known = json.load(handle).get("definitionId")
-            if known:
-                answers[name] = {"result": {"definitionId": known}}
-        print(json.dumps(answers[name]))
-        """
-      ),
-      encoding="utf-8",
-    )
-    self.omqueue.chmod(0o755)
 
   def write_state(self, status: dict[str, Any]) -> None:
     document: dict[str, Any] = {"jobs": [], "schedules": [], "status": status}
@@ -89,9 +56,7 @@ class BqCase(unittest.TestCase):
         **{key: value for key, value in os.environ.items() if "OLLAMA" not in key},
         "HOME": str(self.home),
         "BQ_OMQ": str(FAKE_OMQ),
-        "BQ_OMQUEUE": str(self.omqueue),
         "FAKE_OMQ_STATE": str(self.state),
-        "FAKE_OMQUEUE_LOG": str(self.omqueue_log),
         **environment,
       },
       check=False,
@@ -108,21 +73,13 @@ class BqCase(unittest.TestCase):
   def omq_calls(self) -> list[list[str]]:
     return cast("list[list[str]]", self.lines(Path(f"{self.state}.calls")))
 
-  def omqueue_calls(self) -> list[list[str]]:
-    return cast("list[list[str]]", self.lines(self.omqueue_log))
-
 
 class OmqSubmissionTests(BqCase):
   def setUp(self) -> None:
     super().setUp()
     self.configure(OMQ_CONFIG)
 
-  def tearDown(self) -> None:
-    # Whatever the case did, the old Queue heard nothing.
-    self.assertEqual(self.omqueue_calls(), [])
-
   def test_immediate_submission_sends_the_internal_run_as_a_job(self) -> None:
-    before = self.config.read_bytes()
     result = self.bq(
       *("--label", "relatório diário", "--concurrency-key", "new key", "--stdin"),
       *("--timeout", "2m", "--", "/usr/bin/true", "--flag", "a 'quoted' value"),
@@ -157,8 +114,6 @@ class OmqSubmissionTests(BqCase):
         "stdin": 'Olá, "世界"\n',
       },
     )
-    # A key needs no Definition here: the config other tools read stays as it was.
-    self.assertEqual(self.config.read_bytes(), before)
 
   def test_the_job_document_really_runs_the_command(self) -> None:
     written = self.root / "written.txt"
@@ -268,11 +223,6 @@ class OmqSubmissionTests(BqCase):
     result = self.bq("--", "/usr/bin/true", BQ_OMQ="")
     self.assertEqual(result.returncode, 0, result.stderr)
 
-  def test_the_engine_key_alone_is_a_configuration(self) -> None:
-    self.configure({"engine": "omq"})
-    result = self.bq("--concurrency-key", "k", "--", "/usr/bin/true")
-    self.assertEqual(result.returncode, 0, result.stderr)
-
   def test_bad_timeouts_are_usage_errors(self) -> None:
     for value in ("2d", "0m", "1.5h", "120", ""):
       with self.subTest(value=value):
@@ -293,7 +243,15 @@ class OmqSetupTests(BqCase):
     )
     self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), OMQ_CONFIG)
     self.assertEqual(self.omq_calls(), [["status", "--json"]])
-    self.assertEqual(self.omqueue_calls(), [])
+
+  def test_setup_configures_a_new_host_only_when_omq_is_ready(self) -> None:
+    self.config.unlink()
+    self.write_state({"healthy": False, "problems": ["the loop isn't running"]})
+    self.assertEqual(self.bq("--setup").returncode, 1)
+    self.assertFalse(self.config.exists())
+    self.write_state(HEALTHY)
+    self.assertEqual(self.bq("--setup").returncode, 0)
+    self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), OMQ_CONFIG)
 
   def test_setup_reports_a_healthy_engine(self) -> None:
     result = self.bq("--setup")
@@ -313,81 +271,42 @@ class OmqSetupTests(BqCase):
     self.assert_nothing_changed()
 
 
-class OmqueueStaysTests(BqCase):
-  """What the second engine must not change for a host still on OMQueue."""
+class NoQueueTests(BqCase):
+  """Hosts whose config is missing or isn't omq's."""
 
   def test_timeout_is_refused_before_anything_happens(self) -> None:
-    configs: list[tuple[dict[str, Any] | None, str]] = [
-      ({"definitionId": "d", "concurrencyDefinitions": {}}, "OMQueue"),
-      (None, "the local background fallback"),
-    ]
     marker = self.root / "must-not-run"
-    for config, engine in configs:
-      with self.subTest(engine=engine):
-        self.config.unlink(missing_ok=True)
-        if config is not None:
-          self.configure(config)
-        with tempfile.TemporaryFile() as unread:
-          unread.write(b"leave this unread")
-          unread.seek(0)
-          result = subprocess.run(  # noqa: S603
-            [
-              *(str(BQ), "--timeout", "2m", "--concurrency-key", "new", "--stdin"),
-              *("--", "/usr/bin/touch", str(marker)),
-            ],
-            stdin=unread,
-            capture_output=True,
-            text=True,
-            env={
-              **os.environ,
-              "HOME": str(self.home),
-              "BQ_OMQUEUE": str(self.omqueue),
-              "FAKE_OMQUEUE_LOG": str(self.omqueue_log),
-            },
-            check=False,
-          )
-          self.assertEqual(unread.tell(), 0)
-        self.assertEqual((result.returncode, result.stdout), (2, ""))
-        self.assertEqual(
-          result.stderr,
-          f"bq: --timeout requires the omq engine; this host uses {engine}\n",
-        )
-    self.assertEqual(self.omqueue_calls(), [])
+    with tempfile.TemporaryFile() as unread:
+      unread.write(b"leave this unread")
+      unread.seek(0)
+      result = subprocess.run(  # noqa: S603
+        [
+          *(str(BQ), "--timeout", "2m", "--stdin"),
+          *("--", "/usr/bin/touch", str(marker)),
+        ],
+        stdin=unread,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "HOME": str(self.home)},
+        check=False,
+      )
+      self.assertEqual(unread.tell(), 0)
+    self.assertEqual((result.returncode, result.stdout), (2, ""))
+    self.assertIn("--timeout needs the Queue", result.stderr)
     self.assertFalse(marker.exists())
-
-  def test_setup_and_new_keys_keep_other_config_keys(self) -> None:
-    base = {
-      "definitionId": "definition-default",
-      "concurrencyDefinitions": {"serial": "definition-serial"},
-    }
-    others = {"engine": "omqueue", "someoneElses": {"kept": [1, 2]}}
-    self.configure({**base, **others})
-
-    setup = self.bq("--setup")
-    self.assertEqual(setup.returncode, 0, setup.stderr)
-    self.assertEqual(
-      json.loads(self.config.read_text(encoding="utf-8")), {**base, **others}
-    )
-
-    new_key = self.bq("--concurrency-key", "new", "--", "/usr/bin/true")
-    self.assertEqual(new_key.returncode, 0, new_key.stderr)
-    keys = {"serial": "definition-serial", "new": "definition-new"}
-    self.assertEqual(
-      json.loads(self.config.read_text(encoding="utf-8")),
-      {**base, "concurrencyDefinitions": keys, **others},
-    )
-    self.assertEqual(self.omq_calls(), [])
 
   def test_an_unknown_engine_runs_nothing(self) -> None:
     marker = self.root / "must-not-run"
-    for engine in ("OMQ", "", None, ["omq"]):
-      with self.subTest(engine=engine):
-        self.configure({**OMQ_CONFIG, "engine": engine})
+    old: dict[str, Any] = {"definitionId": "d", "concurrencyDefinitions": {}}
+    others = [{"engine": engine} for engine in ("omqueue", "OMQ", "", None, ["omq"])]
+    for config in (old, *others):
+      with self.subTest(config=config):
+        self.configure(config)
         for arguments in (["--", "/usr/bin/touch", str(marker)], ["--setup"]):
           result = self.bq(*arguments)
           self.assertEqual(result.returncode, 1)
-          self.assertIn(f"unknown engine {engine!r}", result.stderr)
-    self.assertEqual((self.omq_calls(), self.omqueue_calls()), ([], []))
+          self.assertIn(f"unknown engine {config.get('engine')!r}", result.stderr)
+    self.assertEqual(self.omq_calls(), [])
     self.assertFalse(marker.exists())
 
 

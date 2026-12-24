@@ -16,10 +16,12 @@ import unittest
 from contextlib import redirect_stderr, suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 BQ = REPOSITORY / "scripts" / "bq"
+FAKE_OMQ = REPOSITORY / "tests" / "fake_omq.py"
 
 
 class BqCliTests(unittest.TestCase):
@@ -30,82 +32,23 @@ class BqCliTests(unittest.TestCase):
     self.home = self.root / "home"
     config_path = self.home / ".config" / "bq" / "config.json"
     config_path.parent.mkdir(parents=True)
-    config_path.write_text(
-      json.dumps({"definitionId": "definition-default", "concurrencyDefinitions": {}}),
-      encoding="utf-8",
-    )
-    self.capture_path = self.root / "captured-trigger.json"
-    self.definition_log = self.root / "definition-documents.jsonl"
-    self.fake_omqueue = self.root / "omqueue"
-    self.fake_omqueue.write_text(
-      textwrap.dedent(
-        """\
-                #!/usr/bin/env python3
-                import json
-                import os
-                import sys
+    config_path.write_text('{"engine": "omq"}', encoding="utf-8")
+    self.state = self.root / "omq-state.json"
+    self.state.write_text('{"jobs": [], "schedules": []}', encoding="utf-8")
+    self.documents = Path(f"{self.state}.documents")
 
-                arguments = sys.argv[1:]
-                if arguments[0] == "trigger":
-                    document = json.loads(open(arguments[2], encoding="utf-8").read())
-                    open(os.environ["FAKE_CAPTURE"], "w", encoding="utf-8").write(
-                        json.dumps(document, ensure_ascii=False)
-                    )
-                    print(json.dumps({"job": {"jobId": "job-123", "state": "queued"}}))
-                    raise SystemExit(0)
-                raise SystemExit(f"unsupported fake omqueue arguments: {arguments!r}")
-                """
-      ),
-      encoding="utf-8",
-    )
-    self.fake_omqueue.chmod(0o755)
+  def submitted_input(self) -> dict[str, Any]:
+    """What the last submission gave `bq --internal-run` on stdin."""
+    document = json.loads(self.documents.read_text("utf-8").splitlines()[-1])
+    return cast("dict[str, Any]", json.loads(document["stdin"]))
 
   def environment(self) -> dict[str, str]:
     return {
       **os.environ,
       "HOME": str(self.home),
-      "BQ_OMQUEUE": str(self.fake_omqueue),
-      "FAKE_CAPTURE": str(self.capture_path),
-      "FAKE_DEFINITION_LOG": str(self.definition_log),
+      "BQ_OMQ": str(FAKE_OMQ),
+      "FAKE_OMQ_STATE": str(self.state),
     }
-
-  def install_definition_fake(self) -> None:
-    self.fake_omqueue.write_text(
-      textwrap.dedent(
-        """\
-                #!/usr/bin/env python3
-                import json
-                import os
-                import sys
-                import uuid
-
-                arguments = sys.argv[1:]
-                if arguments[:2] == ["definition", "inspect"]:
-                    print(json.dumps({"definition": {"currentRevision": 7}}))
-                elif arguments[:2] == ["definition", "apply"]:
-                    with open(arguments[2], encoding="utf-8") as handle:
-                        document = json.load(handle)
-                    with open(
-                        os.environ["FAKE_DEFINITION_LOG"], "a", encoding="utf-8"
-                    ) as handle:
-                        handle.write(json.dumps(document) + "\\n")
-                    definition_id = document.get(
-                        "definitionId", f"created-{uuid.uuid4()}"
-                    )
-                    print(json.dumps({"result": {"definitionId": definition_id}}))
-                elif arguments[:2] == ["definition", "enable"]:
-                    print("{}")
-                elif arguments[0] == "trigger":
-                    print(json.dumps({"job": {"jobId": "job-123", "state": "queued"}}))
-                else:
-                    raise SystemExit(
-                        f"unsupported fake omqueue arguments: {arguments!r}"
-                    )
-                """
-      ),
-      encoding="utf-8",
-    )
-    self.fake_omqueue.chmod(0o755)
 
   def test_submission_does_not_consume_stdin_without_opt_in(self) -> None:
     with tempfile.TemporaryFile() as submission_stdin:
@@ -124,7 +67,7 @@ class BqCliTests(unittest.TestCase):
 
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(offset, 0)
-    trigger_input = json.loads(self.capture_path.read_text(encoding="utf-8"))
+    trigger_input = self.submitted_input()
     self.assertNotIn("stdin", trigger_input)
 
   def test_submission_persists_utf8_text_exactly_with_stdin(self) -> None:
@@ -143,7 +86,7 @@ class BqCliTests(unittest.TestCase):
           check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        trigger_input = json.loads(self.capture_path.read_text(encoding="utf-8"))
+        trigger_input = self.submitted_input()
         self.assertEqual(trigger_input["stdin"], value)
 
   def test_internal_input_rejects_malformed_and_non_object_json(self) -> None:
@@ -510,24 +453,6 @@ class BqCliTests(unittest.TestCase):
         self.assertIn("local background fallback", result.stderr)
         self.assertIn("does not support", result.stderr)
 
-  def test_configured_bq_never_falls_back_when_omqueue_is_unavailable(self) -> None:
-    marker = self.root / "must-not-run-locally"
-    environment = self.environment()
-    environment["BQ_OMQUEUE"] = str(self.root / "missing-omqueue")
-
-    # BQ is repository-owned and this test controls every literal argument.
-    result = subprocess.run(  # noqa: S603
-      [str(BQ), "--", "/usr/bin/touch", str(marker)],
-      text=True,
-      capture_output=True,
-      env=environment,
-      check=False,
-    )
-
-    self.assertNotEqual(result.returncode, 0)
-    self.assertIn("OMQueue CLI not found", result.stderr)
-    self.assertFalse(marker.exists())
-
   def test_dangling_queue_config_never_selects_local_fallback(self) -> None:
     config_path = self.home / ".config" / "bq" / "config.json"
     config_path.unlink()
@@ -544,7 +469,7 @@ class BqCliTests(unittest.TestCase):
     )
 
     self.assertNotEqual(result.returncode, 0)
-    self.assertIn("not configured", result.stderr)
+    self.assertIn("cannot read configuration", result.stderr)
     self.assertFalse(marker.exists())
 
   def test_unreadable_queue_config_path_never_selects_local_fallback(self) -> None:
@@ -567,94 +492,6 @@ class BqCliTests(unittest.TestCase):
     self.assertNotEqual(result.returncode, 0)
     self.assertIn("cannot inspect configuration", result.stderr)
     self.assertFalse(marker.exists())
-
-  def test_json_immediate_submission_prints_only_accepted_job(self) -> None:
-    # BQ is repository-owned and this test controls every literal argument.
-    result = subprocess.run(  # noqa: S603
-      [str(BQ), "--json", "--", "/usr/bin/true"],
-      input=b"",
-      capture_output=True,
-      env=self.environment(),
-      check=False,
-    )
-
-    self.assertEqual(result.returncode, 0, result.stderr.decode())
-    self.assertEqual(
-      json.loads(result.stdout),
-      {"jobId": "job-123", "state": "queued"},
-    )
-    self.assertEqual(result.stdout.count(b"\n"), 1)
-
-  def test_setup_reconciles_optional_stdin_for_serial_definitions(self) -> None:
-    config_path = self.home / ".config" / "bq" / "config.json"
-    config_path.write_text(
-      json.dumps(
-        {
-          "definitionId": "definition-default",
-          "concurrencyDefinitions": {"serial-key": "definition-serial"},
-        }
-      ),
-      encoding="utf-8",
-    )
-    self.install_definition_fake()
-
-    # BQ is repository-owned and this test controls every literal argument.
-    result = subprocess.run(  # noqa: S603
-      [str(BQ), "--setup"],
-      capture_output=True,
-      env=self.environment(),
-      check=False,
-      text=True,
-    )
-
-    self.assertEqual(result.returncode, 0, result.stderr)
-    documents = [
-      json.loads(line)
-      for line in self.definition_log.read_text(encoding="utf-8").splitlines()
-    ]
-    self.assertEqual(len(documents), 2)
-    for document in documents:
-      schema = document["triggerInputSchema"]
-      self.assertEqual(schema["properties"]["stdin"], {"type": "string"})
-      self.assertNotIn("stdin", schema["required"])
-    serial_document = next(
-      document
-      for document in documents
-      if document.get("definitionId") == "definition-serial"
-    )
-    self.assertEqual(serial_document["concurrencyKey"], "serial-key")
-    saved_config = json.loads(config_path.read_text(encoding="utf-8"))
-    self.assertEqual(
-      saved_config["concurrencyDefinitions"],
-      {"serial-key": "definition-serial"},
-    )
-
-  def test_lazy_concurrency_setup_does_not_contaminate_json_stdout(self) -> None:
-    self.install_definition_fake()
-
-    # BQ is repository-owned and this test controls every literal argument.
-    result = subprocess.run(  # noqa: S603
-      [
-        str(BQ),
-        "--json",
-        "--concurrency-key",
-        "new-serial-key",
-        "--",
-        "/usr/bin/true",
-      ],
-      input=b"",
-      capture_output=True,
-      env=self.environment(),
-      check=False,
-    )
-
-    self.assertEqual(result.returncode, 0, result.stderr.decode())
-    self.assertEqual(
-      json.loads(result.stdout),
-      {"jobId": "job-123", "state": "queued"},
-    )
-    self.assertNotIn(b"ready concurrency key", result.stdout)
-    self.assertIn(b"ready concurrency key", result.stderr)
 
   def test_json_rejects_scheduling_and_setup(self) -> None:
     # BQ is repository-owned and this test controls every literal argument.
@@ -785,29 +622,7 @@ class BqCliTests(unittest.TestCase):
 
     self.assertNotEqual(result.returncode, 0)
     self.assertIn(b"not valid UTF-8", result.stderr)
-    self.assertFalse(self.capture_path.exists())
-
-  def test_queue_resource_limit_rejection_is_returned(self) -> None:
-    self.fake_omqueue.write_text(
-      "#!/usr/bin/env python3\n"
-      "import sys\n"
-      "print('trigger input exceeds resource limit', file=sys.stderr)\n"
-      "raise SystemExit(23)\n",
-      encoding="utf-8",
-    )
-    self.fake_omqueue.chmod(0o755)
-
-    # BQ is repository-owned and this test controls every literal argument.
-    result = subprocess.run(  # noqa: S603
-      [str(BQ), "--stdin", "--", "/usr/bin/true"],
-      input=("á" * 100).encode("utf-8"),
-      capture_output=True,
-      env=self.environment(),
-      check=False,
-    )
-
-    self.assertEqual(result.returncode, 23)
-    self.assertIn(b"exceeds resource limit", result.stderr)
+    self.assertFalse(self.documents.exists())
 
   def test_help_warns_that_stdin_is_durable_and_not_for_secrets(self) -> None:
     # BQ is repository-owned and this test controls every literal argument.
@@ -840,28 +655,15 @@ class BqCliTests(unittest.TestCase):
         result = self.run_bq(word)
         self.assertEqual(result.returncode, 2)
         self.assertIn(f"bq -- {word}", result.stderr)
-        self.assertFalse(self.capture_path.exists())
+        self.assertFalse(self.documents.exists())
 
   def test_ls_still_runs_with_arguments_or_a_separator(self) -> None:
     for arguments in (("--", "ls"), ("ls", "-l")):
       with self.subTest(arguments=arguments):
-        self.capture_path.unlink(missing_ok=True)
+        self.documents.unlink(missing_ok=True)
         result = self.run_bq(*arguments)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.capture_path.exists())
-
-  def test_default_immediate_submission_keeps_human_acceptance_line(self) -> None:
-    # BQ is repository-owned and this test controls every literal argument.
-    result = subprocess.run(  # noqa: S603
-      [str(BQ), "--", "/usr/bin/true"],
-      input=b"",
-      capture_output=True,
-      env=self.environment(),
-      check=False,
-    )
-
-    self.assertEqual(result.returncode, 0, result.stderr.decode())
-    self.assertEqual(result.stdout, b"bq: accepted Job job-123 (queued)\n")
+        self.assertTrue(self.documents.exists())
 
 
 OLD_PYTHON = Path("/usr/bin/python3")

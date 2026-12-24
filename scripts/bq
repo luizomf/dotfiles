@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Luiz Otávio Miranda
 
-"""Submit work to OMQueue, to omq, or to a non-durable local background fallback."""
+"""Submit work to omq, or to a non-durable local background fallback."""
 
-import fcntl
 import json
 import math
 import os
@@ -14,9 +13,8 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager, suppress
+from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,14 +48,11 @@ if sys.version_info < (3, 10):  # noqa: UP036
 from typing import NoReturn, TextIO, TypedDict, TypeGuard  # noqa: E402
 
 CONFIG_PATH = Path.home() / ".config" / "bq" / "config.json"
-CONFIG_LOCK_PATH = CONFIG_PATH.with_name("config.lock")
-OMQUEUE = os.environ.get("BQ_OMQUEUE", "omqueue")
 # Bare words typed to ask about the queue that are also programs: `bq ls` ran ls
 # and `bq cron` ran /usr/sbin/cron, whose failure became an alert (2026-12-22).
 QUEUE_QUESTIONS = frozenset({"at", "cron", "jobs", "list", "ls", "ps", "status", "top"})
-# The "engine" key of config.json; without it the engine is OMQueue.
-ENGINE_OMQUEUE = "omqueue"
-ENGINE_OMQ = "omq"
+# What config.json must say: {"engine": "omq"}.
+ENGINE = "omq"
 INTERNAL_RUN = "--internal-run"
 INTERNAL_LOCAL_RUN = "--internal-local-run"
 FORWARDED_OLLAMA_ENVIRONMENT = (
@@ -66,11 +61,6 @@ FORWARDED_OLLAMA_ENVIRONMENT = (
   "OLLAMA_LOAD_TIMEOUT",
   "OLLAMA_KEEP_ALIVE",
 )
-
-
-class Config(TypedDict):
-  definitionId: str
-  concurrencyDefinitions: dict[str, str]
 
 
 class OptionalInternalRunInput(TypedDict, total=False):
@@ -132,7 +122,6 @@ def usage(stream: TextIO = sys.stdout) -> None:
     "  omq ls                 the jobs, newest first\n"
     "  omq logs ID            what one printed\n"
     "  omq schedules          what runs later; omq unschedule ID stops it\n"
-    "On a host whose engine is OMQueue, omqueue jobs, logs and schedules instead.\n"
     "\n"
     "Usage:\n"
     "  bq [OPTIONS] [--] EXECUTABLE [ARGUMENTS...]\n"
@@ -142,12 +131,10 @@ def usage(stream: TextIO = sys.stdout) -> None:
     "  bq --setup\n"
     """
 Backend:
-  A configured bq installation uses the engine that this host's
-  ~/.config/bq/config.json names: OMQueue, or omq with "engine": "omq". The
-  Queue below is either one. Without that file, bq starts one non-durable local
-  background process, which supports immediate execution, --in, and --at only.
-  A configured bq never falls back to it. --setup prepares OMQueue; for omq it
-  only reports whether the engine is ready.
+  With ~/.config/bq/config.json, bq submits to omq, this host's Queue. Without
+  that file, bq starts one non-durable local background process, which supports
+  immediate execution, --in, and --at only. A configured bq never falls back to
+  it. --setup checks that omq is ready and writes the file if there is none.
 
 Run now:
   With no timing option, submit one Trigger or local process and return after
@@ -174,7 +161,7 @@ Execution:
   --cwd DIR             Capture DIR instead of the current working directory.
   --concurrency-key KEY Serialize Queue work that uses the same non-empty key.
   --label LABEL         Add an optional Queue presentation name.
-  --timeout DURATION    Stop the command after 90s, 2m, or 1h (omq engine only).
+  --timeout DURATION    Stop the command after 90s, 2m, or 1h (Queue only).
   --stdin               Persist redirected UTF-8 stdin and restore it for the command.
   --json                Print immediate acceptance as one JSON document.
   --                    Separate bq options from the executable and its arguments.
@@ -184,8 +171,7 @@ Execution:
   background process. Interactive terminal input and binary input are not
   supported.
 
-  Omitting --concurrency-key preserves normal concurrent execution. With
-  OMQueue, each key lazily provisions one reusable Job Definition. The local
+  Omitting --concurrency-key preserves normal concurrent execution. The local
   fallback accepts the option for compatibility but does not serialize work.
 
   With a Queue, Labels are preserved exactly, are not identities, and do not
@@ -210,22 +196,6 @@ Examples:
   bq --in 1h --every 30m --count 4 -- ./reminder
   bq --cron '0 9 * * 1-5' --tz America/Sao_Paulo -- ./weekday-task""",
     file=stream,
-  )
-
-
-def run_omqueue(
-  arguments: list[str], *, capture: bool = False
-) -> subprocess.CompletedProcess[str]:
-  executable = shutil.which(OMQUEUE)
-  if not executable:
-    fail(f"OMQueue CLI not found: {OMQUEUE}")
-
-  # OMQUEUE intentionally selects an executable, but argv is literal and shell-free.
-  return subprocess.run(  # noqa: S603
-    [executable, *arguments],
-    check=False,
-    text=True,
-    capture_output=capture,
   )
 
 
@@ -281,99 +251,26 @@ def json_document(value: object) -> str:
   return json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
-def write_json_document(value: object) -> str:
-  with tempfile.NamedTemporaryFile(
-    mode="w", encoding="utf-8", prefix="bq-", suffix=".json", delete=False
-  ) as handle:
-    handle.write(json_document(value))
-    return handle.name
+def queue_configured() -> bool:
+  """Tell a host with a Queue from one with only the local fallback.
 
-
-def queue_configuration_present() -> bool:
+  Any config that isn't a good one is an error: work meant for the Queue must
+  not run outside it.
+  """
   try:
     CONFIG_PATH.lstat()
   except FileNotFoundError:
     return False
   except OSError as error:
     fail(f"cannot inspect configuration {CONFIG_PATH}: {error}")
+  try:
+    config: object = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+  except (OSError, ValueError) as error:
+    fail(f"cannot read configuration {CONFIG_PATH}: {error}")
+  engine = config.get("engine") if is_object_dict(config) else None
+  if engine != ENGINE:
+    fail(f"unknown engine {engine!r} in {CONFIG_PATH}; it must be {ENGINE!r}")
   return True
-
-
-def read_config_document() -> dict[object, object]:
-  try:
-    config_value: object = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-  except (OSError, json.JSONDecodeError, TypeError):
-    fail(f"not configured; run 'bq --setup' (expected {CONFIG_PATH})")
-
-  if not is_object_dict(config_value):
-    fail(f"invalid configuration in {CONFIG_PATH}")
-  return config_value
-
-
-def configured_engine() -> str | None:
-  """Name this host's Queue engine, or None when only the local fallback exists."""
-  if not queue_configuration_present():
-    return None
-  engine = read_config_document().get("engine", ENGINE_OMQUEUE)
-  if engine == ENGINE_OMQ:
-    return ENGINE_OMQ
-  if engine == ENGINE_OMQUEUE:
-    return ENGINE_OMQUEUE
-  fail(
-    f"unknown engine {engine!r} in {CONFIG_PATH}; "
-    f"use {ENGINE_OMQUEUE!r} or {ENGINE_OMQ!r}"
-  )
-
-
-def load_config() -> Config:
-  config_value = read_config_document()
-  definition_id = config_value.get("definitionId")
-  if not isinstance(definition_id, str) or not definition_id:
-    fail(f"invalid Definition identity in {CONFIG_PATH}")
-
-  concurrency_value = config_value.get("concurrencyDefinitions", {})
-  if not is_object_dict(concurrency_value):
-    fail(f"invalid concurrency Definition mapping in {CONFIG_PATH}")
-  concurrency_definitions: dict[str, str] = {}
-  for key, value in concurrency_value.items():
-    if not isinstance(key, str) or not key or not isinstance(value, str) or not value:
-      fail(f"invalid concurrency Definition mapping in {CONFIG_PATH}")
-    concurrency_definitions[key] = value
-
-  return {
-    "definitionId": definition_id,
-    "concurrencyDefinitions": concurrency_definitions,
-  }
-
-
-def load_definition_id() -> str:
-  return str(load_config()["definitionId"])
-
-
-def save_config(config: Config) -> None:
-  # Replace only these keys: "engine" and other tools' keys stay as they are now.
-  current = read_config_document() if queue_configuration_present() else {}
-  CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-  temporary = CONFIG_PATH.with_suffix(f".{os.getpid()}.tmp")
-  temporary.write_text(
-    json.dumps({**current, **config}, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-  )
-  temporary.chmod(0o600)
-  temporary.replace(CONFIG_PATH)
-
-
-@contextmanager
-def config_lock() -> Generator[None, None, None]:
-  CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-  descriptor = os.open(CONFIG_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
-  try:
-    os.fchmod(descriptor, 0o600)
-    fcntl.flock(descriptor, fcntl.LOCK_EX)
-    yield
-  finally:
-    fcntl.flock(descriptor, fcntl.LOCK_UN)
-    os.close(descriptor)
 
 
 def internal_run_command() -> dict[str, object]:
@@ -384,103 +281,9 @@ def internal_run_command() -> dict[str, object]:
   }
 
 
-def definition_document(
-  concurrency_key: str | None = None,
-) -> dict[str, object]:
-  document: dict[str, object] = {
-    "command": internal_run_command(),
-    "triggerInputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "executable": {"type": "string", "minLength": 1, "pattern": "^/"},
-        "arguments": {
-          "type": "array",
-          "items": {"type": "string"},
-        },
-        "workingDirectory": {
-          "type": "string",
-          "minLength": 1,
-          "pattern": "^/",
-        },
-        "stdin": {"type": "string"},
-        "ollamaEnvironment": {
-          "type": "object",
-          "properties": {
-            name: {"type": "string", "minLength": 1}
-            for name in FORWARDED_OLLAMA_ENVIRONMENT
-          },
-          "additionalProperties": False,
-        },
-      },
-      "required": ["executable", "arguments", "workingDirectory"],
-      "additionalProperties": False,
-    },
-    "resourceLimits": {
-      "triggerInputBytes": 1048576,
-      "attemptOutputBytes": 67108864,
-      "resultArtifactBytes": 16777216,
-    },
-    "retryPolicy": {"maxAttempts": 1},
-  }
-  if concurrency_key is not None:
-    document["concurrencyKey"] = concurrency_key
-  return document
-
-
-def current_definition_revision(definition_id: str) -> int:
-  result = run_omqueue(["definition", "inspect", definition_id, "--json"], capture=True)
-  if result.returncode != 0:
-    sys.stderr.write(result.stderr)
-    raise SystemExit(result.returncode)
-  try:
-    revision = json.loads(result.stdout)["definition"]["currentRevision"]
-  except (json.JSONDecodeError, KeyError, TypeError):
-    fail("OMQueue returned an invalid Definition inspection")
-  if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
-    fail("OMQueue returned an invalid Definition revision")
-  return revision
-
-
-def apply_definition(
-  existing_definition_id: str | None,
-  concurrency_key: str | None = None,
-) -> str:
-  document = definition_document(concurrency_key)
-  if existing_definition_id is not None:
-    document["definitionId"] = existing_definition_id
-    document["baseRevision"] = current_definition_revision(existing_definition_id)
-
-  document_path = write_json_document(document)
-  try:
-    result = run_omqueue(["definition", "apply", document_path, "--json"], capture=True)
-  finally:
-    Path(document_path).unlink()
-
-  if result.returncode != 0:
-    sys.stderr.write(result.stderr)
-    raise SystemExit(result.returncode)
-  try:
-    definition_id = json.loads(result.stdout)["result"]["definitionId"]
-  except (json.JSONDecodeError, KeyError, TypeError):
-    fail("OMQueue returned an invalid Definition response")
-  if not isinstance(definition_id, str) or not definition_id:
-    fail("OMQueue returned an invalid Definition identity")
-  if existing_definition_id is not None and definition_id != existing_definition_id:
-    fail("OMQueue returned a different Definition identity")
-
-  return definition_id
-
-
-def enable_definition(definition_id: str) -> None:
-  enabled = run_omqueue(["definition", "enable", definition_id, "--json"], capture=True)
-  if enabled.returncode != 0:
-    sys.stderr.write(enabled.stderr)
-    raise SystemExit(enabled.returncode)
-
-
-def check_omq() -> None:
-  """Report whether omq is ready; its own `omq install` is what changes things."""
+def setup() -> None:
+  """Report whether omq is ready, and point a host without a config at it."""
+  configured = queue_configured()
   result = run_omq(["status", "--json"])
   try:
     status: object = json.loads(result.stdout)
@@ -493,61 +296,10 @@ def check_omq() -> None:
     problems = status.get("problems")
     reasons = "; ".join(problems) if is_string_list(problems) else ""
     fail(f"omq is not healthy: {reasons or 'it gave no reason'}")
+  if not configured:
+    CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json_document({"engine": ENGINE}), encoding="utf-8")
   print(f"bq: ready (omq {status.get('version')})")
-
-
-def setup() -> None:
-  if configured_engine() == ENGINE_OMQ:
-    check_omq()
-    return
-  with config_lock():
-    if queue_configuration_present():
-      config = load_config()
-      existing_definition_id: str | None = config["definitionId"]
-      concurrency_definitions = config["concurrencyDefinitions"]
-    else:
-      existing_definition_id = None
-      concurrency_definitions = {}
-
-    definition_id = apply_definition(existing_definition_id)
-    reconciled_definitions = {
-      key: apply_definition(value, key)
-      for key, value in sorted(concurrency_definitions.items())
-    }
-    save_config(
-      {
-        "definitionId": definition_id,
-        "concurrencyDefinitions": reconciled_definitions,
-      }
-    )
-    enable_definition(definition_id)
-    for concurrency_definition_id in reconciled_definitions.values():
-      enable_definition(concurrency_definition_id)
-  print(f"bq: ready (Definition {definition_id})")
-
-
-def definition_for_concurrency_key(
-  concurrency_key: str | None, *, diagnostics_to_stderr: bool = False
-) -> str:
-  if concurrency_key is None:
-    return load_definition_id()
-
-  with config_lock():
-    config = load_config()
-    concurrency_definitions = config["concurrencyDefinitions"]
-    existing = concurrency_definitions.get(concurrency_key)
-    if existing is not None:
-      return existing
-
-    definition_id = apply_definition(None, concurrency_key)
-    concurrency_definitions[concurrency_key] = definition_id
-    save_config(config)
-    enable_definition(definition_id)
-    print(
-      f"bq: ready concurrency key {concurrency_key!r} (Definition {definition_id})",
-      file=sys.stderr if diagnostics_to_stderr else sys.stdout,
-    )
-    return definition_id
 
 
 def resolve_directory(value: str) -> str:
@@ -791,12 +543,6 @@ def validate_submission_timing(options: SubmissionOptions) -> None:
     fail("--json is supported only for immediate submissions", 2)
 
 
-def validate_timeout_support(engine: str | None) -> None:
-  if engine != ENGINE_OMQ:
-    current = "OMQueue" if engine else "the local background fallback"
-    fail(f"--timeout requires the omq engine; this host uses {current}", 2)
-
-
 def capture_submission_input() -> str:
   if sys.stdin.isatty():
     fail("--stdin requires piped or redirected UTF-8 input", 2)
@@ -814,8 +560,8 @@ def parse_submission(
     usage(sys.stderr)
     fail("missing executable", 2)
   validate_submission_timing(options)
-  if options.timeout_ms is not None:
-    validate_timeout_support(configured_engine())
+  if options.timeout_ms is not None and not queue_configured():
+    fail("--timeout needs the Queue; this host has only the local fallback", 2)
 
   executable = resolve_executable(
     arguments[executable_index], options.working_directory
@@ -835,113 +581,21 @@ def parse_submission(
   return trigger_input, options
 
 
-@dataclass(frozen=True)
-class OmqueueEngine:
-  """One command for OMQueue: a Trigger, or a Schedule, of its Job Definition."""
-
-  definition_id: str
-  trigger_input: dict[str, object]
-  label: str | None
-
-  def accept_job(self) -> tuple[object, object]:
-    document_path = write_json_document(self.trigger_input)
-    try:
-      arguments = [
-        "trigger",
-        self.definition_id,
-        document_path,
-        "--idempotency-key",
-        f"bq-{uuid.uuid4()}",
-      ]
-      if self.label is not None:
-        arguments.extend(["--label", self.label])
-      arguments.append("--json")
-      result = run_omqueue(arguments, capture=True)
-    finally:
-      Path(document_path).unlink()
-
-    if result.returncode != 0:
-      sys.stderr.write(result.stderr)
-      raise SystemExit(result.returncode)
-    try:
-      job = json.loads(result.stdout)["job"]
-      return job["jobId"], job["state"]
-    except (json.JSONDecodeError, KeyError, TypeError):
-      fail("OMQueue returned an invalid Trigger response")
-
-  def accept_schedule(self, timing: dict[str, str]) -> str:
-    document: dict[str, object] = {
-      "definitionId": self.definition_id,
-      "triggerInput": self.trigger_input,
-      # A one-time instant is already UTC, but OMQueue wants the zone spelled out.
-      "timeZone": "UTC",
-      **timing,
-      "latePolicy": "fire_once",
-    }
-    if self.label is not None:
-      document["label"] = self.label
-    document_path = write_json_document(document)
-    try:
-      applied = run_omqueue(
-        ["schedule", "apply", document_path, "--json"], capture=True
-      )
-    finally:
-      Path(document_path).unlink()
-
-    if applied.returncode != 0:
-      sys.stderr.write(applied.stderr)
-      raise SystemExit(applied.returncode)
-    try:
-      schedule_id = json.loads(applied.stdout)["result"]["scheduleId"]
-    except (json.JSONDecodeError, KeyError, TypeError):
-      fail("OMQueue returned an invalid Schedule response")
-    if not isinstance(schedule_id, str) or not schedule_id:
-      fail("OMQueue returned an invalid Schedule identity")
-
-    enabled = run_omqueue(["schedule", "enable", schedule_id, "--json"], capture=True)
-    if enabled.returncode != 0:
-      print(
-        f"bq: Schedule {schedule_id} was created but could not be enabled",
-        file=sys.stderr,
-      )
-      sys.stderr.write(enabled.stderr)
-      raise SystemExit(enabled.returncode)
-    return schedule_id
+def accepted(command: str, document: dict[str, object]) -> dict[object, object]:
+  result = run_omq([command, "-", "--json"], document)
+  if result.returncode != 0:
+    sys.stderr.write(result.stderr)
+    raise SystemExit(result.returncode)
+  try:
+    response: object = json.loads(result.stdout)
+  except json.JSONDecodeError:
+    response = None
+  if not is_object_dict(response):
+    fail(f"omq returned an invalid {command} response")
+  return response
 
 
-@dataclass(frozen=True)
-class OmqEngine:
-  """One command for omq: the same `bq --internal-run`, its input as stdin."""
-
-  job_document: dict[str, object]
-
-  def accept_job(self) -> tuple[object, object]:
-    job = self.accepted("submit", self.job_document)
-    return job.get("jobId"), job.get("state")
-
-  def accept_schedule(self, timing: dict[str, str]) -> str:
-    accepted = self.accepted("schedule-add", {**self.job_document, **timing})
-    schedule_id = accepted.get("scheduleId")
-    if not isinstance(schedule_id, str) or not schedule_id:
-      fail("omq returned an invalid schedule identity")
-    return schedule_id
-
-  @staticmethod
-  def accepted(command: str, document: dict[str, object]) -> dict[object, object]:
-    result = run_omq([command, "-", "--json"], document)
-    if result.returncode != 0:
-      sys.stderr.write(result.stderr)
-      raise SystemExit(result.returncode)
-    try:
-      response: object = json.loads(result.stdout)
-    except json.JSONDecodeError:
-      response = None
-    if not is_object_dict(response):
-      fail(f"omq returned an invalid {command} response")
-    return response
-
-
-def omq_job_document(
+def job_document(
   trigger_input: dict[str, object], options: SubmissionOptions
 ) -> dict[str, object]:
   document: dict[str, object] = {
@@ -957,23 +611,30 @@ def omq_job_document(
   return document
 
 
-def submit_now(engine: OmqueueEngine | OmqEngine, *, json_output: bool) -> None:
-  job_id, state = engine.accept_job()
+def submit_now(document: dict[str, object], *, json_output: bool) -> None:
+  job = accepted("submit", document)
+  job_id, state = job.get("jobId"), job.get("state")
   if not isinstance(job_id, str) or not job_id or not isinstance(state, str):
-    name = "OMQueue" if isinstance(engine, OmqueueEngine) else "omq"
-    fail(f"{name} returned an invalid Trigger response")
+    fail("omq returned an invalid submit response")
   if json_output:
     print(json.dumps({"jobId": job_id, "state": state}, separators=(",", ":")))
   else:
     print(f"bq: accepted Job {job_id} ({state})")
 
 
+def add_schedule(document: dict[str, object], timing: dict[str, str]) -> str:
+  schedule_id = accepted("schedule-add", {**document, **timing}).get("scheduleId")
+  if not isinstance(schedule_id, str) or not schedule_id:
+    fail("omq returned an invalid schedule identity")
+  return schedule_id
+
+
 def schedule_cron_submission(
-  engine: OmqueueEngine | OmqEngine, timing: dict[str, object]
+  document: dict[str, object], timing: dict[str, object]
 ) -> None:
   cron = str(timing["cron"])
   time_zone = str(timing.get("tz") or system_time_zone())
-  schedule_id = engine.accept_schedule({"timeZone": time_zone, "cron": cron})
+  schedule_id = add_schedule(document, {"timeZone": time_zone, "cron": cron})
   print(f"bq: scheduled {schedule_id} cron={cron!r} timeZone={time_zone}")
 
 
@@ -1005,18 +666,16 @@ def schedule_instants(timing: dict[str, object]) -> list[str]:
     fail("repetition produces an out-of-range date", 2)
 
 
-def schedule_submission(
-  engine: OmqueueEngine | OmqEngine, timing: dict[str, object]
-) -> None:
+def schedule_submission(document: dict[str, object], timing: dict[str, object]) -> None:
   if "cron" in timing:
-    schedule_cron_submission(engine, timing)
+    schedule_cron_submission(document, timing)
     return
 
   instants = schedule_instants(timing)
   count = len(instants)
   scheduled: list[tuple[str, str]] = []
   for occurrence, at in enumerate(instants):
-    schedule_id = engine.accept_schedule({"at": at})
+    schedule_id = add_schedule(document, {"at": at})
     scheduled.append((schedule_id, at))
     if count > 1:
       print(f"bq: scheduled {occurrence + 1}/{count} at={at} {schedule_id}")
@@ -1036,7 +695,7 @@ def local_due_instant(
     options = ", ".join(f"--{name}" for name in unsupported)
     fail(
       f"local background fallback does not support {options}; "
-      "run 'bq --setup' to use OMQueue scheduling",
+      "install omq and run 'bq --setup' to use its scheduling",
       2,
     )
 
@@ -1122,8 +781,7 @@ def submit_local_background(
 
 def submit(arguments: list[str]) -> None:
   trigger_input, options = parse_submission(arguments)
-  configured = configured_engine()
-  if configured is None:
+  if not queue_configured():
     submit_local_background(
       trigger_input,
       options.timing,
@@ -1132,18 +790,11 @@ def submit(arguments: list[str]) -> None:
     )
     return
 
-  engine: OmqueueEngine | OmqEngine
-  if configured == ENGINE_OMQ:
-    engine = OmqEngine(omq_job_document(trigger_input, options))
-  else:
-    definition_id = definition_for_concurrency_key(
-      options.concurrency_key, diagnostics_to_stderr=options.json_output
-    )
-    engine = OmqueueEngine(definition_id, trigger_input, options.label)
+  document = job_document(trigger_input, options)
   if options.timing:
-    schedule_submission(engine, options.timing)
+    schedule_submission(document, options.timing)
   else:
-    submit_now(engine, json_output=options.json_output)
+    submit_now(document, json_output=options.json_output)
 
 
 def internal_local_run(due_value: str) -> NoReturn:
@@ -1287,8 +938,7 @@ def main() -> None:
   if len(arguments) == 1 and arguments[0] in QUEUE_QUESTIONS:
     fail(
       f"bq only submits commands, so {arguments[0]!r} would run as a job. To see"
-      " the queue: omqueue jobs or schedules (omq ls or schedules where omq"
-      f" runs it). To run the program anyway: bq -- {arguments[0]}",
+      f" the queue: omq ls or omq schedules. To run the program: bq -- {arguments[0]}",
       2,
     )
   submit(arguments)
