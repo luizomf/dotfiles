@@ -172,6 +172,9 @@ com.apple.screencapture  target-screenshot  string  clipboard  # the same, newer
 [Lock Screen]
 host:com.apple.screensaver  idleTime  int  0  # no screen saver
 
+[General > Sharing > Screen Sharing]
+/Library/Preferences/com.apple.RemoteManagement  RestoreMachineState  bool  false  # closing Screen Sharing doesn't lock again a screen it found locked (no switch for it; seen working on macOS 27.3)
+
 [General > Software Update]
 /Library/Preferences/com.apple.SoftwareUpdate  AutomaticallyInstallMacOSUpdates  bool  false  # an update never restarts the Mac by itself
 /Library/Preferences/com.apple.SoftwareUpdate  AutomaticDownload  bool?  true  # but it downloads
