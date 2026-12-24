@@ -112,12 +112,14 @@ class AlertTests(unittest.TestCase):
         {"attempts": [{"outcome": outcome, "output": output}]}
       )
 
-    said = f"boom\n{watch.REPORTED_LINE}\none more line\n"
+    said = f"boom\n{watch.REPORTED_LINE}\n\n"
     self.assertTrue(reported(said, exitCode=65))
     self.assertFalse(reported(said, exitCode=None, exitSignal="SIGKILL"))
     self.assertFalse(reported("boom\n", exitCode=65))
     self.assertFalse(reported(f"echo {watch.REPORTED_LINE}\n", exitCode=65))
-    self.assertFalse(reported(said + "x\n" * 30, exitCode=65))
+    # A Job that only quoted the line, then failed, still alerts.
+    self.assertFalse(reported(said + "one more line\n", exitCode=65))
+    self.assertFalse(reported("\n", exitCode=65))
     self.assertFalse(watch.reported_itself({}))
 
   def test_non_ascii_stderr_fits_the_inbox_context_in_bytes(self):

@@ -16,8 +16,9 @@ says so by printing, once the inbox took it, the line
 
   omqueue-inbox-watch: already reported
 
-among its last 20 stderr lines: if it then exits by itself, it isn't posted
-again. Killed by a signal, or no line, and the alert comes from here.
+as its last non-empty stderr line: if it then exits by itself, it isn't posted
+again. Killed by a signal, or anything after that line (a Job may only be
+quoting it), and the alert comes from here.
 
 The dedupe_key is per host and label, so a Job failing every hour is one inbox
 message with a repeat count until it is marked done. With omq, an unhealthy
@@ -526,7 +527,9 @@ def reported_itself(detail: Json) -> bool:
   attempt = obj(attempts[-1])
   if obj(attempt.get("outcome")).get("exitCode") is None:
     return False
-  return REPORTED_LINE in stderr_tail(obj(obj(attempt.get("output")).get("stderr")))
+  tail = stderr_tail(obj(obj(attempt.get("output")).get("stderr")))
+  said = [line for line in tail if line.strip()]
+  return said[-1:] == [REPORTED_LINE]
 
 
 def watch(inbox: str | None, host: str, skip: set[str], path: Path) -> None:
