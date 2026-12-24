@@ -349,6 +349,25 @@ class PullAllTests(unittest.TestCase):
     result = self.run_pullall(GIT_CONFIG_GLOBAL=str(config))
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+  def test_what_comes_in_is_the_commit_the_guard_judged(self):
+    clone, _ = self.synced_ahead_of_push("clean")
+    self.run_git("-C", str(clone), "stash", "-u")
+    guard = self.home / "guard"
+    # The upstream moves while the guard is still looking.
+    guard.write_text(
+      "#!/bin/sh\nset -e\n"
+      'echo "$2" >"$HOME/judged"\n'
+      'later=$(git -C "$1" -c user.name=x -c user.email=x@example.invalid'
+      ' commit-tree "$2^{tree}" -p "$2" -m later)\n'
+      'git -C "$1" update-ref refs/remotes/origin/main "$later"\n'
+    )
+    guard.chmod(0o755)
+    self.run_git("-C", str(clone), "config", "pullall.guard", str(guard))
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    head = self.run_git("-C", str(clone), "rev-parse", "HEAD")
+    self.assertEqual(head, (self.home / "judged").read_text().strip())
+
   def synced_ahead_of_push(self, name: str) -> tuple[Path, Path]:
     """A clone whose working tree got origin's next commit by file copy only."""
     origin = self.home / "origin.git"
