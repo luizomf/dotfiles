@@ -310,6 +310,38 @@ class PullAllTests(unittest.TestCase):
       text=True,
     ).stdout.strip()
 
+  def test_a_guard_decides_whether_a_fetched_upstream_comes_in(self):
+    guard = self.home / "guard"
+    for name, prepare in (("clean", "restore"), ("copied", "keep")):
+      clone, _ = self.synced_ahead_of_push(name)
+      if prepare == "restore":
+        self.run_git("-C", str(clone), "stash", "-u")
+      before = self.run_git("-C", str(clone), "rev-parse", "HEAD")
+      self.run_git("-C", str(clone), "config", "pullall.guard", str(guard))
+      guard.unlink(missing_ok=True)
+      refusals = (None, "#!/bin/sh\necho 'not reviewed' >&2\nexit 1\n")
+      for content in refusals:
+        with self.subTest(name=name, guard=content):
+          if content:
+            guard.write_text(content)
+            guard.chmod(0o755)
+          result = self.run_pullall()
+          self.assertEqual(result.returncode, 1, result.stdout)
+          self.assertIn(
+            "FAILED: refused by its pullall.guard: " + str(clone), result.stdout
+          )
+          self.assertEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), before)
+      # It gets the repository, with the upstream already fetched.
+      guard.write_text(
+        "#!/bin/sh\nread -r _ </dev/null\n"
+        'new=$(git -C "$1" rev-parse "@{upstream}")\n'
+        '[ "$(git -C "$1" rev-parse HEAD)" != "$new" ]\n'
+      )
+      with self.subTest(name=name, guard="accepts"):
+        result = self.run_pullall()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), before)
+
   def synced_ahead_of_push(self, name: str) -> tuple[Path, Path]:
     """A clone whose working tree got origin's next commit by file copy only."""
     origin = self.home / "origin.git"
