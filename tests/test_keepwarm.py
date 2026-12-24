@@ -137,6 +137,47 @@ class KeepwarmTests(unittest.TestCase):
             stdout,
           )
 
+  def test_a_used_up_gemini_quota_is_a_working_login(self):
+    quota = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}'
+    denied = 'AGY_ERROR: {"status":"UNAUTHENTICATED","error_code":401}'
+    for target, error, status in (
+      ("agy", quota, 0),
+      ("agy", denied, 1),
+      ("claude-code", quota, 1),
+    ):
+      with (
+        self.subTest(target=target, error=error),
+        tempfile.TemporaryDirectory() as temporary,
+      ):
+        home = Path(temporary)
+        log = home / "dotfiles/scripts/keepwarm.log"
+        log.parent.mkdir(parents=True)
+        reply = f"*{target}*) echo '{error}' >&2; exit 3;;"
+        for name, body in (
+          ("ssh", f'cat >/dev/null\ncase "$*" in {reply} esac\necho Oi'),
+          ("sleep", "exit 0"),
+        ):
+          command = home / name
+          command.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+          command.chmod(0o755)
+        # Safe: ssh is a fixture, so nothing leaves this process.
+        result = subprocess.run(  # noqa: S603
+          ["/bin/bash", str(REPOSITORY / "scripts/keepwarm"), "--once"],
+          env={
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{home}{os.pathsep}{os.environ['PATH']}",
+            "KEEPWARM_INBOX": "none",
+          },
+          stdin=subprocess.DEVNULL,
+          capture_output=True,
+          timeout=20,
+          check=False,
+        )
+        text = log.read_text() if log.exists() else result.stdout.decode()
+        self.assertEqual(result.returncode, status, text)
+        self.assertEqual("login fine, quota used up" in text, status == 0, text)
+
   def test_inbox_alert_waits_for_the_hold_down(self):
     posts: list[str] = []
 

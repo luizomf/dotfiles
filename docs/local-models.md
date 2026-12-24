@@ -96,6 +96,9 @@ script: a running worker keeps its old functions. Do not use
 `pkill -f keepwarm`. The log is `~/dotfiles/scripts/keepwarm.log` on that
 machine; a starting worker trims it to its last 2000 lines once it passes 4000.
 
+A used-up Gemini quota (`RESOURCE_EXHAUSTED`) counts as a good ping: Google says
+it only to a login it accepted. The log line reads `login fine, quota used up`.
+
 Failures go to the log at once, and to the local inbox only after a hold-down: a
 target posts a high alert when a ping still fails 90 minutes after its first
 failure (`KEEPWARM_HOLD_SEC`, default 5400): in practice the third hourly cycle

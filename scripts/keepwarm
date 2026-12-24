@@ -171,6 +171,13 @@ run_ping() {
   rc=$?
   err="$(cat "$errfile")"; rm -f "$errfile"
 
+  # Google answers "quota used up" only to a login it accepted, and it can last
+  # days: nothing here to renew, so it's no failure.
+  if (( rc )) && [[ "$label" == */agy-sannux && "$err" == *'"status":"RESOURCE_EXHAUSTED"'* ]]; then
+    rc=0
+    out="login fine, quota used up"
+  fi
+
   # A failed ping does NOT kill the loop — just log it and retry next cycle.
   if [ "$rc" -eq 0 ]; then
     (( cycle_successes += 1 ))
