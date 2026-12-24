@@ -237,6 +237,36 @@ class SannuxEphemeralTests(unittest.TestCase):
     self.assertIn("email = ada@example.com", seen)
     self.assertIn("useConfigOnly = true", seen)
 
+  def test_an_agent_homes_own_gitconfig_does_not_replace_the_runs(self) -> None:
+    (self.home / ".gitconfig").write_text(
+      "[user]\n\tname = Ada\n\temail = ada@example.com\n", encoding="utf-8"
+    )
+    old = (
+      "[user]\n\tname = Old\n\tuseConfigOnly = false\n"
+      "[include]\n\tpath = ~/other\n[safe]\n\tdirectory = *\n"
+    )
+    config = self.pi_home / ".gitconfig"
+    linked = self.root / "linked.gitconfig"
+    for is_link in (False, True):
+      with self.subTest(is_link=is_link):
+        (linked if is_link else config).write_text(old, encoding="utf-8")
+        if is_link:
+          config.unlink()
+          config.symlink_to(linked)
+
+        result = self.run_script("pi", "--list-models")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = Path(f"{self.docker_log}.gitconfig").read_text(encoding="utf-8")
+        self.assertIn("directory = /workspace", seen)
+        self.assertIn("email = ada@example.com", seen)
+        self.assertIn("useConfigOnly = true", seen)
+        # Nothing of it stays: an include there would win over the run's lines.
+        for line in ("Old", "include", "directory = *"):
+          self.assertNotIn(line, seen)
+        # The run writes to its copy, never through a link to the real file.
+        self.assertEqual(config.read_text(encoding="utf-8"), old)
+
   def test_sannux_agent_home_replaces_the_templates_home(self) -> None:
     usual, clean = (self.root / "agent-homes" / name for name in ("agy", "agy-clean"))
     template_dir = self.sannux / "templates" / "agy"

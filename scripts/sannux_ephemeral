@@ -198,19 +198,6 @@ fi
 
 mkdir -p "$tmp_workspace"
 
-# The host-owned bind mount may not match the container user's UID. Trust only
-# the fixed container workspace through the ephemeral Git configuration.
-git config --file "$tmp_home/.gitconfig" --add safe.directory /workspace
-# No identity, no commit: git would sign with the machine's name.
-git config --file "$tmp_home/.gitconfig" user.useConfigOnly true
-
-host_git_name="$(git config --global --includes --get user.name || true)"
-host_git_email="$(git config --global --includes --get user.email || true)"
-if [[ -n "$host_git_name" && -n "$host_git_email" ]]; then
-  git config --file "$tmp_home/.gitconfig" user.name "$host_git_name"
-  git config --file "$tmp_home/.gitconfig" user.email "$host_git_email"
-fi
-
 case $template in
   claude-code|agy|pi)
     # Token refreshes in the copy are discarded.
@@ -224,6 +211,22 @@ case $template in
     printf "%b\n" "Template not configured"
     exit 1
 esac
+
+# After the copy, and in a file of its own: the agent home's .gitconfig could
+# win over these lines (an include), or be a link git would write through.
+rm -f "$tmp_home/.gitconfig"
+# The host-owned bind mount may not match the container user's UID. Trust only
+# the fixed container workspace through the ephemeral Git configuration.
+git config --file "$tmp_home/.gitconfig" --add safe.directory /workspace
+# No identity, no commit: git would sign with the machine's name.
+git config --file "$tmp_home/.gitconfig" user.useConfigOnly true
+
+host_git_name="$(git config --global --includes --get user.name || true)"
+host_git_email="$(git config --global --includes --get user.email || true)"
+if [[ -n "$host_git_name" && -n "$host_git_email" ]]; then
+  git config --file "$tmp_home/.gitconfig" user.name "$host_git_name"
+  git config --file "$tmp_home/.gitconfig" user.email "$host_git_email"
+fi
 
 shell_mode=0
 if [[ "${1:-}" == "--shell" ]]; then
