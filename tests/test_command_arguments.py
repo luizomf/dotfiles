@@ -21,8 +21,22 @@ COMMANDS = (
   "scripts/stop_omnivoicetts",
   "scripts/synchosts",
 )
+# These only check things, but a check run in place of the help answers nothing.
+HELP_ONLY = ("scripts/installs_sandbox_smoke", "scripts/vuln_check")
 # Anything one of them would act through.
-ACTORS = ("docker", "find", "git", "pgrep", "pkill", "rm", "rsync", "ssh", "tmux")
+ACTORS = (
+  "docker",
+  "find",
+  "git",
+  "npm",
+  "pgrep",
+  "pkill",
+  "rm",
+  "rsync",
+  "ssh",
+  "tmux",
+  "uv",
+)
 
 
 class CommandArgumentsTests(unittest.TestCase):
@@ -56,7 +70,7 @@ class CommandArgumentsTests(unittest.TestCase):
     )
 
   def test_help_prints_and_does_nothing(self) -> None:
-    for name in COMMANDS:
+    for name in (*COMMANDS, *HELP_ONLY):
       with self.subTest(command=name):
         result = self.run_command(name, "--help")
         self.assertEqual(result.returncode, 0, result.stderr)

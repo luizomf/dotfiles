@@ -22,10 +22,18 @@ set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 mode="${1:-}"
-[[ "$mode" == run || "$mode" == build ]] || {
-  sed -n '4,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+usage() { sed -n '3,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
+case "$mode" in
+run | build) ;;
+-h | --help)
+  usage
+  exit 0
+  ;;
+*)
+  usage >&2
   exit 64
-}
+  ;;
+esac
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/installs-smoke.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT

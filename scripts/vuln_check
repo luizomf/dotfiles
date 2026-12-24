@@ -135,6 +135,10 @@ def findings(packages: list[Package]) -> list[str]:
 
 
 def main() -> int:
+  if arguments := sys.argv[1:]:
+    asked = arguments in (["-h"], ["--help"])
+    print((__doc__ or "").strip(), file=sys.stdout if asked else sys.stderr)
+    return 0 if asked else 2
   packages = npm_packages() + uv_packages()
   if not packages:
     return 0
