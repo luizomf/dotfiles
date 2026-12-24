@@ -310,6 +310,64 @@ class PullAllTests(unittest.TestCase):
       text=True,
     ).stdout.strip()
 
+  def test_a_guard_decides_whether_a_fetched_upstream_comes_in(self):
+    guard = self.home / "guard"
+    for name, prepare in (("clean", "restore"), ("copied", "keep")):
+      clone, _ = self.synced_ahead_of_push(name)
+      if prepare == "restore":
+        self.run_git("-C", str(clone), "stash", "-u")
+      before = self.run_git("-C", str(clone), "rev-parse", "HEAD")
+      self.run_git("-C", str(clone), "config", "pullall.guard", str(guard))
+      guard.unlink(missing_ok=True)
+      refusals = (None, "#!/bin/sh\necho 'not reviewed' >&2\nexit 1\n")
+      for content in refusals:
+        with self.subTest(name=name, guard=content):
+          if content:
+            guard.write_text(content)
+            guard.chmod(0o755)
+          result = self.run_pullall()
+          self.assertEqual(result.returncode, 1, result.stdout)
+          self.assertIn(
+            "FAILED: refused by its pullall.guard: " + str(clone), result.stdout
+          )
+          self.assertEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), before)
+      # It gets the repository, with the upstream already fetched.
+      guard.write_text(
+        "#!/bin/sh\nread -r _ </dev/null\n"
+        '[ "$(git -C "$1" rev-parse "@{upstream}")" = "$2" ]\n'
+      )
+      with self.subTest(name=name, guard="accepts"):
+        result = self.run_pullall()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), before)
+
+  def test_only_the_checkouts_own_config_names_a_guard(self):
+    config = self.home / "gitconfig"
+    config.write_text("[pullall]\n  guard = /nonexistent\n")
+    clone, _ = self.synced_ahead_of_push("clean")
+    self.run_git("-C", str(clone), "stash", "-u")
+    result = self.run_pullall(GIT_CONFIG_GLOBAL=str(config))
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+  def test_what_comes_in_is_the_commit_the_guard_judged(self):
+    clone, _ = self.synced_ahead_of_push("clean")
+    self.run_git("-C", str(clone), "stash", "-u")
+    guard = self.home / "guard"
+    # The upstream moves while the guard is still looking.
+    guard.write_text(
+      "#!/bin/sh\nset -e\n"
+      'echo "$2" >"$HOME/judged"\n'
+      'later=$(git -C "$1" -c user.name=x -c user.email=x@example.invalid'
+      ' commit-tree "$2^{tree}" -p "$2" -m later)\n'
+      'git -C "$1" update-ref refs/remotes/origin/main "$later"\n'
+    )
+    guard.chmod(0o755)
+    self.run_git("-C", str(clone), "config", "pullall.guard", str(guard))
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    head = self.run_git("-C", str(clone), "rev-parse", "HEAD")
+    self.assertEqual(head, (self.home / "judged").read_text().strip())
+
   def synced_ahead_of_push(self, name: str) -> tuple[Path, Path]:
     """A clone whose working tree got origin's next commit by file copy only."""
     origin = self.home / "origin.git"
