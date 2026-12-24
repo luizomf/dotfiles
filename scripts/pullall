@@ -12,7 +12,7 @@
 # files (a plain `git pull` replaces them silently when the upstream starts
 # tracking their path). A checkout can have a guard, for a repository others may
 # push to: `git config --local pullall.guard /path/to/executable`. It runs after
-# the fetch as `guard REPOSITORY`, and unless it exits 0 the checkout stays where
+# the fetch as `guard REPOSITORY COMMIT`, COMMIT being what would come in, and unless it exits 0 the checkout stays where
 # it is and counts as failed. Each step has a 60s timeout (GNU timeout or gtimeout is
 # required; there is no unbounded fallback). An interrupted pull is not rolled
 # back: inspect the checkout before retrying. Test: python3 -m unittest tests.test_pullall
@@ -96,12 +96,18 @@ git_bounded() {
 }
 
 # guard_allows REPOSITORY: its pullall.guard, if it has one, lets the fetched
-# upstream in. A guard that is missing, fails or takes over two minutes refuses.
+# upstream in. Sets incoming to what may be merged: the very commit the guard
+# judged, never a name that could mean another one. A guard that is missing, fails or takes over two minutes refuses.
 guard_allows() {
   local guard
+  incoming='@{upstream}'
   guard=$(git -C "$1" config --local --get pullall.guard) || return 0
-  [[ "$(git -C "$1" rev-parse HEAD)" != "$(git -C "$1" rev-parse '@{upstream}')" ]] || return 0
-  "$timeout_command" --signal=TERM --kill-after=5s 120s "$guard" "$1" </dev/null && return 0
+  incoming=$(git -C "$1" rev-parse --verify --quiet '@{upstream}^{commit}') || {
+    fail "no upstream for its pullall.guard to judge: $1" 1
+    return 1
+  }
+  [[ "$(git -C "$1" rev-parse HEAD)" != "$incoming" ]] || return 0
+  "$timeout_command" --signal=TERM --kill-after=5s 120s "$guard" "$1" "$incoming" </dev/null && return 0
   fail "refused by its pullall.guard: $1" 1
   return 1
 }
@@ -344,7 +350,7 @@ adopt_verified() {
 }
 
 pull_repository() {
-  local repository=$1 required=${2:-0} status
+  local repository=$1 required=${2:-0} status incoming
 
   # A .git file is also a checkout (worktree/submodule). Do not mistake an
   # ordinary child directory inside a parent repository for its own checkout.
@@ -382,7 +388,7 @@ pull_repository() {
   # merge ignores submodule.recurse, so a moved submodule is left for status
   # to report instead of being checked out past this guard.
   if pull_step "$repository" fetch --all --prune && guard_allows "$repository" &&
-    pull_step "$repository" merge --ff-only --no-overwrite-ignore '@{upstream}'; then
+    pull_step "$repository" merge --ff-only --no-overwrite-ignore "$incoming"; then
     (( updated += 1 ))
   fi
   prline

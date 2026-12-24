@@ -334,13 +334,20 @@ class PullAllTests(unittest.TestCase):
       # It gets the repository, with the upstream already fetched.
       guard.write_text(
         "#!/bin/sh\nread -r _ </dev/null\n"
-        'new=$(git -C "$1" rev-parse "@{upstream}")\n'
-        '[ "$(git -C "$1" rev-parse HEAD)" != "$new" ]\n'
+        '[ "$(git -C "$1" rev-parse "@{upstream}")" = "$2" ]\n'
       )
       with self.subTest(name=name, guard="accepts"):
         result = self.run_pullall()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotEqual(self.run_git("-C", str(clone), "rev-parse", "HEAD"), before)
+
+  def test_only_the_checkouts_own_config_names_a_guard(self):
+    config = self.home / "gitconfig"
+    config.write_text("[pullall]\n  guard = /nonexistent\n")
+    clone, _ = self.synced_ahead_of_push("clean")
+    self.run_git("-C", str(clone), "stash", "-u")
+    result = self.run_pullall(GIT_CONFIG_GLOBAL=str(config))
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
   def synced_ahead_of_push(self, name: str) -> tuple[Path, Path]:
     """A clone whose working tree got origin's next commit by file copy only."""

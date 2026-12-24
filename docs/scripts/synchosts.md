@@ -75,8 +75,9 @@ a submodule that origin moves, and a commit made while `pullall` ran. A clean
 checkout's pull is a fetch plus `git merge --ff-only --no-overwrite-ignore`, so
 an ignored file where origin adds a path fails that pull instead of being
 replaced. A checkout whose origin others can push to can name an executable in
-`git config --local pullall.guard`: after the fetch it gets the checkout's path,
-and unless it exits 0 nothing comes in and the pull counts as failed.
+`git config --local pullall.guard`: after the fetch it gets the checkout's path
+and the commit that would come in, and unless it exits 0 nothing comes in and
+the pull counts as failed.
 
 ## What is excluded
 
