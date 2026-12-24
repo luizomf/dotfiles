@@ -237,7 +237,10 @@ else
     loginfo "Configurando Node.js e ferramentas npm..."
     # shellcheck disable=SC1091
     . "$NVM_DIR/nvm.sh"
-    nvm install --lts
+    # An exact version, so that a new machine gets what the others run, not
+    # whatever is LTS that day. The first one installed becomes nvm's default.
+    node_version=$(< "$REPO_DIR/config/node-version")
+    nvm install "$node_version"
     nvm install-latest-npm
     npm install --global prettier
   else

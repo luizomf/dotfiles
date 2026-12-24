@@ -119,7 +119,9 @@ the Fedora Homebrew selection. Omarchy's mise stays installed, but the shell
 puts pyenv/nvm first.
 
 nvm is always installed to `~/.nvm`, even when `XDG_CONFIG_HOME` or `NVM_DIR`
-points elsewhere; other existing nvm installations are left alone.
+points elsewhere; other existing nvm installations are left alone. Node is the
+exact version in `config/node-version`, not the latest LTS: bump that file when
+you move to another.
 
 The installer switches the login shell to Zsh and replaces Neovim, Ghostty, and
 fastfetch configuration, with backups under `~/.dotfiles-backups/`. Bash

@@ -154,7 +154,7 @@ class InstallPlatformTests(unittest.TestCase):
         result = self.shell(
           """
           set -Eeuo pipefail
-          export HOME=$2 XDG_CONFIG_HOME=$2/.config
+          export HOME=$2 XDG_CONFIG_HOME=$2/.config REPO_DIR=$4
           unset NVM_DIR
           unset -f nvm || :
           if [[ "$3" == inherited ]]; then
@@ -169,11 +169,14 @@ class InstallPlatformTests(unittest.TestCase):
           + node_setup,
           tmp,
           scenario,
+          str(ROOT),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((home / ".nvm/nvm.sh").is_file())
         self.assertEqual(sentinel.read_text(), "preserve me")
-        self.assertIn("nvm install --lts", result.stdout)
+        pinned = (ROOT / "config/node-version").read_text().strip()
+        self.assertRegex(pinned, r"^\d+\.\d+\.\d+$")
+        self.assertIn(f"nvm install {pinned}\n", result.stdout)
         self.assertIn("npm install --global prettier", result.stdout)
         self.assertNotIn("WRONG_NVM", result.stdout)
 
