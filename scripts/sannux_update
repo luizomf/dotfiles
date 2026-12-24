@@ -151,11 +151,10 @@ cache_under_1gb() {
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2> /dev/null; }
 
 job_field() {
-  omqueue job inspect "$1" --json | python3 -I -c '
+  omq show "$1" --json | python3 -I -c '
 import json, sys
-job = json.load(sys.stdin)["job"]
-attempt = (job.get("attempts") or [{}])[-1]
-print(job["job"]["state"], (attempt.get("outcome") or {}).get("exitCode"))'
+job = json.load(sys.stdin)
+print(job["state"], (job["outcome"] or {}).get("exitCode"))'
 }
 
 # Omnews answers when the probe gets any HTTP status below 500; Caddy answers
@@ -201,7 +200,7 @@ smoke() {
   )" || return 1
   job="$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["jobId"])' "$accepted")" || return 1
   echo "Smoke job: $job (queued behind any Daily Paper work)"
-  omqueue logs "$job" --raw 2>&1 | tee "$out"
+  omq logs "$job" -f 2>&1 | tee "$out"
   while :; do
     read -r state exit_code < <(job_field "$job") || state=""
     case "$state" in succeeded | failed | cancelled | unknown | "") break ;; esac

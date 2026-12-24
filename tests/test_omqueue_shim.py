@@ -777,37 +777,6 @@ class StatusTests(ShimCase):
 class CallerTests(ShimCase):
   """The scripts and one-liners that parse `omqueue`, run as they are."""
 
-  def test_omqueue_top(self) -> None:
-    result = self.run_command(str(SCRIPTS / "omqueue_top"), "--limit", "3")
-    self.assertEqual((result.returncode, result.stderr), (0, ""))
-    header, queued, running, succeeded = result.stdout.splitlines()
-    self.assertTrue(header.startswith("JOB ID"))
-    self.assertEqual(
-      queued.split(), [QUEUED, "(unnamed)", "queued", "-", "-", "-", "-"]
-    )
-    self.assertEqual(running.split()[3:6], ["1", f"{RUNNING}-1", f"{RUNNING}-2"])
-    self.assertIn('"tick"', succeeded)
-
-    one = self.run_command(str(SCRIPTS / "omqueue_top"), "--job-id", FAILED)
-    self.assertEqual((one.returncode, one.stderr), (0, ""))
-    self.assertIn(f"{FAILED}-2", one.stdout.splitlines()[1])
-
-  def test_omqueue_follow(self) -> None:
-    follow = str(SCRIPTS / "omqueue_follow")
-    result = self.run_command(follow, "--label", "nightly report", "--raw")
-    self.assertEqual((result.returncode, result.stdout), (0, STDOUT))
-    human = self.run_command(follow, FAILED)
-    chunk = json.dumps({"encoding": "utf8", "text": STDOUT}, separators=(",", ":"))
-    self.assertIn(f"Attempt 1 stdout [0..{len(STDOUT)}]: {chunk}", human.stdout)
-
-  def test_omqueue_schedule(self) -> None:
-    result = self.run_command(str(SCRIPTS / "omqueue_schedule"))
-    self.assertEqual((result.returncode, result.stderr), (0, ""))
-    _, once, cron = result.stdout.splitlines()
-    self.assertIn("2030-01-02T12:00:00.000Z", once)
-    self.assertIn("cron */5 * * * * [America/Sao_Paulo]", cron)
-    self.assertIn('"/home/me/bin/report" "--draft"', cron)
-
   def test_a_probe_reads_the_state_from_the_first_line(self) -> None:
     line = self.run_command(
       "/bin/bash", "-c", "set -o pipefail; omqueue job list --label tick | head -1"
@@ -815,15 +784,6 @@ class CallerTests(ShimCase):
     match = re.search(r"state=(\w+) createdAt=(\S+)", line)
     assert match is not None
     self.assertEqual(match.groups(), ("succeeded", "2026-06-22T12:00:00.100Z"))
-
-  def test_sannux_update_reads_state_and_exit_code(self) -> None:
-    source = (SCRIPTS / "sannux_update").read_text(encoding="utf-8")
-    function = source[source.index("job_field() {") :]
-    function = function[: function.index("\n}\n") + 3]
-    result = self.run_command(
-      "/bin/bash", "-c", f'{function}job_field "$1"', "_", FAILED
-    )
-    self.assertEqual((result.stdout, result.stderr), ("failed 1\n", ""))
 
   def test_an_artifact_can_be_found_in_the_human_text(self) -> None:
     inspected = self.text("job", "inspect", FAILED)

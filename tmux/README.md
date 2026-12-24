@@ -227,7 +227,7 @@ automatic save job.
 
 ## Optional Queue autosave
 
-An operator can enable an hourly OMQueue Schedule on each host, labeled
+An operator can add an hourly `bq` schedule on each host, labeled
 `tmux-lazy-autosave`, with cron `0 * * * *`. Autosave replaces the same
 checkpoint as manual save; it does not keep snapshot history.
 
@@ -236,30 +236,16 @@ explicit `PATH` containing the chosen tmux and shell toolchains. Select the
 host's default socket explicitly so an agent's custom socket cannot become the
 autosave target. No shell background `&` or additional daemon is needed.
 
-To change the interval on a host without creating a duplicate Schedule:
+Schedules can't be edited. To change the interval on a host:
 
-1. Find its ID with `omqueue_schedule --label tmux-lazy-autosave`.
-2. Read the current revision with `omqueue schedule inspect <id> --json`.
-3. Create a private temporary file with `document=$(mktemp)` and export with
-   `omqueue schedule export <id> > "$document"`. Do not add `--json`; it wraps
-   the portable document in an operational response.
-4. Edit that document: add `scheduleId` from the inspection and set
-   `baseRevision` to its `currentRevision`, then change `cron`. Use
-   `*/30 * * * *` for every 30 minutes, `0 * * * *` for hourly, or `0 */2 * * *`
-   for every two hours. These are wall-clock boundaries, not intervals measured
-   from installation. Keep the remaining fields intact.
-5. Apply with `omqueue schedule apply "$document" --json`, then remove the
-   temporary document with `rm -- "$document"`. A stale revision is rejected;
-   inspect again instead of creating a replacement Schedule. Repeat on each host
-   that should change.
-
-Use `omqueue schedule disable <id>` to pause and `omqueue schedule enable <id>`
-to resume. Changes affect future occurrences, not already-created Jobs. Keep
-exported Schedule documents local: they include host-specific command paths.
-
-Where `bq` runs on omq (`"engine": "omq"` in `~/.config/bq/config.json`),
-Schedules are not edited, paused or resumed: add one with the new cron through
-`bq`, then remove the old one with `omq unschedule <id>`.
+1. Find the current one, with its command:
+   `omqueue_schedule --label tmux-lazy-autosave`.
+2. Submit the same command with the new cron through `bq`. Use `*/30 * * * *`
+   for every 30 minutes, `0 * * * *` for hourly, or `0 */2 * * *` for every two
+   hours. These are wall-clock boundaries, not intervals measured from
+   installation.
+3. Remove the old one with `omq unschedule <id>`, which is also how to stop
+   autosave. Repeat on each host that should change.
 
 ## Sockets and state directories
 

@@ -447,7 +447,7 @@ class InlinePythonMatcherTests(unittest.TestCase):
     self.assert_flagged(
       "python3 -c 'import json'",
       'x="$(python3 -c \'print(1)\' "$a")"',
-      "omqueue job inspect x --json | python3 -c 'import json'",
+      "omq show x --json | python3 -c 'import json'",
       "python3 - \"$file\" <<'PY'",
       "python -m rich.markdown -",
       "/usr/bin/python3 -c pass",

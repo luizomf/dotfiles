@@ -18,10 +18,6 @@ _om_lazy_completion() {
       completion_script="$(command just --completions zsh)" || return
       completion_function=_just
       ;;
-    omqueue)
-      completion_script="$(command omqueue completion zsh)" || return
-      completion_function=_omqueue_zsh
-      ;;
     *) return 1 ;;
   esac
 
@@ -43,7 +39,6 @@ _om_lazy_completion() {
 
 # Preserve the existing availability gates; compinit still handles other tools.
 (( $+commands[gh] )) && compdef _om_lazy_completion gh
-(( $+commands[omqueue] )) && compdef _om_lazy_completion omqueue
 (( $+commands[tailscale] )) && compdef _om_lazy_completion tailscale
 if (( $+commands[just] )) && [[ -f Justfile ]]; then
   compdef _om_lazy_completion just

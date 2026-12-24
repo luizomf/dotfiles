@@ -18,9 +18,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 SANNUX_UPDATE = REPOSITORY / "scripts" / "sannux_update"
 BUILD_LIBRARY = REPOSITORY / "scripts" / "lib" / "sannux-build-proxy.sh"
 
-JOB_JSON = json.dumps(
-  {"job": {"job": {"state": "failed"}, "attempts": [{"outcome": {"exitCode": 1}}]}}
-)
+JOB_JSON = json.dumps({"state": "failed", "outcome": {"exitCode": 1}})
 START_HINT = "Start Omnews with the OMNEWS-START-HINT"
 
 
@@ -85,11 +83,11 @@ class SannuxUpdateTests(unittest.TestCase):
         esac"""),
     )
     self.stub(
-      "omqueue",
+      "omq",
       f"""\
       case "$1" in
         logs) echo "FAIL: Daily Paper smoke test; report={self.report}" ;;
-        job) echo '{JOB_JSON}' ;;
+        show) echo '{JOB_JSON}' ;;
       esac""",
     )
     (self.projects / "daily-paper" / "lib" / "host-paths.sh").write_text(
