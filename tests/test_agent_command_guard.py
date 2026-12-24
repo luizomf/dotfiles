@@ -1221,6 +1221,8 @@ class ProcessKillTests(unittest.TestCase):
       "tmux kill-ser",
       # a pkill pattern that matches too much
       "pkill -f pytest",
+      "pkill -f 2026",
+      "pkill -f sprint-2026-12",
       "pkill -f 'just check'",
       'pkill -f "^just check$"',
       "pkill -fx 'just check'",
@@ -1345,6 +1347,7 @@ class ProcessKillTests(unittest.TestCase):
       "pkill -f '/tmp/lane-12/worker'",
       "pkill -f 'http.server 8765'",
       "pkill -f 'astro dev --port 4321'",
+      "pkill -f 20261224",
       "ssh box 'pkill -f \"user-data-dir=$HOME/.cache/xvfb/profile\"'",
       "pkill -u me -f build.sh",
       'pkill -f "${pattern:?}"',

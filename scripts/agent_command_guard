@@ -1958,6 +1958,7 @@ PKILL_LONG = {
 }
 PKILL_LONG_FLAGS = {"--full", "--exact", "--inverse", "--ignore-case"}
 SIGNAL_WORD_RE = re.compile(r"-(?:\d+|(?:SIG)?[A-Z]{2,}[0-9+-]*)")  # -9, -KILL
+ID_RE = re.compile(r"(?<!\d)(?!(?:19|20)\d\d(?!\d))\d{4,}")  # 4+ digits, not a year
 SCRIPT_NAME_RE = re.compile(
   r"[\w.+-]*[\w-]{2,}\.(?:sh|bash|zsh|fish|py|rb|pl|php|lua|js|mjs|cjs|ts|mts"
   r"|jsx|tsx|go|rs|jar|exs?|swift|kts?)"
@@ -2136,7 +2137,7 @@ def names_program(pattern: str, cwd: Path | None) -> bool:
   A tool name (`pytest`, `just check`, `node`), anchored or not, matches every
   agent's run of it on a shared host; a script file (`run-tests.sh`), a path
   (`scripts/keepwarm`) or a port or id of 4+ digits (`http.server 8765`)
-  names one.
+  names one. A year doesn't: `2026` is in the paths of half the house.
   """
   for branch in re.split(r"\\?\|", pattern):
     text = re.sub(r"\\([^A-Za-z0-9])", r"\1", branch)  # `\.` is a dot
@@ -2147,7 +2148,7 @@ def names_program(pattern: str, cwd: Path | None) -> bool:
 
 
 def names_one(token: str, cwd: Path | None) -> bool:  # noqa: PLR0911
-  """A script file, a 4+ digit number, or a path to one program.
+  """A script file, a 4+ digit number that is no year, or a path to one program.
 
   Not a path that is a directory (on this host), a home, a system directory or
   an app bundle, nor a tool in a shared `bin` (`/opt/homebrew/bin/node`,
@@ -2157,7 +2158,7 @@ def names_one(token: str, cwd: Path | None) -> bool:  # noqa: PLR0911
   token = token.strip("'\"").rsplit("=", 1)[-1]
   if len(token) > TOKEN_MAX:
     return False
-  if SCRIPT_NAME_RE.fullmatch(Path(token).name) or re.search(r"\d{4,}", token):
+  if SCRIPT_NAME_RE.fullmatch(Path(token).name) or ID_RE.search(token):
     return True
   if "/" not in token or token.endswith("/"):
     return False
