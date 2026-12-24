@@ -202,9 +202,9 @@ class MacSettingsTests(unittest.TestCase):
     self.run_script("apply")
     self.assertIn("\n0 of ", self.run_script("check"))
     self.assertIn("Nothing to change", self.run_script("apply"))
-    self.assertNotRegex(
-      SHARED.read_text(), r"/Users/|/home/|gdrive|@\w+\.|\d+\.\d+\.\d+"
-    )
+    # A closed loopback port names nobody's host: the one address that may show.
+    shared = SHARED.read_text().replace("//127.0.0.1:", "//loopback:")
+    self.assertNotRegex(shared, r"/Users/|/home/|gdrive|@\w+\.|\d+\.\d+\.\d+")
 
 
 if __name__ == "__main__":

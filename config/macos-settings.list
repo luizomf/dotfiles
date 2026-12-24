@@ -29,6 +29,7 @@ com.apple.assistant.support  "Search Queries Data Sharing Status"  int  2  # don
 [Privacy, AirDrop and Apple's extras]
 "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory"  AutoSubmit  bool  false  # no crash reports or Mac usage data to Apple
 "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory"  ThirdPartyDataSubmit  bool  false  # nor to the apps' developers
+"/Library/Application Support/CrashReporter/DiagnosticMessagesHistory"  OverrideSubmissionURL  string  https://127.0.0.1:9/submit  # macOS uploads even with the switch off: send it to a closed local port
 com.apple.Safari  UniversalSearchEnabled  bool  false  # Safari doesn't send what is typed to Apple for suggestions
 com.apple.AdLib  allowApplePersonalizedAdvertising  bool  false  # Apple's ads don't use your data
 com.apple.assistant.support  "Dictation Enabled"  bool?  false  # Apple's dictation off
