@@ -26,7 +26,7 @@ import tty
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 if TYPE_CHECKING:
-  from collections.abc import Callable
+  from collections.abc import Callable, Sequence
 
 CursorMode = Literal["hide", "show", "blink", "toggle"]
 
@@ -53,7 +53,9 @@ ASCII_POOL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,-
 BLOCK_POOL = "░▒▓█▄▀▐▌▖▗▘▝▚▞■□▪▫"
 BRAILLE_POOL = "".join(chr(0x2800 + n) for n in range(256))
 CJK_POOL = "漢字日本語中文測試繁體简体你好世界"
-EMOJI_POOL = "😀🚀🔥🌍🎉🧠📦🛠️👩‍💻🧑‍🚀🏳️‍🌈"
+# One entry per cluster: picking from a plain string would split the joined ones
+# (woman, joiner, laptop) and send loose pieces, which no terminal can align.
+EMOJI_POOL = ("😀", "🚀", "🔥", "🌍", "🎉", "🧠", "📦", "🛠️", "👩‍💻", "🧑‍🚀", "🏳️‍🌈")
 SPINNER_POOL = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 # ~20k distinct wide glyphs: far more than any glyph atlas holds, so every
@@ -171,7 +173,7 @@ class Args(argparse.Namespace):
 
 
 def build_rows(
-  pool: str, width: int, height: int, rng: random.Random, cells: int = 1
+  pool: Sequence[str], width: int, height: int, rng: random.Random, cells: int = 1
 ) -> bytes:
   """Full-screen repaint: home cursor, then absolute-position every row."""
   count = max(1, width // cells)
