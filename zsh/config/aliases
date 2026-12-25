@@ -12,6 +12,7 @@ alias gitreset='git add . && git reset --hard'
 # Kill
 alias killcode='pkill -9 -f "Visual Studio Code"'
 alias killchrome='pkill -9 -f "Google Chrome"'
+alias killhelium='pkill -9 -f "^/Applications/Helium.app/"' # anchored: a loose "Helium" also hits editors and agents
 alias killnode='pkill -9 -f node'
 alias killpython='pkill -9 -f python'
 alias killffmpeg='pkill -9 -f ffmpeg'
