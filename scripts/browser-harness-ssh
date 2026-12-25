@@ -97,6 +97,7 @@ remote_endpoint() {
     -o ConnectTimeout=10 \
     "$host" \
     'for f in \
+      "$HOME/Library/Application Support/net.imput.helium/DevToolsActivePort" \
       "$HOME/Library/Application Support/Google/Chrome/DevToolsActivePort" \
       "$HOME/Library/Application Support/Chromium/DevToolsActivePort" \
       "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
