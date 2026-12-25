@@ -77,7 +77,10 @@ an ignored file where origin adds a path fails that pull instead of being
 replaced. A checkout whose origin others can push to can name an executable in
 `git config --local pullall.guard`: after the fetch it gets the checkout's path
 and the commit that would come in, and unless it exits 0 nothing comes in and
-the pull counts as failed.
+the pull counts as failed. A project cloned on one host only reaches the others
+as a copy without `.git`, which nothing updates: `pullall` names each one (a
+folder with a `.gitignore` but no `.git`) at the end of its summary, to be
+cloned there.
 
 ## What is excluded
 

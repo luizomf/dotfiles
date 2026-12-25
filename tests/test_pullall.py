@@ -175,6 +175,25 @@ class PullAllTests(unittest.TestCase):
     )
     self.assertEqual((dirty / "work.txt").read_text(), "uncommitted work")
 
+  def test_a_copy_without_git_is_named_once_and_ordinary_folders_are_not(self):
+    copy = self.projects / "copied"
+    (copy / "sub").mkdir(parents=True)
+    (copy / ".gitignore").write_text("target/\n")
+    (copy / "sub" / ".gitignore").write_text("x\n")
+    (self.projects / "ordinary").mkdir()
+    nested = self.projects / "learn" / "nested copy"
+    nested.mkdir(parents=True)
+    (nested / ".gitignore").write_text("x\n")
+    result = self.run_pullall()
+    self.assertEqual(result.returncode, 0, result.stderr)
+    summary = result.stdout.split("pullall summary:")[-1]
+    named = [
+      line.split("(clone it here): ")[1]
+      for line in summary.splitlines()
+      if "(clone it here): " in line
+    ]
+    self.assertEqual(sorted(named), sorted([str(copy), str(nested)]))
+
   def test_organizational_directories_are_searched_only_one_level_deeper(self):
     self.repository(self.projects / "direct")
     self.repository(self.projects / "learn" / "nested repo")

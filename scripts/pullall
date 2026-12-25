@@ -15,7 +15,9 @@
 # the fetch as `guard REPOSITORY COMMIT`, COMMIT being what would come in, and unless it exits 0 the checkout stays where
 # it is and counts as failed. Each step has a 60s timeout (GNU timeout or gtimeout is
 # required; there is no unbounded fallback). An interrupted pull is not rolled
-# back: inspect the checkout before retrying. Test: python3 -m unittest tests.test_pullall
+# back: inspect the checkout before retrying. A folder with a .gitignore but no
+# .git is named at the end: synchosts carries files without .git, so a project
+# cloned on one host only reaches the others as a copy nothing updates. Test: python3 -m unittest tests.test_pullall
 
 set -uo pipefail
 
@@ -40,6 +42,7 @@ esac
 
 failures=()
 skipped_dirty=()
+gitless_copies=()
 adopt_detail=''
 updated=0
 dirty=0
@@ -64,6 +67,9 @@ finish() {
     "$updated" "$dirty" "$non_repository" "$local_only" "${#failures[@]}"
   for item in ${skipped_dirty[@]+"${skipped_dirty[@]}"}; do
     printf '  not pulled, local changes: %s\n' "$item"
+  done
+  for item in ${gitless_copies[@]+"${gitless_copies[@]}"}; do
+    printf '  not a checkout, a copy without .git (clone it here): %s\n' "$item"
   done
   for item in ${failures[@]+"${failures[@]}"}; do
     printf '  FAILED: %s\n' "$item"
@@ -360,6 +366,10 @@ pull_repository() {
     else
       printf 'Skipping %s (non-repository).\n' "$repository"
       (( non_repository += 1 ))
+      # Its subdirectories are listed too: only the top of a copy is named.
+      if [[ -e "$repository/.gitignore" && ! -e "${repository%/*}/.gitignore" ]]; then
+        gitless_copies+=("$repository")
+      fi
     fi
     return
   fi
