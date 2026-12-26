@@ -13,13 +13,13 @@
 [pull]
   rebase=true
 
-# A identidade (user.name / user.email) NÃO fica versionada aqui.
-# Ela vai em ~/.gitconfig.local, que o install.sh cria perguntando o seu
-# nome e e-mail. Assim cada pessoa commita com a própria identidade e
-# ninguém acaba commitando no nome de outra pessoa sem querer.
-# Git ignora silenciosamente este include se o arquivo não existir.
-# Sem identidade, o commit falha em vez de sair como usuario@nome-da-maquina,
-# que num repositório público mostra o nome da máquina.
+# Identity (user.name / user.email) is NOT versioned here.
+# It goes in ~/.gitconfig.local, which install.sh creates by asking for your
+# name and email. So everyone commits as themselves, and nobody commits in
+# somebody else's name by accident.
+# Git silently skips this include when the file doesn't exist.
+# With no identity, a commit fails instead of going out as user@machine-name,
+# which in a public repo shows the machine's name.
 [user]
 	useConfigOnly = true
 [include]
