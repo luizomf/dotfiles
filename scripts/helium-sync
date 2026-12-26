@@ -21,8 +21,9 @@ What it misses is printed and stays due: the next run that finds it closed
 carries it. synchosts runs this command on every sync. One run at a time per
 Mac: a second one writes nothing there and leaves its changes due.
 
-A Mac that lost most of its settings without a new profile stops the run like a
-new profile does, so a reset never spreads by itself: pick the winner with --from.
+A Mac that lost a large part of its settings without a new profile stops the run
+like a new profile does, so a reset doesn't spread by itself: pick the winner
+with --from.
 
 Only names are printed, and the values of switches and numbers: a text setting
 may be private, and so is the name of a site he set something for.
@@ -68,8 +69,9 @@ STATE = Path.home() / ".local/state/helium-sync"
 BASE = STATE / "base.json"
 # Seconds for one step on the peer: it may fall asleep with the session open.
 TIMEOUT = 60
-# A side missing more of a file's synced settings than this, and more than half
-# of them, was reset: nobody puts that many back to default by hand.
+# A side missing more of a file's synced settings than this, and a third of them
+# or more, was reset: nobody puts that many back to default by hand. Per-site
+# settings don't count: clearing site data removes all of them at once.
 MANY = 5
 
 PREFERENCES = "Default/Preferences"
@@ -505,10 +507,15 @@ def needs_from(base: Base | None, sides: tuple[Side, Side]) -> str | None:
     if base.profile_ids.get(side.host) != side.profile_id:
       return f"{side.host} has a new Helium profile"
     for file in CHOICES:
-      known = [key for key in base.settings if key[0] == file]
+      known = [
+        key
+        for key in base.settings
+        if key[0] == file
+        and not any(key[1 : len(path) + 1] == path for path in paths(BY_SITE))
+      ]
       lost = [key for key in known if key not in side.settings]
-      if len(lost) > max(MANY, len(known) // 2):
-        return f"{side.host} lost most of its settings in {file}"
+      if len(lost) > MANY and len(lost) * 3 >= len(known):
+        return f"{side.host} lost {len(lost)} of its {len(known)} settings in {file}"
   return None
 
 

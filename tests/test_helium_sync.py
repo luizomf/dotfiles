@@ -249,14 +249,25 @@ class HeliumSyncTests(unittest.TestCase):
     self.assertEqual(self.chosen(PEER)["layout"], 2)
 
   def test_a_profile_that_lost_its_settings_does_not_spread_the_loss(self):
+    # Like his profile: the layout branch is half of what travels, sites aside.
     many = {f"show_{number}": True for number in range(8)}
     self.choose(HERE, **many)
+    content = self.read(HERE)
+    content["webkit"] = {"webprefs": {"fonts": {str(n): "x" for n in range(9)}}}
+    sites = {f"{n}.example": {"zoom_level": 2, "last_modified": "1"} for n in range(9)}
+    content["partition"] = {"per_host_zoom_levels": {"x": sites}}
+    self.write(HERE, "Default/Preferences", content)
     self.run_sync("--from", HERE)
-    # Reset in place: the same profile id, the choices gone.
+    # Clearing every site's zoom is something he does: it travels.
     content = self.read(PEER)
+    del content["partition"]
+    self.write(PEER, "Default/Preferences", content)
+    self.run_sync()
+    self.assertNotIn("partition", self.read(HERE))
+    # Reset in place: the same profile id, the layout branch gone.
     del content["helium"]
     self.write(PEER, "Default/Preferences", content)
-    self.assertIn("m4128 lost most of its settings", self.run_sync(status=1).stderr)
+    self.assertIn("m4128 lost 9 of its 18 settings", self.run_sync(status=1).stderr)
     self.assertEqual(self.chosen(HERE), {"zen_mode": False, **many})
     self.run_sync("--from", HERE)
     self.assertEqual(self.chosen(PEER), {"zen_mode": False, **many})
