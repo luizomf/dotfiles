@@ -140,11 +140,17 @@ Elsewhere it uses `rsync` from PATH; `RSYNC_BIN` overrides the local choice.
 ## Workflow and failures
 
 Order: validate hosts, merge Zsh history, stage tmux state, run `pullall`,
-collect from main peers, distribute to main and additional peers, then run the
-optional post-sync hook. A `pullall` failure is reported but does not stop the
-transfers. If any main-host collection fails, data, history, and auth
-publication are skipped (already collected files are not rolled back). A failed
-push does not stop the others. The summary lists failures and exits nonzero.
+collect from main peers, distribute to main and additional peers, sync the
+Helium browser's settings (on a Mac), then run the optional post-sync hook. A
+`pullall` failure is reported but does not stop the transfers. If any main-host
+collection fails, data, history, and auth publication are skipped (already
+collected files are not rolled back). A failed push does not stop the others.
+The summary lists failures and exits nonzero.
+
+**Helium settings:** [`helium-sync`](../../scripts/helium-sync) merges them
+between the two Macs setting by setting, both ways. An open Helium is read but
+not written; what it misses is printed and travels on a later sync that finds it
+closed. Its `--help` has the rest, undo included.
 
 **Post-sync hook:** if `~/.config/synchosts/post-sync` is executable on the
 caller, it runs last (stdin closed), on every sync. That path is outside the

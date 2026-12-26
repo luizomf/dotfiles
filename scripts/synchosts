@@ -466,6 +466,13 @@ if (( tmux_ready )); then
   done
 fi
 
+# Helium's settings are merged one by one, both ways: rsync's newest-file rule
+# would carry a machine's own state along, and an open Helium undoes the copy.
+if [[ "$OSTYPE" == darwin* && -x "$script_dir/helium-sync" ]]; then
+  echo
+  run_step 'helium settings' "$script_dir/helium-sync" </dev/null
+fi
+
 # Optional per-caller job (a backup, say), run last on every sync. It lives
 # outside the synced roots, so each machine opts in on its own. A failure is
 # reported like any other step and never undoes the sync.

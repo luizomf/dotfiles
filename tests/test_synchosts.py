@@ -1069,6 +1069,16 @@ class SyncHostsTests(unittest.TestCase):
       ).exists()
     )
 
+  @unittest.skipUnless(sys.platform == "darwin", "Helium settings sync on Macs only")
+  def test_helium_settings_sync_once_and_a_failure_is_reported(self):
+    command = self.script.with_name("helium-sync")
+    command.write_text(f'#!/bin/sh\necho ran >> "{self.root}/helium-ran"\nexit 3\n')
+    command.chmod(0o755)
+    result = self.run_sync()
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn("FAILED: helium settings (exit 3)", result.stdout)
+    self.assertEqual((self.root / "helium-ran").read_text(), "ran\n")
+
   def test_only_disposable_stage_is_trashed(self):
     result = self.run_sync()
     self.assertEqual(result.returncode, 0, result.stderr)

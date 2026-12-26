@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Otávio Miranda
+"""helium-sync: keep the Helium browser's settings the same on two Macs.
+
+  helium-sync               carry each side's changes to the other
+  helium-sync --dry-run     show what would change; writes nothing
+  helium-sync --from HOST   HOST's settings win everywhere (the first run, or
+                            after a new profile)
+
+Settings only: layout, shortcuts, appearance, site zoom, languages, privacy
+switches (the lists below). History, bookmarks, tab groups, sessions, logins and
+cookies stay where they are. Extensions, the search engine, the startup page and
+the home button can't travel: Chromium signs them per machine and resets a copy.
+
+Each setting is compared with its value at the last sync, so the side that
+changed it wins. If both changed it, this Mac wins and the run says so (file
+times can't tell: an open Helium rewrites its file all the time).
+
+Helium rewrites its settings on exit, so an open one is read and never written.
+What it misses is printed and stays due: the next run that finds it closed
+carries it. synchosts runs this command on every sync.
+
+Shortcuts are stored by command number, which can move between releases, so
+they wait until both Macs run the same Helium version.
+
+Before each write, the files it replaces are copied to
+~/.local/state/helium-sync/backups/, and the run prints how to put them back.
+Undoing one side is a change like any other: the next sync carries it over.
+
+Exit status: 0 done (even if something stays due), 1 failed or needs --from,
+2 wrong usage. Test: python3 -m unittest tests.test_helium_sync
+"""
+
+# Runs on both Macs with Apple's Python 3.9: standard library only. The peer gets
+# this same source over ssh, so its checkout doesn't have to be up to date.
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, NamedTuple, cast
+
+# Editable: the two Macs, by short hostname, which is also their ssh name.
+MACS = ("m132", "m4128")
+
+PROFILE = Path.home() / "Library/Application Support/net.imput.helium"
+APP = Path("/Applications/Helium.app/Contents/Info.plist")
+STATE = Path.home() / ".local/state/helium-sync"
+BASE = STATE / "base.json"
+
+PREFERENCES = "Default/Preferences"
+LOCAL_STATE = "Local State"
+SHORTCUTS = (PREFERENCES, "helium", "browser", "custom_accelerators")
+
+# A line covers the setting and everything under it. Only what he chooses in the
+# interface: counters, timestamps, ids and paths belong to one machine.
+CHOICES = {
+  PREFERENCES: """
+    helium
+    vertical_tabs.collapsed_state
+    vertical_tabs.expand_on_hover
+    vertical_tabs.uncollapsed_width
+    autofill.credit_card_enabled
+    autofill.profile_enabled
+    bookmark_bar.show_apps_shortcut
+    bookmark_bar.show_on_all_tabs
+    bookmark_bar.show_tab_groups
+    bookmark_bar.visibility_state
+    browser.enable_spellchecking
+    browser.pin_split_tab_button
+    browser.theme
+    credentials_enable_autosignin
+    credentials_enable_service
+    download.prompt_for_download
+    enable_a_ping
+    enable_do_not_track
+    extensions.pinned_extensions
+    https_first_balanced_mode_enabled
+    https_only_mode_enabled
+    intl.accept_languages
+    intl.selected_languages
+    net.network_prediction_options
+    ntp.shortcust_visible
+    ntp.use_most_visited_tiles
+    omnibox.keyword_space_triggering_enabled
+    omnibox.prevent_url_elisions
+    partition.default_zoom_level
+    partition.per_host_zoom_levels
+    payments.can_make_payment_enabled
+    performance_tuning.tab_discarding.exceptions_with_time
+    profile.cookie_controls_mode
+    search.suggest_enabled
+    side_panel.is_right_aligned
+    spellcheck.dictionaries
+    spellcheck.use_spelling_service
+    toolbar.pinned_actions
+    translate.enabled
+    translate_blocked_languages
+    translate_site_blocklist_with_time
+    webkit.webprefs.default_fixed_font_size
+    webkit.webprefs.default_font_size
+    webkit.webprefs.fonts
+    webkit.webprefs.minimum_font_size
+    webrtc.ip_handling_policy
+  """,
+  LOCAL_STATE: """
+    helium
+    browser.confirm_to_quit
+    browser.enabled_labs_experiments
+    browser.hovercard.image_previews_enabled
+    browser.hovercard.memory_usage_enabled
+    dns_over_https
+    hardware_acceleration_mode.enabled
+    performance_tuning.battery_saver_mode.state
+    performance_tuning.discard_ring_treatment.enabled
+    performance_tuning.high_efficiency_mode
+  """,
+}
+# Inside "helium", what belongs to one machine or records a one-time answer.
+NOT_CHOICES = """
+  helium.browser.default_browser_infobar_rejected
+  helium.completed_onboarding
+  helium.containers.used
+  helium.pinned_tab_id
+  helium.pinned_tab_return
+  helium.pinned_tab_url
+  helium.private_sync
+  helium.services.schema_version
+  helium.services.user_consented
+  helium.widevine_consent
+"""
+
+# A setting is (file, key, key...). Hosts have dots, so keys are never joined.
+Key = tuple[str, ...]
+Settings = dict[Key, Any]
+
+
+class SyncError(Exception):
+  pass
+
+
+class Unset:
+  """The value of a setting left at its default: absent from the file."""
+
+  def __repr__(self) -> str:
+    return "default"
+
+
+UNSET = Unset()
+
+
+class Side(NamedTuple):
+  host: str
+  settings: Settings
+  is_open: bool
+  version: str
+  profile_id: str
+
+
+class Base(NamedTuple):
+  settings: Settings
+  profile_ids: dict[str, str]
+  saved_at: float
+
+
+class Change(NamedTuple):
+  key: Key
+  source: str
+  target: str
+  value: Any
+  old: Any
+  conflict: bool
+
+
+# --- one Mac: what runs on each side ---------------------------------------
+
+
+def paths(text: str) -> list[Key]:
+  return [tuple(line.split(".")) for line in text.split()]
+
+
+def leaves(value: Any, key: Key) -> Settings:  # noqa: ANN401
+  """Flatten objects; a list is one value and an empty object is no value."""
+  if not isinstance(value, dict):
+    return {key: value}
+  found: Settings = {}
+  for name, child in cast("dict[str, Any]", value).items():
+    found.update(leaves(child, (*key, name)))
+  return found
+
+
+def choices(file: str, content: dict[str, Any]) -> Settings:
+  found: Settings = {}
+  for path in paths(CHOICES[file]):
+    node: Any = content
+    for name in path:
+      node = cast("dict[str, Any]", node).get(name) if isinstance(node, dict) else None
+    if node is not None:
+      found.update(leaves(node, (file, *path)))
+  skipped = paths(NOT_CHOICES)
+  return {
+    key: value
+    for key, value in found.items()
+    if not any(key[1 : len(path) + 1] == path for path in skipped)
+  }
+
+
+def helium_is_open() -> bool:
+  """Whether a live Helium holds this profile; a killed one leaves its lock."""
+  try:
+    pid = (PROFILE / "SingletonLock").readlink().name.rpartition("-")[2]
+  except FileNotFoundError:
+    return False
+  running = subprocess.run(  # noqa: S603
+    ["/bin/ps", "-o", "comm=", "-p", pid], capture_output=True, text=True, check=False
+  )
+  return Path(running.stdout.strip()).name == "Helium"
+
+
+def load(file: str) -> dict[str, Any]:
+  return json.loads((PROFILE / file).read_text(encoding="utf-8"))
+
+
+def replace(path: Path, content: Any) -> None:  # noqa: ANN401
+  temporary = path.with_name(f"{path.name}.helium-sync")
+  descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+  with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+    json.dump(content, output, ensure_ascii=False, separators=(",", ":"))
+    output.flush()
+    os.fsync(output.fileno())
+  temporary.replace(path)
+
+
+def put(content: dict[str, Any], path: Key, value: Any) -> None:  # noqa: ANN401
+  node = content
+  for name in path[:-1]:
+    if not isinstance(node.get(name), dict):
+      node[name] = {}
+    node = node[name]
+  node[path[-1]] = value
+
+
+def drop(content: dict[str, Any], path: Key) -> None:
+  """Remove a setting, and the objects it leaves empty."""
+  name, rest = path[0], path[1:]
+  if rest and isinstance(content.get(name), dict):
+    drop(content[name], rest)
+    if not content[name]:
+      del content[name]
+  elif not rest:
+    content.pop(name, None)
+
+
+def read_here(_: Any = None) -> dict[str, Any]:  # noqa: ANN401
+  if not (PROFILE / PREFERENCES).is_file():
+    return {"installed": False}
+  preferences = load(PREFERENCES)
+  settings = {
+    **choices(PREFERENCES, preferences),
+    **choices(LOCAL_STATE, load(LOCAL_STATE)),
+  }
+  with APP.open("rb") as info:
+    version = plistlib.load(info)["CFBundleShortVersionString"]
+  return {
+    "installed": True,
+    "settings": [[list(key), value] for key, value in settings.items()],
+    "is_open": helium_is_open(),
+    "version": version,
+    "profile_id": preferences["profile"]["creation_time"],
+    "base": json.loads(BASE.read_text(encoding="utf-8")) if BASE.is_file() else None,
+  }
+
+
+def write_here(edits: list[dict[str, Any]]) -> dict[str, Any]:
+  """Apply the edits, unless Helium is open; say how to undo it."""
+  if helium_is_open():
+    return {"written": False}
+  backups = STATE / "backups"
+  backups.mkdir(parents=True, exist_ok=True)
+  STATE.chmod(0o700)
+  prefix = time.strftime("%Y-%m-%d-%H%M%S-")
+  backup = Path(tempfile.mkdtemp(prefix=prefix, dir=backups))
+  contents: dict[str, dict[str, Any]] = {}
+  for file in sorted({edit["key"][0] for edit in edits}):
+    (backup / file).parent.mkdir(exist_ok=True)
+    shutil.copy2(PROFILE / file, backup / file)
+    contents[file] = load(file)
+  # Removals first: a setting may have turned from a value into an object.
+  for edit in sorted(edits, key=lambda edit: "value" in edit):
+    file, *path = edit["key"]
+    if "value" in edit:
+      put(contents[file], tuple(path), edit["value"])
+    else:
+      drop(contents[file], tuple(path))
+  if helium_is_open():
+    return {"written": False}
+  for file, content in contents.items():
+    replace(PROFILE / file, content)
+  # Opened in the middle, it may have read the old file: count it as not written.
+  undo = f"cp -R {shlex.quote(str(backup))}/. {shlex.quote(str(PROFILE))}/"
+  return {"written": not helium_is_open(), "undo": undo}
+
+
+def save_base_here(base: Any) -> dict[str, Any]:  # noqa: ANN401
+  STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+  replace(BASE, base)
+  return {}
+
+
+ACTIONS = {"_read": read_here, "_write": write_here, "_save-base": save_base_here}
+
+
+# --- both Macs --------------------------------------------------------------
+
+
+def run_on(host: str, here: str, action: str, payload: Any = None) -> dict[str, Any]:  # noqa: ANN401
+  if host == here:
+    return ACTIONS[action](payload)
+  source = Path(__file__).read_text(encoding="utf-8")
+  command = shlex.join(["/usr/bin/python3", "-I", "-c", source, action])
+  result = subprocess.run(  # noqa: S603
+    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, command],  # noqa: S607
+    input=json.dumps(payload),
+    capture_output=True,
+    text=True,
+    check=False,
+  )
+  if result.returncode:
+    reason = (result.stderr.strip().splitlines() or ["no answer"])[-1]
+    message = f"{host}: {reason}"
+    raise SyncError(message)
+  return json.loads(result.stdout)
+
+
+def settings_from(pairs: list[list[Any]]) -> Settings:
+  return {tuple(key): value for key, value in pairs}
+
+
+def plan(here: Side, peer: Side, base: Settings, winner: str | None) -> list[Change]:
+  """What has to travel. `here` wins a setting that both sides changed."""
+  changes: list[Change] = []
+  for key in sorted({*here.settings, *peer.settings}):
+    ours = here.settings.get(key, UNSET)
+    theirs = peer.settings.get(key, UNSET)
+    if ours == theirs:
+      continue
+    before = base.get(key, UNSET)
+    conflict = winner is None and before not in (ours, theirs)
+    from_peer = winner == peer.host if winner else ours == before
+    if from_peer:
+      changes.append(Change(key, peer.host, here.host, theirs, ours, conflict))
+    else:
+      changes.append(Change(key, here.host, peer.host, ours, theirs, conflict))
+  return changes
+
+
+def next_base(
+  here: Side, peer: Side, base: Settings, changes: list[Change], done: set[Key]
+) -> Settings:
+  """The starting point for the next run.
+
+  A setting still due keeps the value of the side that missed it, so the next
+  run sees one change, by the side that won.
+  """
+  due = {change.key: change for change in changes if change.key not in done}
+  sent = {change.key: change.value for change in changes if change.key in done}
+  result: Settings = {}
+  for key in {*here.settings, *peer.settings, *base}:
+    value = here.settings.get(key, UNSET)
+    if key in sent:
+      value = sent[key]
+    elif key in due:
+      value = due[key].old
+    if value is not UNSET:
+      result[key] = value
+  return result
+
+
+def newest_base(answers: list[dict[str, Any]]) -> Base | None:
+  saved = [answer["base"] for answer in answers if answer["base"]]
+  if not saved:
+    return None
+  newest = max(saved, key=lambda base: base["saved_at"])
+  return Base(
+    settings_from(newest["settings"]), newest["profile_ids"], newest["saved_at"]
+  )
+
+
+def describe(change: Change) -> str:
+  def show(value: Any) -> str:  # noqa: ANN401
+    return "default" if value is UNSET else json.dumps(value, ensure_ascii=False)
+
+  note = f"  (both changed it: {change.source} wins)" if change.conflict else ""
+  name = ".".join(change.key[1:])
+  return f"  {name}: {show(change.old)} -> {show(change.value)}{note}"
+
+
+def send(changes: list[Change], target: Side, here: str) -> bool:
+  edits: list[dict[str, Any]] = []
+  for change in changes:
+    edit: dict[str, Any] = {"key": list(change.key)}
+    if change.value is not UNSET:
+      edit["value"] = change.value
+    edits.append(edit)
+  answer = run_on(target.host, here, "_write", edits)
+  if "undo" in answer:
+    print(f"  Undo, on {target.host} with Helium closed:\n    {answer['undo']}")
+  return answer["written"]
+
+
+def needs_from(base: Base | None, sides: tuple[Side, Side]) -> str | None:
+  """Why the sides can't be merged by themselves, if they can't."""
+  if base is None:
+    if sides[0].settings == sides[1].settings:
+      return None
+    return "First sync, and the settings differ"
+  for side in sides:
+    if base.profile_ids.get(side.host) != side.profile_id:
+      return f"{side.host} has a new Helium profile"
+  return None
+
+
+def deliver(changes: list[Change], sides: tuple[Side, Side], *, dry: bool) -> set[Key]:
+  """Write what can be written now, tell the rest, return what was written."""
+  here, peer = sides
+  done: set[Key] = set()
+  for target, source in ((peer, here), (here, peer)):
+    incoming = [change for change in changes if change.target == target.host]
+    if here.version != peer.version:
+      held = [c for c in incoming if c.key[: len(SHORTCUTS)] == SHORTCUTS]
+      incoming = [change for change in incoming if change not in held]
+      if held:
+        print(
+          f"Shortcuts due on {target.host}: Helium is {here.version} on {here.host}"
+          f" and {peer.version} on {peer.host}; they travel when both match."
+        )
+    if not incoming:
+      continue
+    print(f"{source.host} -> {target.host}, {len(incoming)} setting(s):")
+    print("\n".join(describe(change) for change in incoming))
+    if target.is_open:
+      written = False
+    elif dry:
+      continue
+    else:
+      written = send(incoming, target, here.host)
+    if written:
+      done.update(change.key for change in incoming)
+    else:
+      print(
+        f"  Still due: Helium is open on {target.host}. The next run that finds it"
+        " closed there carries this."
+      )
+  return done
+
+
+def sync(here: str, peer: str, winner: str | None, *, dry: bool) -> None:
+  answers = [run_on(host, here, "_read") for host in (here, peer)]
+  for host, answer in zip((here, peer), answers):
+    if not answer["installed"]:
+      print(f"No Helium profile on {host}: nothing to sync.")
+      return
+  sides = cast(
+    "tuple[Side, Side]",
+    tuple(
+      Side(
+        host,
+        settings_from(answer["settings"]),
+        answer["is_open"],
+        answer["version"],
+        answer["profile_id"],
+      )
+      for host, answer in zip((here, peer), answers)
+    ),
+  )
+  base = newest_base(answers)
+  reason = needs_from(base, sides)
+  if reason and not winner:
+    message = (
+      f"{reason}. Nothing was changed. Pick the Mac whose settings win:"
+      f" helium-sync --from {here}  or  --from {peer}"
+    )
+    raise SyncError(message)
+
+  known = base.settings if base else {}
+  changes = plan(*sides, known, winner)
+  if not changes:
+    print(f"Helium settings: the same on {here} and {peer}.")
+  done = deliver(changes, sides, dry=dry)
+  if dry:
+    return
+  settings = next_base(*sides, known, changes, done)
+  ids = {side.host: side.profile_id for side in sides}
+  if base and settings == base.settings and ids == base.profile_ids:
+    return
+  saved = {
+    "saved_at": max(time.time(), base.saved_at + 1 if base else 0),
+    "profile_ids": ids,
+    "settings": [[list(key), value] for key, value in sorted(settings.items())],
+  }
+  for host in (here, peer):
+    run_on(host, here, "_save-base", saved)
+
+
+def main() -> int:
+  if len(sys.argv) == 2 and sys.argv[1] in ACTIONS:  # noqa: PLR2004
+    json.dump(ACTIONS[sys.argv[1]](json.load(sys.stdin)), sys.stdout)
+    return 0
+  parser = argparse.ArgumentParser(
+    prog="helium-sync",
+    description=__doc__,
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+    usage="helium-sync [--dry-run] [--from HOST]",
+  )
+  parser.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
+  parser.add_argument("--from", dest="winner", choices=MACS, help=argparse.SUPPRESS)
+  options = parser.parse_args()
+  here = socket.gethostname().partition(".")[0].lower()
+  if here not in MACS:
+    parser.error(f"run it on one of {', '.join(MACS)}; this is {here}")
+  peer = next(host for host in MACS if host != here)
+  try:
+    sync(here, peer, options.winner, dry=options.dry_run)
+  except SyncError as error:
+    print(f"helium-sync: {error}", file=sys.stderr)
+    return 1
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())
