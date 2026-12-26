@@ -97,16 +97,18 @@ cloned there.
 - the Daily `run_dir`, OmniVoice data/output, and Loudterm output paths.
 
 The project root also excludes `.pi`, `.codex`, `.claude`, nested
-`tutoriais_e_cursos/`, `/omxterm-issue-278/`, and each project's root
-`release/`. These do not affect the separately synchronized Pi/Sannux roots.
+`tutoriais_e_cursos/`, `/omxterm-issue-278/`, and each project's root `release/`
+and `target/` (Rust builds). These do not affect the separately synchronized
+Pi/Sannux roots.
 
 Excluded directories are not removed from peers that already have copies.
 Worktrees outside `~/sannux-data/worktrees/` still travel, since the script does
 not detect them from Git metadata. Create new worktrees at
 `~/sannux-data/worktrees/<repo>/<worktree_name>`.
 
-`.scratch/` travels, so notes and handoffs follow you; notes about PIDs, jobs,
-or containers describe the host that wrote them. Generated audio is already
+`.scratch/` travels, so notes and handoffs follow you (except `sofya-term`'s,
+which holds builds and pictures of one machine); notes about PIDs, jobs, or
+containers describe the host that wrote them. Generated audio is already
 excluded through `.cache/` and the OmniVoice/Loudterm output paths; do not
 exclude audio globally, because OmniVoice's `samples/` must travel.
 

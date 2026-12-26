@@ -553,6 +553,8 @@ class SyncHostsTests(unittest.TestCase):
       "Desktop/tutoriais_e_cursos/omnivoicetts/data/job.json",
       "Desktop/tutoriais_e_cursos/omnivoicetts/outputs/audio.wav",
       "Desktop/tutoriais_e_cursos/loudterm/output/audio.wav",
+      "Desktop/tutoriais_e_cursos/project/target/release/program",
+      "Desktop/tutoriais_e_cursos/sofya-term/.scratch/picture.png",
       "Desktop/tutoriais_e_cursos/project/local.db-wal",
       "Desktop/tutoriais_e_cursos/project/.pi/session.json",
       "sannux-data/workspaces/user-project/code",

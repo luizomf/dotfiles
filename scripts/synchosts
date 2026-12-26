@@ -313,6 +313,8 @@ sync_data_home() {
       --exclude='tutoriais_e_cursos/'
       --exclude='/omxterm-issue-278/'
       --exclude='/*/release/'
+      # Rust builds: gigabytes, good only on the machine that made them.
+      --exclude='/*/target/' --exclude='/sofya-term/.scratch/'
       --exclude='.pi' --exclude='.codex' --exclude='.claude'
     )
   elif [[ "$directory" == '.pi/' ]]; then
