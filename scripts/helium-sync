@@ -18,7 +18,14 @@ times can't tell: an open Helium rewrites its file all the time).
 
 Helium rewrites its settings on exit, so an open one is read and never written.
 What it misses is printed and stays due: the next run that finds it closed
-carries it. synchosts runs this command on every sync.
+carries it. synchosts runs this command on every sync. One run at a time per
+Mac: a second one writes nothing there and leaves its changes due.
+
+A Mac that lost most of its settings without a new profile stops the run like a
+new profile does, so a reset never spreads by itself: pick the winner with --from.
+
+Only names are printed, and the values of switches and numbers: a text setting
+may be private, and so is the name of a site he set something for.
 
 Shortcuts are stored by command number, which can move between releases, so
 they wait until both Macs run the same Helium version.
@@ -37,6 +44,7 @@ Exit status: 0 done (even if something stays due), 1 failed or needs --from,
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import plistlib
@@ -48,15 +56,21 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import IO, Any, NamedTuple, cast
 
 # Editable: the two Macs, by short hostname, which is also their ssh name.
 MACS = ("m132", "m4128")
 
 PROFILE = Path.home() / "Library/Application Support/net.imput.helium"
-APP = Path("/Applications/Helium.app/Contents/Info.plist")
+BUNDLE = Path("/Applications/Helium.app")
+APP = BUNDLE / "Contents/Info.plist"
 STATE = Path.home() / ".local/state/helium-sync"
 BASE = STATE / "base.json"
+# Seconds for one step on the peer: it may fall asleep with the session open.
+TIMEOUT = 60
+# A side missing more of a file's synced settings than this, and more than half
+# of them, was reset: nobody puts that many back to default by hand.
+MANY = 5
 
 PREFERENCES = "Default/Preferences"
 LOCAL_STATE = "Local State"
@@ -139,6 +153,12 @@ NOT_CHOICES = """
   helium.services.user_consented
   helium.widevine_consent
 """
+# Keyed by the sites he set them for: printed without the site's name.
+BY_SITE = """
+  partition.per_host_zoom_levels
+  performance_tuning.tab_discarding.exceptions_with_time
+  translate_site_blocklist_with_time
+"""
 
 # A setting is (file, key, key...). Hosts have dots, so keys are never joined.
 Key = tuple[str, ...]
@@ -216,15 +236,45 @@ def choices(file: str, content: dict[str, Any]) -> Settings:
 
 
 def helium_is_open() -> bool:
-  """Whether a live Helium holds this profile; a killed one leaves its lock."""
+  """Whether Helium runs from the app, or a live one holds this profile.
+
+  Two signals, because a wrong "closed" writes under a Helium that discards it
+  on exit: any process of the app (one that is starting has no lock yet), and
+  the profile's lock (a Helium installed elsewhere; a killed one leaves its lock
+  behind, so the lock counts only while its process lives).
+  """
+  listing = subprocess.run(
+    ["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, check=True
+  )
+  running: dict[str, str] = {}
+  for line in listing.stdout.splitlines():
+    pid, _, program = line.strip().partition(" ")
+    running[pid] = program.strip()
+  if any(program.startswith(f"{BUNDLE}/") for program in running.values()):
+    return True
   try:
     pid = (PROFILE / "SingletonLock").readlink().name.rpartition("-")[2]
   except FileNotFoundError:
     return False
-  running = subprocess.run(  # noqa: S603
-    ["/bin/ps", "-o", "comm=", "-p", pid], capture_output=True, text=True, check=False
-  )
-  return Path(running.stdout.strip()).name == "Helium"
+  return Path(running.get(pid, "")).name == "Helium"
+
+
+_held: list[IO[str]] = []
+
+
+def take_lock() -> bool:
+  """One helium-sync at a time on this Mac; held until the process ends."""
+  if _held:
+    return True
+  STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+  handle = (STATE / "lock").open("w", encoding="utf-8")
+  try:
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except BlockingIOError:
+    handle.close()
+    return False
+  _held.append(handle)
+  return True
 
 
 def load(file: str) -> dict[str, Any]:
@@ -232,13 +282,20 @@ def load(file: str) -> dict[str, Any]:
 
 
 def replace(path: Path, content: Any) -> None:  # noqa: ANN401
-  temporary = path.with_name(f"{path.name}.helium-sync")
-  descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-  with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-    json.dump(content, output, ensure_ascii=False, separators=(",", ":"))
-    output.flush()
-    os.fsync(output.fileno())
-  temporary.replace(path)
+  """Swap the file in whole: its own temporary file (0600), synced, renamed."""
+  descriptor, name = tempfile.mkstemp(
+    prefix=f"{path.name}.", suffix=".helium-sync", dir=path.parent
+  )
+  temporary = Path(name)
+  try:
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+      json.dump(content, output, ensure_ascii=False, separators=(",", ":"))
+      output.flush()
+      os.fsync(output.fileno())
+    temporary.replace(path)
+  except BaseException:
+    temporary.unlink(missing_ok=True)
+    raise
 
 
 def put(content: dict[str, Any], path: Key, value: Any) -> None:  # noqa: ANN401
@@ -283,6 +340,8 @@ def read_here(_: Any = None) -> dict[str, Any]:  # noqa: ANN401
 
 def write_here(edits: list[dict[str, Any]]) -> dict[str, Any]:
   """Apply the edits, unless Helium is open; say how to undo it."""
+  if not take_lock():
+    return {"written": False, "why": "another helium-sync is running"}
   if helium_is_open():
     return {"written": False}
   backups = STATE / "backups"
@@ -312,8 +371,9 @@ def write_here(edits: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def save_base_here(base: Any) -> dict[str, Any]:  # noqa: ANN401
-  STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-  replace(BASE, base)
+  # A run that holds this Mac saves its own base, and the newest one counts.
+  if take_lock():
+    replace(BASE, base)
   return {}
 
 
@@ -328,13 +388,21 @@ def run_on(host: str, here: str, action: str, payload: Any = None) -> dict[str, 
     return ACTIONS[action](payload)
   source = Path(__file__).read_text(encoding="utf-8")
   command = shlex.join(["/usr/bin/python3", "-I", "-c", source, action])
-  result = subprocess.run(  # noqa: S603
-    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, command],  # noqa: S607
-    input=json.dumps(payload),
-    capture_output=True,
-    text=True,
-    check=False,
-  )
+  ssh = ["ssh"]
+  for option in ("BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=5"):
+    ssh += ["-o", option]
+  try:
+    result = subprocess.run(  # noqa: S603
+      [*ssh, host, command],
+      input=json.dumps(payload),
+      capture_output=True,
+      text=True,
+      check=False,
+      timeout=TIMEOUT,
+    )
+  except subprocess.TimeoutExpired:
+    message = f"{host}: no answer in {TIMEOUT} seconds"
+    raise SyncError(message) from None
   if result.returncode:
     reason = (result.stderr.strip().splitlines() or ["no answer"])[-1]
     message = f"{host}: {reason}"
@@ -398,14 +466,21 @@ def newest_base(answers: list[dict[str, Any]]) -> Base | None:
 
 def describe(change: Change) -> str:
   def show(value: Any) -> str:  # noqa: ANN401
-    return "default" if value is UNSET else json.dumps(value, ensure_ascii=False)
+    if value is UNSET:
+      return "default"
+    # Text and lists may be private (a resolver's address, say): never printed.
+    return json.dumps(value) if isinstance(value, (bool, int, float)) else "(set)"
 
   note = f"  (both changed it: {change.source} wins)" if change.conflict else ""
   name = ".".join(change.key[1:])
+  for path in paths(BY_SITE):
+    if change.key[1 : len(path) + 1] == path:
+      name = ".".join((*path, "(a site)"))
   return f"  {name}: {show(change.old)} -> {show(change.value)}{note}"
 
 
-def send(changes: list[Change], target: Side, here: str) -> bool:
+def send(changes: list[Change], target: Side, here: str) -> str | None:
+  """Write the changes on the target; why not, if they weren't written."""
   edits: list[dict[str, Any]] = []
   for change in changes:
     edit: dict[str, Any] = {"key": list(change.key)}
@@ -415,7 +490,9 @@ def send(changes: list[Change], target: Side, here: str) -> bool:
   answer = run_on(target.host, here, "_write", edits)
   if "undo" in answer:
     print(f"  Undo, on {target.host} with Helium closed:\n    {answer['undo']}")
-  return answer["written"]
+  if answer["written"]:
+    return None
+  return answer.get("why", "Helium is open") + f" on {target.host}"
 
 
 def needs_from(base: Base | None, sides: tuple[Side, Side]) -> str | None:
@@ -427,6 +504,11 @@ def needs_from(base: Base | None, sides: tuple[Side, Side]) -> str | None:
   for side in sides:
     if base.profile_ids.get(side.host) != side.profile_id:
       return f"{side.host} has a new Helium profile"
+    for file in CHOICES:
+      known = [key for key in base.settings if key[0] == file]
+      lost = [key for key in known if key not in side.settings]
+      if len(lost) > max(MANY, len(known) // 2):
+        return f"{side.host} lost most of its settings in {file}"
   return None
 
 
@@ -449,22 +531,22 @@ def deliver(changes: list[Change], sides: tuple[Side, Side], *, dry: bool) -> se
     print(f"{source.host} -> {target.host}, {len(incoming)} setting(s):")
     print("\n".join(describe(change) for change in incoming))
     if target.is_open:
-      written = False
+      why = f"Helium is open on {target.host}"
     elif dry:
       continue
     else:
-      written = send(incoming, target, here.host)
-    if written:
-      done.update(change.key for change in incoming)
+      why = send(incoming, target, here.host)
+    if why:
+      print(f"  Still due: {why}. A later run carries this.")
     else:
-      print(
-        f"  Still due: Helium is open on {target.host}. The next run that finds it"
-        " closed there carries this."
-      )
+      done.update(change.key for change in incoming)
   return done
 
 
 def sync(here: str, peer: str, winner: str | None, *, dry: bool) -> None:
+  if not dry and not take_lock():
+    print(f"Another helium-sync is running on {here}: nothing done.")
+    return
   answers = [run_on(host, here, "_read") for host in (here, peer)]
   for host, answer in zip((here, peer), answers):
     if not answer["installed"]:

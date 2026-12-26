@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import plistlib
@@ -27,9 +28,7 @@ class HeliumSyncTests(unittest.TestCase):
     source = (ROOT / "scripts/helium-sync").read_text(encoding="utf-8")
     for real, fake in {
       "socket.gethostname()": 'os.environ["FAKE_HOST"]',
-      'Path("/Applications/Helium.app/Contents/Info.plist")': (
-        'Path.home() / "Info.plist"'
-      ),
+      'Path("/Applications/Helium.app")': 'Path.home() / "Helium.app"',
       '"/usr/bin/python3"': repr(sys.executable),
     }.items():
       self.assertEqual(source.count(real), 1, real)
@@ -60,7 +59,9 @@ class HeliumSyncTests(unittest.TestCase):
       )
 
   def set_version(self, host: str, version: str) -> None:
-    with (self.root / host / "Info.plist").open("wb") as output:
+    contents = self.root / host / "Helium.app/Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    with (contents / "Info.plist").open("wb") as output:
       plistlib.dump({"CFBundleShortVersionString": version}, output)
 
   def path(self, host: str, file: str = "Default/Preferences") -> Path:
@@ -85,21 +86,32 @@ class HeliumSyncTests(unittest.TestCase):
   def chosen(self, host: str) -> dict[str, Any]:
     return self.read(host).get("helium", {}).get("browser", {})
 
-  def open_helium(self, host: str) -> subprocess.Popen[bytes]:
+  def open_helium(
+    self, host: str, *, starting: bool = False
+  ) -> subprocess.Popen[bytes]:
+    """A Helium with the profile's lock, or one from the app that has none yet."""
     program = self.root / "Helium"
+    if starting:
+      program = self.root / host / "Helium.app/Contents/MacOS/Helium"
+      program.parent.mkdir(exist_ok=True)
     if not program.exists():
       program.symlink_to("/bin/sleep")
     process = subprocess.Popen([program, "60"])  # noqa: S603
     self.addCleanup(process.wait)
     self.addCleanup(process.kill)
-    self.path(host, "SingletonLock").symlink_to(f"{host}-{process.pid}")
+    if not starting:
+      self.path(host, "SingletonLock").symlink_to(f"{host}-{process.pid}")
     return process
 
   def run_sync(
-    self, *arguments: str, host: str = HERE, status: int = 0
+    self,
+    *arguments: str,
+    host: str = HERE,
+    status: int = 0,
+    script: Path | None = None,
   ) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(  # noqa: S603
-      [sys.executable, self.script, *arguments],
+      [sys.executable, script or self.script, *arguments],
       env={
         **os.environ,
         "HOME": str(self.root / host),
@@ -174,6 +186,34 @@ class HeliumSyncTests(unittest.TestCase):
     self.run_sync(host=PEER)
     self.assertEqual(self.chosen(HERE), {"zen_mode": True, "layout": 2})
 
+  def test_a_helium_that_is_starting_has_no_lock_and_is_not_written(self):
+    self.run_sync()
+    process = self.open_helium(PEER, starting=True)
+    self.choose(HERE, zen_mode=True)
+    before = self.path(PEER).read_bytes()
+    self.assertIn("Still due: Helium is open on m4128", self.run_sync().stdout)
+    self.assertEqual(self.path(PEER).read_bytes(), before)
+    process.kill()
+    process.wait()
+    self.run_sync()
+    self.assertEqual(self.chosen(PEER), {"zen_mode": True})
+
+  def test_a_second_run_on_a_mac_writes_nothing_there(self):
+    self.run_sync()
+    self.choose(HERE, zen_mode=True)
+    before = self.path(PEER).read_bytes()
+    for host in (PEER, HERE):
+      lock = self.root / host / ".local/state/helium-sync/lock"
+      with lock.open("w") as other_run:
+        fcntl.flock(other_run, fcntl.LOCK_EX)
+        output = self.run_sync().stdout
+      self.assertIn("helium-sync is running on " + host, output)
+      self.assertEqual(self.path(PEER).read_bytes(), before)
+    self.run_sync()
+    self.assertEqual(self.chosen(PEER), {"zen_mode": True})
+    leftovers = [p.name for p in self.root.rglob("*.helium-sync")]
+    self.assertEqual(leftovers, [])
+
   def test_conflict_goes_to_the_caller_and_stays_decided_while_due(self):
     self.run_sync()
     self.choose(HERE, layout=1)
@@ -208,6 +248,34 @@ class HeliumSyncTests(unittest.TestCase):
     self.run_sync("--from", HERE)
     self.assertEqual(self.chosen(PEER)["layout"], 2)
 
+  def test_a_profile_that_lost_its_settings_does_not_spread_the_loss(self):
+    many = {f"show_{number}": True for number in range(8)}
+    self.choose(HERE, **many)
+    self.run_sync("--from", HERE)
+    # Reset in place: the same profile id, the choices gone.
+    content = self.read(PEER)
+    del content["helium"]
+    self.write(PEER, "Default/Preferences", content)
+    self.assertIn("m4128 lost most of its settings", self.run_sync(status=1).stderr)
+    self.assertEqual(self.chosen(HERE), {"zen_mode": False, **many})
+    self.run_sync("--from", HERE)
+    self.assertEqual(self.chosen(PEER), {"zen_mode": False, **many})
+
+  def test_text_values_and_site_names_are_not_printed(self):
+    self.run_sync()
+    self.choose(HERE, resolver="https://dns.example/private-id", layout=2)
+    content = self.read(HERE)
+    zoom = {"x": {"private-id.example": {"zoom_level": 1.5}}}
+    content["partition"] = {"per_host_zoom_levels": zoom}
+    self.write(HERE, "Default/Preferences", content)
+    for arguments in (["--dry-run"], []):
+      result = self.run_sync(*arguments)
+      self.assertIn("layout: default -> 2", result.stdout)
+      self.assertIn("resolver: default -> (set)", result.stdout)
+      self.assertIn("per_host_zoom_levels.(a site): default -> 1.5", result.stdout)
+      self.assertNotIn("private-id", result.stdout + result.stderr)
+    self.assertEqual(self.chosen(PEER)["resolver"], "https://dns.example/private-id")
+
   def test_dry_run_writes_nothing(self):
     self.run_sync()
     self.choose(HERE, zen_mode=True)
@@ -231,6 +299,17 @@ class HeliumSyncTests(unittest.TestCase):
     self.assertIn("m4128: no route", self.run_sync(status=1).stderr)
     self.path(HERE).unlink()
     self.run_sync(status=1)
+
+  def test_a_peer_that_stops_answering_fails_the_run_instead_of_hanging_it(self):
+    (self.root / "bin/ssh").write_text("#!/bin/sh\nexec sleep 30\n")
+    source = self.script.read_text(encoding="utf-8")
+    self.assertEqual(source.count("TIMEOUT = 60"), 1)
+    impatient = self.root / "helium-sync-impatient"
+    impatient.write_text(
+      source.replace("TIMEOUT = 60", "TIMEOUT = 1"), encoding="utf-8"
+    )
+    result = self.run_sync(status=1, script=impatient)
+    self.assertIn("m4128: no answer in 1 seconds", result.stderr)
 
   def test_nothing_happens_without_a_profile(self):
     self.path(PEER).unlink()
