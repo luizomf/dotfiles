@@ -50,6 +50,10 @@ built-in entries at 0-2 and avoiding duplicate appends on reload. Extended-key
 behaviour is unchanged. No new graphics or clipboard passthrough policy is
 introduced.
 
+The `xterm-256color` entry also has `hyperlinks`: tmux drops the links that
+programs write with OSC 8 unless the terminal is said to know them. A terminal
+that doesn't shows their text as usual.
+
 After changing capabilities, use **prefix r**, then detach and reattach the
 client and reopen Neovim so both layers can renegotiate. Do not kill the server
 or its running panes. Inspect the attached client's features with:
