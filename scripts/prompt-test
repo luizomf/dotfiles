@@ -21,6 +21,9 @@ while (( $# )); do
   esac
 done
 (( $# )) || { print -u2 -r -- 'prompt-test: give at least one file'; exit 2; }
+for file in "$@"; do
+  [[ -r "$file" ]] || { print -u2 -r -- "prompt-test: can't read $file (options go before the files)"; exit 2; }
+done
 if (( ! ${#questions} )); then
   [[ -t 0 ]] && { print -u2 -r -- 'prompt-test: questions on stdin or -q'; exit 2; }
   questions=("${(@f)$(cat)}")
