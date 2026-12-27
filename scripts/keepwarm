@@ -26,6 +26,9 @@ PAIR_GAP="${KEEPWARM_PAIR_GAP:-30}"             # Seconds between a pair's two r
 # within minutes; without this the round line (and the status tile reading
 # it) stayed red until the next hourly round.
 read -r -a RETRY_DELAYS <<< "${KEEPWARM_RETRY_DELAYS:-120 180 300}"
+# Seconds one ping may take. The pings run in line, so one that never answers
+# would hold every later round; past this it's a failed ping like any other.
+PING_TIMEOUT="${KEEPWARM_PING_TIMEOUT:-240}"
 LOG_KEEP=2000        # Lines of log kept when a worker starts
 
 # Local inbox (best effort): failures are posted as alerts, in addition to the
@@ -170,6 +173,7 @@ run_ping() {
   out="$(printf '%s\n' "$PING_PROMPT" | "$@" 2>"$errfile")"
   rc=$?
   err="$(cat "$errfile")"; rm -f "$errfile"
+  (( rc == 124 || rc == 137 )) && err="no answer in ${PING_TIMEOUT} s. $err"
 
   # Google answers "quota used up" only to a login it accepted, and it can last
   # days: nothing here to renew, so it's no failure.
@@ -200,7 +204,7 @@ remote_command() {
   printf -v command '%q ' "$@"
   printf -v command 'zsh -l -i +m -c %q' "$command"
   # Batch mode prevents unattended password prompts. Keep stdin for the ping.
-  ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
+  timeout -k 5 "$PING_TIMEOUT" ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$host" "$command"
 }
 
@@ -218,7 +222,7 @@ remote_command_gui() {
   # tmux run-shell has no stdin: the command must carry its own prompt.
   printf -v command 'if tmux has-session 2>/dev/null; then tmux run-shell %q; else %s </dev/null; fi' \
     "$inner" "$inner"
-  ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
+  timeout -k 5 "$PING_TIMEOUT" ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$host" "$command"
 }
 

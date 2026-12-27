@@ -178,6 +178,38 @@ class KeepwarmTests(unittest.TestCase):
         self.assertEqual(result.returncode, status, text)
         self.assertEqual("login fine, quota used up" in text, status == 0, text)
 
+  def test_a_ping_that_never_answers_fails_and_the_round_goes_on(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      home = Path(temporary)
+      log = home / "dotfiles/scripts/keepwarm.log"
+      log.parent.mkdir(parents=True)
+      ssh = home / "ssh"
+      ssh.write_text(
+        '#!/bin/sh\ncase "$*" in *" m4128 if tmux"*) exec sleep 60;; esac\n'
+        "cat >/dev/null\necho Oi\n",
+        encoding="utf-8",
+      )
+      ssh.chmod(0o755)
+      # Safe: ssh is a fixture, so nothing leaves this process.
+      result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(REPOSITORY / "scripts/keepwarm"), "--once"],
+        env={
+          **os.environ,
+          "HOME": str(home),
+          "PATH": f"{home}{os.pathsep}{os.environ['PATH']}",
+          "KEEPWARM_INBOX": "none",
+          "KEEPWARM_PING_TIMEOUT": "2",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=20,
+        check=False,
+      )
+      text = log.read_text()
+      self.assertEqual(result.returncode, 1, text)
+      self.assertIn("m4128/claude-host ping FAILED (rc=124): no answer in 2 s", text)
+      self.assertIn("5 successful, 1 failed (m4128/claude-host)", text)
+
   def test_inbox_alert_waits_for_the_hold_down(self):
     posts: list[str] = []
 
