@@ -5,7 +5,8 @@
 #
 #   release_cooldown apply   set it for this user (idempotent; install.sh runs it)
 #   release_cooldown check   print each manager's state; exit 1 on drift or on
-#                            a uv tool whose receipt skips the cooldown
+#                            a uv tool whose receipt skips the cooldown, or on
+#                            a Cargo too old to honor it
 #
 # Where each setting lives:
 #   uv    ~/.config/uv/uv.toml  link to config/release-cooldown/uv.toml
@@ -270,7 +271,15 @@ check_cargo() {
   local value
   value=$(cargo_value)
   if [[ "$value" == "$cargo_age" ]]; then
-    report cargo ok "$cargo_config$(cargo_note)"
+    # In the file but not in force: apply has done its part, so only check fails.
+    local note
+    note=$(cargo_note)
+    if [[ "$note" == *"no effect"* ]]; then
+      report cargo OLD "$cargo_config$note"
+      status=1
+    else
+      report cargo ok "$cargo_config$note"
+    fi
   else
     [[ "$value" == "?" ]] && value=""
     drift cargo "global-min-publish-age is ${value:-unset} in $cargo_config, want $cargo_age"

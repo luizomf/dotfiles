@@ -201,13 +201,13 @@ class ReleaseCooldownTests(unittest.TestCase):
     self.assertEqual(self.run_script("apply").returncode, 0)
     self.assertIn(CARGO_TABLE, (cargo_home / "config").read_text())
 
-  def test_an_old_cargo_is_not_drift_but_says_so(self):
+  def test_check_fails_when_cargo_is_too_old_to_honor_it(self):
     for version, ignored in (("1.90.0", True), ("1.100.1", False), ("2.0.0", False)):
       with self.subTest(version=version):
         self.env["FAKE_CARGO_VERSION"] = version
-        self.run_script("apply")
+        self.assertEqual(self.run_script("apply").returncode, 0)
         result = self.run_script("check")
-        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, int(ignored), result.stdout)
         self.assertEqual("no effect" in result.stdout, ignored, result.stdout)
 
   def test_a_shim_without_toolchain_still_gets_the_setting(self):
