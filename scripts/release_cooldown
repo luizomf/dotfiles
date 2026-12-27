@@ -13,17 +13,23 @@
 #   npm   ~/.npmrc              min-release-age=7 through `npm config set`: the
 #                               file holds auth tokens, so it is never a link
 #   pnpm  global config.yaml    minimumReleaseAge: 10080 (minutes)
+#   cargo ~/.cargo/config.toml  [registry] global-min-publish-age = "7 days"
+#                               (the older `config` name if that file exists);
+#                               CARGO_HOME moves it, and Cargo before 1.100
+#                               silently ignores it
 # XDG_CONFIG_HOME moves the uv, bun and pnpm files, as the tools themselves do.
 #
 # A project's own setting wins over these, so this guards against a bad
 # release on the registry, not against a hostile checkout. Locked installs
 # (npm ci, uv sync --locked, bun install --frozen-lockfile) keep their locked
-# versions; pnpm also refuses fresh versions already in a lockfile. Owned uv
+# versions; pnpm also refuses fresh versions already in a lockfile. Cargo builds
+# keep a fresh version already in Cargo.lock, but a plain `cargo update`
+# downgrades it. Owned uv
 # projects pin `exclude-newer = "7 days"` in [tool.uv], so their uv.lock is the
 # same with or without this user setting. A uv repo without that pin gets its
 # lock rewritten by a plain `uv run` and fails `--locked`; use --frozen there.
 # Not covered: pip (pip 26.0 rejects a relative date: use `uv pip`), Homebrew,
-# Go and Corepack (no setting), cargo (min-publish-age needs cargo 1.100).
+# Go and Corepack (no setting).
 #
 # Urgent fix for one package (keep it per package, not a global off switch):
 #   uv project  add [tool.uv] exclude-newer-package = { PKG = false } and run
@@ -42,6 +48,11 @@
 #               --config.minimum-release-age=0 flag alone leaves every later
 #               pnpm install in that project failing
 #   bun         bun add PKG@VERSION --minimum-release-age=0
+#   cargo       CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow \
+#                 cargo update PKG --precise VERSION
+#               (--precise alone is refused; later builds keep the version, a
+#               plain `cargo update` before it is 7 days old downgrades it;
+#               fresh dependencies the fix needs may come along)
 #
 # Test: python3 -m unittest tests.test_release_cooldown
 
@@ -62,6 +73,15 @@ else
   readonly pnpm_config="$config_home/pnpm/config.yaml"
 fi
 readonly pnpm_line="minimumReleaseAge: $((days * 24 * 60))"
+readonly cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+# Cargo reads the extensionless name and ignores config.toml when both exist.
+if [[ -e "$cargo_home/config" ]]; then
+  readonly cargo_config="$cargo_home/config"
+else
+  readonly cargo_config="$cargo_home/config.toml"
+fi
+readonly cargo_age="$days days"
+readonly cargo_line="global-min-publish-age = \"$cargo_age\""
 readonly uv_tool_dir="${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}"
 
 status=0
@@ -152,6 +172,110 @@ check_pnpm() {
   fi
 }
 
+# rustup may be installed without its cargo shim on PATH.
+has_cargo() {
+  command -v cargo > /dev/null 2>&1 || command -v rustup > /dev/null 2>&1
+}
+
+# What to add to an ok or set line about the Cargo that will read the file.
+cargo_note() {
+  local version
+  # From / so a project's rust-toolchain can't answer, and no toolchain download.
+  version=$(
+    cd /
+    export RUSTUP_AUTO_INSTALL=0
+    cargo=$(command -v cargo || rustup which cargo) && "$cargo" --version
+  ) 2> /dev/null || version=""
+  if [[ ! "$version" =~ ^cargo\ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    printf ' (Cargo version unknown; needs 1.100)'
+  elif ((BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 100)); then
+    printf ' (no effect until Cargo %s.%s.%s is updated to 1.100)' \
+      "${BASH_REMATCH[@]:1}"
+  fi
+}
+
+# The configured age, empty when unset, or "?" for a `registry` written as a
+# dotted or inline key, where adding a [registry] table would break the file.
+cargo_value() {
+  [[ -f "$cargo_config" ]] || return 0
+  awk '
+    /^[ \t]*\[/ {
+      table = /^[ \t]*\[[ \t]*["\047]?registry["\047]?[ \t]*\]/ ? "registry" : "other"
+      next
+    }
+    (table == "registry" && /^[ \t]*["\047]?global-min-publish-age["\047]?[ \t]*=/) ||
+      (table == "" && /^[ \t]*registry[ \t]*\.[ \t]*global-min-publish-age[ \t]*=/) {
+      sub(/^[^=]*=[ \t]*/, "")
+      sub(/[ \t\r]*(#.*)?$/, "")
+      gsub(/["\047]/, "")
+      value = $0
+      next
+    }
+    table == "" && /^[ \t]*["\047]?registry["\047]?[ \t]*[.=]/ { unknown = 1 }
+    END { print (value != "" ? value : (unknown ? "?" : "")) }
+  ' "$cargo_config"
+}
+
+apply_cargo() {
+  if ! has_cargo; then
+    report cargo skip "cargo not found"
+    return
+  fi
+  local value updated
+  value=$(cargo_value)
+  if [[ "$value" == "$cargo_age" ]]; then
+    report cargo ok "$cargo_config$(cargo_note)"
+    return
+  elif [[ "$value" == "?" ]]; then
+    drift cargo "$cargo_config sets 'registry' without a table; add $cargo_line by hand"
+    return
+  fi
+  mkdir -p "$cargo_home"
+  [[ -f "$cargo_config" ]] || : > "$cargo_config"
+  updated=$(mktemp "${cargo_config}.XXXXXX")
+  awk -v line="$cargo_line" '
+    /^[ \t]*\[/ {
+      inside = /^[ \t]*\[[ \t]*["\047]?registry["\047]?[ \t]*\]/
+      print
+      if (inside) { print line; done = 1 }
+      next
+    }
+    inside && /^[ \t]*["\047]?global-min-publish-age["\047]?[ \t]*=/ { next }
+    !done && /^[ \t]*registry[ \t]*\.[ \t]*global-min-publish-age[ \t]*=/ {
+      print "registry." line
+      done = 1
+      next
+    }
+    { print }
+    END {
+      if (!done) {
+        if (NR) print ""
+        print "[registry]"
+        print line
+      }
+    }
+  ' "$cargo_config" > "$updated"
+  # Through cat, not mv: a linked config stays a link.
+  cat "$updated" > "$cargo_config"
+  rm -f "$updated"
+  report cargo set "$cargo_config$(cargo_note)"
+}
+
+check_cargo() {
+  if ! has_cargo; then
+    report cargo skip "cargo not found"
+    return
+  fi
+  local value
+  value=$(cargo_value)
+  if [[ "$value" == "$cargo_age" ]]; then
+    report cargo ok "$cargo_config$(cargo_note)"
+  else
+    [[ "$value" == "?" ]] && value=""
+    drift cargo "global-min-publish-age is ${value:-unset} in $cargo_config, want $cargo_age"
+  fi
+}
+
 check_uv_tools() {
   local receipt
   for receipt in "$uv_tool_dir"/*/uv-receipt.toml; do
@@ -168,6 +292,7 @@ case "${1:-}" in
     link_config bun "$source_dir/bunfig.toml" "$bun_target"
     apply_npm
     apply_pnpm
+    apply_cargo
     ;;
   check)
     check_link uv "$source_dir/uv.toml" "$uv_target"
@@ -175,6 +300,7 @@ case "${1:-}" in
     check_link bun "$source_dir/bunfig.toml" "$bun_target"
     check_npm
     check_pnpm
+    check_cargo
     ;;
   -h | --help)
     sed -n '3,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"

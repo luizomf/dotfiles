@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -25,6 +26,15 @@ case "$1 $2" in
 esac
 """
 
+# Stands in for cargo: only `--version`, failing like a rustup shim with no
+# toolchain when FAKE_CARGO_VERSION is empty.
+FAKE_CARGO = """#!/usr/bin/env bash
+[[ "$1" == --version && -n "$FAKE_CARGO_VERSION" ]] || exit 1
+echo "cargo $FAKE_CARGO_VERSION (0000000 2026-01-01)"
+"""
+
+CARGO_TABLE = '[registry]\nglobal-min-publish-age = "7 days"\n'
+
 
 class ReleaseCooldownTests(unittest.TestCase):
   def setUp(self) -> None:
@@ -36,9 +46,14 @@ class ReleaseCooldownTests(unittest.TestCase):
     npm = bin_dir / "npm"
     npm.write_text(FAKE_NPM)
     npm.chmod(0o755)
+    self.cargo = bin_dir / "cargo"
+    self.cargo.write_text(FAKE_CARGO)
+    self.cargo.chmod(0o755)
+    self.cargo_config = self.home / ".cargo/config.toml"
     self.env = {
       "HOME": str(self.home),
       "PATH": f"{bin_dir}:/usr/bin:/bin",
+      "FAKE_CARGO_VERSION": "1.100.1",
     }
     if platform.system() == "Darwin":
       self.pnpm = self.home / "Library/Preferences/pnpm/config.yaml"
@@ -62,6 +77,7 @@ class ReleaseCooldownTests(unittest.TestCase):
     self.assertEqual((self.home / ".bunfig.toml").readlink(), SOURCE / "bunfig.toml")
     self.assertEqual((self.home / ".npmrc").read_text(), "min-release-age=7\n")
     self.assertEqual(self.pnpm.read_text(), "minimumReleaseAge: 10080\n")
+    self.assertEqual(self.cargo_config.read_text(), CARGO_TABLE)
 
     checked = self.run_script("check")
     self.assertEqual(checked.returncode, 0, checked.stdout)
@@ -134,6 +150,92 @@ class ReleaseCooldownTests(unittest.TestCase):
     self.assertEqual(result.returncode, 1)
     self.assertIn("min-release-age is 0, want 7", result.stdout)
     self.assertIn("tool ruff skips the cooldown", result.stdout)
+
+  def test_cargo_keeps_other_settings(self):
+    self.cargo_config.parent.mkdir()
+    cases = {
+      "[build]\njobs = 4": "[build]\njobs = 4\n\n" + CARGO_TABLE,
+      '[registry] # mine\ndefault = "x"\n\n[build]\njobs = 4\n': (
+        '[registry] # mine\nglobal-min-publish-age = "7 days"\n'
+        'default = "x"\n\n[build]\njobs = 4\n'
+      ),
+      '[registry]\n"global-min-publish-age" = "0"\n': CARGO_TABLE,
+    }
+    for before, after in cases.items():
+      with self.subTest(before=before):
+        self.cargo_config.write_text(before)
+        self.assertEqual(self.run_script("apply").returncode, 0)
+        self.assertEqual(self.cargo_config.read_text(), after)
+        second = self.run_script("apply")
+        self.assertRegex(second.stdout, r"cargo +ok")
+        self.assertEqual(self.cargo_config.read_text(), after)
+
+  def test_cargo_leaves_a_shape_it_cannot_edit(self):
+    self.cargo_config.parent.mkdir()
+    for before in ('registry.default = "x"\n', 'registry = { default = "x" }\n'):
+      with self.subTest(before=before):
+        self.cargo_config.write_text(before)
+        result = self.run_script("apply")
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stdout, r"cargo +DRIFT .*by hand")
+        self.assertEqual(self.cargo_config.read_text(), before)
+    self.cargo_config.write_text('registry.global-min-publish-age = "7 days"\n')
+    self.assertEqual(self.run_script("apply").returncode, 0)
+
+  def test_cargo_check_reports_drift(self):
+    self.run_script("apply")
+    self.cargo_config.write_text('[registry]\nglobal-min-publish-age = "1 day"\n')
+    result = self.run_script("check")
+    self.assertEqual(result.returncode, 1)
+    self.assertRegex(result.stdout, r"cargo +DRIFT .*1 day")
+
+  def test_cargo_home_and_the_legacy_config_file_are_respected(self):
+    cargo_home = self.home / "elsewhere"
+    self.env["CARGO_HOME"] = str(cargo_home)
+    self.assertEqual(self.run_script("apply").returncode, 0)
+    self.assertEqual((cargo_home / "config.toml").read_text(), CARGO_TABLE)
+    self.assertFalse(self.cargo_config.exists())
+    # Cargo reads `config` and ignores `config.toml` when both exist.
+    (cargo_home / "config").write_text("")
+    self.assertEqual(self.run_script("check").returncode, 1)
+    self.assertEqual(self.run_script("apply").returncode, 0)
+    self.assertIn(CARGO_TABLE, (cargo_home / "config").read_text())
+
+  def test_an_old_cargo_is_not_drift_but_says_so(self):
+    for version, ignored in (("1.90.0", True), ("1.100.1", False), ("2.0.0", False)):
+      with self.subTest(version=version):
+        self.env["FAKE_CARGO_VERSION"] = version
+        self.run_script("apply")
+        result = self.run_script("check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual("no effect" in result.stdout, ignored, result.stdout)
+
+  def test_a_shim_without_toolchain_still_gets_the_setting(self):
+    self.env["FAKE_CARGO_VERSION"] = ""
+    result = self.run_script("apply")
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertRegex(result.stdout, r"cargo +set .*version unknown")
+    self.assertEqual(self.cargo_config.read_text(), CARGO_TABLE)
+
+  def test_rustup_answers_when_cargo_is_not_on_path(self):
+    real = self.home / "toolchain-cargo"
+    self.cargo.rename(real)
+    rustup = self.cargo.with_name("rustup")
+    rustup.write_text(f"#!/usr/bin/env bash\necho '{real}'\n")
+    rustup.chmod(0o755)
+    self.env["FAKE_CARGO_VERSION"] = "1.90.0"
+    result = self.run_script("apply")
+    self.assertRegex(result.stdout, r"cargo +set .*1\.90\.0")
+
+  def test_missing_cargo_is_skipped(self):
+    if any(shutil.which(tool, path="/usr/bin:/bin") for tool in ("cargo", "rustup")):
+      self.skipTest("this system has its own cargo")
+    self.cargo.unlink()
+    for command in ("apply", "check"):
+      result = self.run_script(command)
+      self.assertEqual(result.returncode, 0, result.stdout)
+      self.assertRegex(result.stdout, r"cargo +skip")
+    self.assertFalse(self.cargo_config.exists())
 
   def test_source_files_hold_seven_days(self):
     self.assertIn('exclude-newer = "7 days"', (SOURCE / "uv.toml").read_text())
