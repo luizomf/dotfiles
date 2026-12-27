@@ -239,7 +239,7 @@
     // },
     {
       "type": "os",
-      "key": "├─{icon}", // Just get your distro's logo off nerdfonts.com
+      "key": "╭─{icon}", // Just get your distro's logo off nerdfonts.com
       "keyColor": "blue",
     },
     {
