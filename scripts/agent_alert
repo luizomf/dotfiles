@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Otávio Miranda
+"""Claude Code hook: a sound and the terminal's bell when nobody is looking.
+
+Wired as a hook of three events. It reads the hook JSON on stdin:
+
+- UserPromptSubmit: notes when the person last wrote.
+- Stop: alerts if that was over a minute ago, since a quick chat needs none.
+- Notification: alerts when a permission or a form waits for an answer.
+
+Silent while the session's tmux pane is in front and the keyboard or mouse was
+used in the last two minutes, and in runs without a person (`claude -p`). The
+bell lights the tab and moves the Dock icon where the terminal does that. The
+sound is for macOS only, and stays off at night and while OBS is open.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+QUICK_SECONDS = 60
+AWAY_SECONDS = 120
+SOUND_HOURS = range(8, 22)
+WAITING = {"permission_prompt", "elicitation_dialog", "elicitation_url_dialog"}
+SOUNDS = {"Stop": "Glass", "Notification": "Funk"}
+
+
+def output(*command: str) -> str:
+  """What a command prints, or "" when it's missing, slow or fails."""
+  try:
+    # Safe: fixed commands, no shell.
+    result = subprocess.run(  # noqa: S603
+      command, capture_output=True, text=True, timeout=2, check=False
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return ""
+  return result.stdout if result.returncode == 0 else ""
+
+
+def last_prompt(session: str) -> Path:
+  name = re.sub(r"[^\w-]", "", session) or "unknown"
+  return Path(tempfile.gettempdir()) / f"agent-alert-{os.getuid()}-{name}"
+
+
+def is_quick(session: str) -> bool:
+  try:
+    return time.time() - last_prompt(session).stat().st_mtime < QUICK_SECONDS
+  except FileNotFoundError:
+    return False
+
+
+def is_away() -> bool:
+  found = re.search(r'"HIDIdleTime" = (\d+)', output("ioreg", "-rc", "IOHIDSystem"))
+  return bool(found) and int(found[1]) / 1e9 > AWAY_SECONDS
+
+
+def is_in_front() -> bool:
+  if pane := os.environ.get("TMUX_PANE"):
+    clients = output("tmux", "list-clients", "-F", "#{pane_id} #{client_flags}")
+    return any(
+      shown == pane and "focused" in flags.split(",")
+      for shown, _, flags in (line.partition(" ") for line in clients.splitlines())
+    )
+  app = os.environ.get("__CFBundleIdentifier")  # noqa: SIM112 (macOS names it so)
+  front = output("lsappinfo", "front").strip()
+  return bool(app and front) and f'"{app}"' in output(
+    "lsappinfo", "info", "-only", "bundleid", front
+  )
+
+
+def play(event: str) -> None:
+  if sys.platform != "darwin" or time.localtime().tm_hour not in SOUND_HOURS:
+    return
+  if output("pgrep", "-x", "OBS"):
+    return
+  # Safe: a fixed command. It outlives the hook, so the turn doesn't wait for it.
+  subprocess.Popen(  # noqa: S603
+    ["/usr/bin/afplay", f"/System/Library/Sounds/{SOUNDS[event]}.aiff"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+  )
+
+
+def main() -> None:
+  data = json.load(sys.stdin)
+  event = data.get("hook_event_name")
+  session = str(data.get("session_id", ""))
+  if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "cli") != "cli":
+    return
+  if event == "UserPromptSubmit":
+    last_prompt(session).touch()
+    return
+  if event == "Stop":
+    wanted = bool(data.get("last_assistant_message")) and not is_quick(session)
+  else:
+    wanted = event == "Notification" and data.get("notification_type") in WAITING
+  if not wanted or (is_in_front() and not is_away()):
+    return
+  play(event)
+  print(json.dumps({"terminalSequence": "\a"}))
+
+
+if __name__ == "__main__":
+  main()

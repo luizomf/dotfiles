@@ -28,6 +28,9 @@ Ubuntu, and Fedora/Asahi: not a unified application or framework.
   started (pid 1, `-P 1`, an unguarded `$pid`, `killall`, a generic `pkill -f`
   or `pkill node`, `tmux kill-server`). It loads its shell parser from
   `agent_delete_guard`.
+- `scripts/agent_alert`: a hook of Claude Code's `UserPromptSubmit`, `Stop` and
+  `Notification`: a sound and the terminal's bell when a long turn ends, or a
+  question waits, and nobody is looking.
 - `.scratch/`: ignored scratch space.
 
 ## Live checkout
