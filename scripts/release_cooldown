@@ -24,10 +24,11 @@
 # (npm ci, uv sync --locked, bun install --frozen-lockfile) keep their locked
 # versions; pnpm also refuses fresh versions already in a lockfile. Cargo builds
 # keep a fresh version already in Cargo.lock, but a plain `cargo update`
-# downgrades it. Owned uv
-# projects pin `exclude-newer = "7 days"` in [tool.uv], so their uv.lock is the
-# same with or without this user setting. A uv repo without that pin gets its
-# lock rewritten by a plain `uv run` and fails `--locked`; use --frozen there.
+# downgrades it.
+# Owned uv projects pin `exclude-newer = "7 days"` in [tool.uv], so their
+# uv.lock is the same with or without this user setting. A uv repo without that
+# pin gets its lock rewritten by a plain `uv run` and fails `--locked`; use
+# --frozen there.
 # Not covered: pip (pip 26.0 rejects a relative date: use `uv pip`), Homebrew,
 # Go and Corepack (no setting).
 #
@@ -227,7 +228,7 @@ apply_cargo() {
     report cargo ok "$cargo_config$(cargo_note)"
     return
   elif [[ "$value" == "?" ]]; then
-    drift cargo "$cargo_config sets 'registry' without a table; add $cargo_line by hand"
+    drift cargo "$cargo_config sets 'registry' without a table; by hand, make it a [registry] table with $cargo_line"
     return
   fi
   mkdir -p "$cargo_home"
