@@ -99,8 +99,8 @@ com.apple.TextInputMenu  visible  bool  false  # no input source in the menu bar
 
 [Desktop & Dock]
 com.apple.dock  autohide  bool  true  # the Dock hides
-com.apple.dock  autohide-delay  float  0.1  # and shows up almost at once
-com.apple.dock  autohide-time-modifier  float  0.1  # with a short animation
+com.apple.dock  autohide-delay  float  0  # and shows up at once
+com.apple.dock  autohide-time-modifier  float  0  # with no animation
 com.apple.dock  orientation  string  left  # on the left
 com.apple.dock  tilesize  float  54  # icon size
 com.apple.dock  magnification  bool  true  # icons grow under the pointer
