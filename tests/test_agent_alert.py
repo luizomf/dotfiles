@@ -20,8 +20,7 @@ class AgentAlertTest(unittest.TestCase):
     folder = tempfile.TemporaryDirectory()
     self.addCleanup(folder.cleanup)
     self.folder = Path(folder.name)
-    self.focus("%1 attached")
-    self.fake("ioreg", """echo '"HIDIdleTime" = 1000000000'""")
+    self.focus("%1", "attached")
     self.fake("pgrep", "echo 1")  # OBS is open: the tests make no sound
 
   def fake(self, name: str, body: str) -> None:
@@ -29,8 +28,8 @@ class AgentAlertTest(unittest.TestCase):
     path.write_text(f"#!/bin/sh\n{body}\n")
     path.chmod(0o755)
 
-  def focus(self, client: str) -> None:
-    self.fake("tmux", f"echo '{client}'")
+  def focus(self, pane: str, flags: str, idle: int = 0) -> None:
+    self.fake("tmux", f"echo '{pane} {int(time.time()) - idle} {flags}'")
 
   def run_hook(self, event: str, entry: str = "cli", **data: str) -> object:
     # Safe: runs the hook itself, with fake commands first in the PATH.
@@ -62,14 +61,13 @@ class AgentAlertTest(unittest.TestCase):
     self.assertEqual(self.stop(), BELL)
 
   def test_silent_while_the_pane_is_in_front(self) -> None:
-    self.focus("%1 attached,focused,UTF-8")
+    self.focus("%1", "attached,focused,UTF-8")
     self.assertIsNone(self.stop())
-    self.focus("%2 attached,focused,UTF-8")
+    self.focus("%2", "attached,focused,UTF-8")
     self.assertEqual(self.stop(), BELL)
 
   def test_in_front_of_nobody_alerts(self) -> None:
-    self.focus("%1 attached,focused,UTF-8")
-    self.fake("ioreg", """echo '"HIDIdleTime" = 121000000000'""")
+    self.focus("%1", "attached,focused,UTF-8", idle=121)
     self.assertEqual(self.stop(), BELL)
 
   def test_silent_with_nothing_said_or_nobody_there(self) -> None:

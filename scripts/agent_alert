@@ -8,10 +8,11 @@ Wired as a hook of three events. It reads the hook JSON on stdin:
 - Stop: alerts if that was over a minute ago, since a quick chat needs none.
 - Notification: alerts when a permission or a form waits for an answer.
 
-Silent while the session's tmux pane is in front and the keyboard or mouse was
-used in the last two minutes, and in runs without a person (`claude -p`). The
-bell lights the tab and moves the Dock icon where the terminal does that. The
-sound is for macOS only, and stays off at night and while OBS is open.
+Silent while the session's tmux pane is in front and was used in the last two
+minutes, and in runs without a person (`claude -p`). The bell lights the tab
+and moves the Dock icon where the terminal does that, over ssh too. The sound is
+for macOS only, and stays off at night, while OBS is open, and on a Mac that
+nobody touched for half an hour.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from pathlib import Path
 
 QUICK_SECONDS = 60
 AWAY_SECONDS = 120
+EMPTY_ROOM_SECONDS = 30 * 60
 SOUND_HOURS = range(8, 22)
 WAITING = {"permission_prompt", "elicitation_dialog", "elicitation_url_dialog"}
 SOUNDS = {"Stop": "Glass", "Notification": "Funk"}
@@ -56,17 +58,16 @@ def is_quick(session: str) -> bool:
     return False
 
 
-def is_away() -> bool:
-  found = re.search(r'"HIDIdleTime" = (\d+)', output("ioreg", "-rc", "IOHIDSystem"))
-  return bool(found) and int(found[1]) / 1e9 > AWAY_SECONDS
-
-
-def is_in_front() -> bool:
+def is_watched() -> bool:
+  """The session is in front, and the person did something there lately."""
   if pane := os.environ.get("TMUX_PANE"):
-    clients = output("tmux", "list-clients", "-F", "#{pane_id} #{client_flags}")
+    clients = output(
+      "tmux", "list-clients", "-F", "#{pane_id} #{client_activity} #{client_flags}"
+    )
+    recent = time.time() - AWAY_SECONDS
     return any(
-      shown == pane and "focused" in flags.split(",")
-      for shown, _, flags in (line.partition(" ") for line in clients.splitlines())
+      shown == pane and int(active) > recent and "focused" in flags.split(",")
+      for shown, active, flags in map(str.split, clients.splitlines())
     )
   app = os.environ.get("__CFBundleIdentifier")  # noqa: SIM112 (macOS names it so)
   front = output("lsappinfo", "front").strip()
@@ -75,10 +76,16 @@ def is_in_front() -> bool:
   )
 
 
+def is_empty_room() -> bool:
+  """Nobody touched this Mac for long: they may be on another one, over ssh."""
+  found = re.search(r'"HIDIdleTime" = (\d+)', output("ioreg", "-rc", "IOHIDSystem"))
+  return bool(found) and int(found[1]) / 1e9 > EMPTY_ROOM_SECONDS
+
+
 def play(event: str) -> None:
   if sys.platform != "darwin" or time.localtime().tm_hour not in SOUND_HOURS:
     return
-  if output("pgrep", "-x", "OBS"):
+  if is_empty_room() or output("pgrep", "-x", "OBS"):
     return
   # Safe: a fixed command. It outlives the hook, so the turn doesn't wait for it.
   subprocess.Popen(  # noqa: S603
@@ -103,7 +110,7 @@ def main() -> None:
     wanted = bool(data.get("last_assistant_message")) and not is_quick(session)
   else:
     wanted = event == "Notification" and data.get("notification_type") in WAITING
-  if not wanted or (is_in_front() and not is_away()):
+  if not wanted or is_watched():
     return
   play(event)
   print(json.dumps({"terminalSequence": "\a"}))
