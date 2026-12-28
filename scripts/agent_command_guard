@@ -2163,7 +2163,7 @@ def names_program(pattern: str, cwd: Path | None) -> bool:
   return True
 
 
-def names_one(token: str, cwd: Path | None) -> bool:  # noqa: C901, PLR0911
+def names_one(token: str, cwd: Path | None) -> bool:  # noqa: PLR0911
   """A script file, a 4+ digit number that is no year, or a path to one program.
 
   Not a path that is a directory (on this host; one with such a number, as
@@ -2175,9 +2175,9 @@ def names_one(token: str, cwd: Path | None) -> bool:  # noqa: C901, PLR0911
   token = token.strip("'\"").rsplit("=", 1)[-1]
   if len(token) > TOKEN_MAX:
     return False
-  if cwd is not None and Path(token) in {cwd, *cwd.parents}:
-    return False  # where the agent works, others may too, whatever its name
-  if SCRIPT_NAME_RE.fullmatch(Path(token).name) or ID_RE.search(token):
+  # A number in the agent's own directory says nothing: others may work there.
+  here = cwd is not None and Path(token) in {cwd, *cwd.parents}
+  if SCRIPT_NAME_RE.fullmatch(Path(token).name) or (ID_RE.search(token) and not here):
     return True
   if "/" not in token or token.endswith("/"):
     return False
