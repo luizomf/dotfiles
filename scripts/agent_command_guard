@@ -2317,8 +2317,12 @@ def pkill_rule(  # noqa: C901, PLR0911, PLR0912
   return None
 
 
-def option_order_rule(verb: str, args: list[str]) -> str | None:
-  late = pkill_options(args)[4]
+def option_order_rule(verb: str, args: list[str], shell: Any) -> str | None:  # noqa: ANN401
+  words: list[str] = []
+  for word in args:  # `opts='-U 501'; pkill $opts -f NAME`
+    value = expand(word, shell)[0] if word.startswith("$") else ""
+    words += value.split() if value.startswith("-") else [word]
+  late = pkill_options(words)[4]
   if late is None:
     return None
   return (
@@ -2346,7 +2350,7 @@ def written_script_rule(words: list[str], ctx: Any, scan: KillScan) -> str | Non
     script = KillScan(macos=scan.macos, order_only=True)
     try:
       reason = judge_kills(unescape(body), None, {}, script)
-    except P.UnparsableError:  # the rest of the command still counts
+    except Exception:  # noqa: BLE001, S112 - unreadable: the rest still counts
       continue
     if reason:
       return reason
@@ -2413,7 +2417,7 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
   if name in {"cat", "tee"}:
     return written_script_rule(inner, ctx, scan)
   ordered = name in {"pkill", "pgrep"} and scan.macos
-  if ordered and (reason := option_order_rule(name, args)):
+  if ordered and (reason := option_order_rule(name, args, shell)):
     return reason
   if scan.order_only and name in {"kill", "pkill", "killall", "killall5", "tmux"}:
     return None

@@ -1480,6 +1480,8 @@ class OptionOrderTests(unittest.TestCase):
       "pkill -f run-lane.sh --",
       "pkill -f -- run-lane.sh -U 501",
       'pkill -f "$name" -U 501',
+      "opts='-U 501'; pkill -f run-lane.sh $opts",
+      "pgrep $unknown -f run-lane.sh",  # may be the pattern
       "pkill -f demo-server.py --pane",  # unquoted, `--pane` is on its own
       "sudo -n pkill -f run-lane.sh -u me",
       "echo run-lane.sh | xargs -I{} pkill -f {} -U 501",
@@ -1522,6 +1524,8 @@ class OptionOrderTests(unittest.TestCase):
       "pkill -9 -U $(id -u) -f run-lane.sh || true",
       'pkill -"$sig" -U 501 -f run-lane.sh',
       "pkill -$s -U 501 -f run-lane.sh",
+      "opts='-U 501'; pgrep $opts -f run-lane.sh",
+      "cat > t.sh <<'EOF'\nopts='-U 501'\npgrep $opts -f run-lane.sh\nEOF",
       "pkill -f run-lane.sh 2>/dev/null",
       "pkill -f run-lane.sh >/dev/null 2>&1; true",
       "pkill -f run-lane.sh &>/dev/null",
@@ -1581,6 +1585,9 @@ class OptionOrderTests(unittest.TestCase):
     self.assertIn("`-U` comes after the pattern", reason)
     self.assertIn("`pgrep -U 501 -f NAME`", reason)
     self.assertIn("record its pid when you start it", reason)
+
+  def test_the_hook_itself_refuses_it(self):
+    self.assertIn(self.LATE, decide("ssh box 'pkill -f run-lane.sh -U 501'"))
 
 
 class HookTests(unittest.TestCase):
