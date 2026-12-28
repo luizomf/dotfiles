@@ -22,7 +22,7 @@ INITIAL_DELAY="${KEEPWARM_INITIAL_DELAY:-10}"   # Seconds before the first ping
 PAIR_GAP="${KEEPWARM_PAIR_GAP:-30}"             # Seconds between a pair's two rounds
 # After a round with failures, ping only the failed targets again after these
 # waits (seconds, cumulative: +2, +5, +10 min). Most failures are a host still
-# booting (its tmux server or Docker not up yet) or a network blip, healed
+# booting (its queue or Docker not up yet) or a network blip, healed
 # within minutes; without this the round line (and the status tile reading
 # it) stayed red until the next hourly round.
 read -r -a RETRY_DELAYS <<< "${KEEPWARM_RETRY_DELAYS:-120 180 300}"
@@ -174,6 +174,8 @@ run_ping() {
   rc=$?
   err="$(cat "$errfile")"; rm -f "$errfile"
   (( rc == 124 || rc == 137 )) && err="no answer in ${PING_TIMEOUT} s. $err"
+  # Claude Code says "Not logged in" on stdout.
+  (( rc )) && [[ -z "$err" ]] && err="$out"
 
   # Google answers "quota used up" only to a login it accepted, and it can last
   # days: nothing here to renew, so it's no failure.
@@ -208,22 +210,33 @@ remote_command() {
     -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$host" "$command"
 }
 
-# macOS host logins live in the login Keychain. A fresh SSH session can lose
-# read access to that entry while GUI-session processes keep it: on 2026-12-11
-# a login refresh rewrote the entry from a GUI-session job, and plain SSH pings
-# turned "Not logged in" while every local consumer (launchd jobs, tmux panes)
-# still worked. So test what those consumers see: run the ping through the
-# user's tmux server, which shares that session; without one, plain SSH.
+# A Mac's host login is in the login Keychain, which a fresh SSH session may not
+# read: a good login then says "Not logged in". The Mac's queue runs its jobs in
+# the login session, as the agents that use that login do, so the ping goes as a
+# job: submit it, wait for it, pass on its output and its status. `omq logs -f`
+# exits 0 whatever the job did, so the status comes from `omq show`. The label
+# starts with "try-" so that the queue's own watcher posts nothing: alerts are
+# ours, after the hold.
+# shellcheck disable=SC2016 # all of it expands on the Mac
+in_login_session='limit=$1; shift
+gone() { echo "the queue, not the login: $1" >&2; exit "$2"; }
+show() { omq show "$id" --json | jq -r "$1"; }
+id=$(bq --json --label try-keepwarm --timeout "${limit}s" -- "$@" | jq -er .jobId) || gone "bq did not take the ping" 1
+while state=$(show .state); [[ $state == queued || $state == running ]]; do
+  (( SECONDS < limit )) || { omq cancel "$id" >/dev/null; gone "the job was still $state after $limit s" 124; }
+  sleep 1
+done
+omq logs "$id"
+rc=$(show ".outcome.exitCode // empty")
+[[ -n $rc ]] || gone "the job ended as ${state:-nobody knows}: $(show .outcome.diagnostic)" 1
+exit "$rc"'
 remote_command_gui() {
-  local host="$1" inner command
+  local host="$1" inner
   shift
   printf -v inner '%q ' "$@"
-  printf -v inner 'zsh -l -i +m -c %q' "$inner"
-  # tmux run-shell has no stdin: the command must carry its own prompt.
-  printf -v command 'if tmux has-session 2>/dev/null; then tmux run-shell %q; else %s </dev/null; fi' \
-    "$inner" "$inner"
-  timeout -k 5 "$PING_TIMEOUT" ssh -T -o BatchMode=yes -o ConnectTimeout=10 \
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=2 "$host" "$command"
+  # Less than ssh's own limit, so that the Mac has time to cancel the job and say why.
+  remote_command "$host" bash -c "$in_login_session" keepwarm "$((PING_TIMEOUT * 9 / 10))" \
+    zsh -l -i +m -c "$inner"
 }
 
 ping_agents() {
@@ -232,8 +245,7 @@ ping_agents() {
   cycle_failures=0
   failed_targets=()
   for host in "${hosts[@]}"; do
-    # The daily driver keeps its host login fresh by use, and its macOS
-    # Keychain login is unreachable over SSH.
+    # The daily driver keeps its host login fresh by use.
     if [[ "$host" != "$daily_driver" ]]; then
       if [[ " ${mac_hosts[*]} " == *" $host "* ]]; then
         run_ping "$host/claude-host" remote_command_gui "$host" \

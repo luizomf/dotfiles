@@ -22,21 +22,19 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 
 class KeepwarmTests(unittest.TestCase):
   def assert_ping_runs_in_gui_session(self, command: str) -> None:
-    """A Mac's host login is read in the GUI login's tmux server (its Keychain
-    is locked to a fresh SSH session), with the prompt in argv since tmux
-    run-shell has no stdin."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    tokens = list(lexer)
-    self.assertEqual(tokens[:3], ["if", "tmux", "has-session"])
-    run_shell = tokens.index("run-shell")
-    self.assertEqual(tokens[run_shell - 1], "tmux")
-    inner = shlex.split(tokens[run_shell + 1])
-    self.assertEqual(inner[:5], ["zsh", "-l", "-i", "+m", "-c"])
+    """A Mac's host login is read by a job of its queue, in the login session (a
+    fresh SSH session may not read its Keychain), with the prompt in argv since a
+    job has no stdin."""
+    self.assertNotIn("tmux", command)
+    shell = shlex.split(command)
+    self.assertEqual(shell[:5], ["zsh", "-l", "-i", "+m", "-c"])
+    script = shlex.split(shell[5])
+    self.assertEqual(script[:2], ["bash", "-c"])
+    self.assertIn("bq --json", script[2])
+    self.assertEqual(script[5:10], ["zsh", "-l", "-i", "+m", "-c"])
     self.assertEqual(
-      shlex.split(inner[5])[-1], "Reply with exactly: Oi. Do not use tools."
+      shlex.split(script[10])[-1], "Reply with exactly: Oi. Do not use tools."
     )
-    self.assertIn("else", tokens)
 
   def assert_ssh_ping(self, row: dict[str, Any], *, gui: bool) -> None:
     args: list[str] = row["args"]
@@ -185,7 +183,7 @@ class KeepwarmTests(unittest.TestCase):
       log.parent.mkdir(parents=True)
       ssh = home / "ssh"
       ssh.write_text(
-        '#!/bin/sh\ncase "$*" in *" m4128 if tmux"*) exec sleep 60;; esac\n'
+        '#!/bin/sh\ncase "$*" in *" m4128 "*--json*) exec sleep 60;; esac\n'
         "cat >/dev/null\necho Oi\n",
         encoding="utf-8",
       )
@@ -209,6 +207,58 @@ class KeepwarmTests(unittest.TestCase):
       self.assertEqual(result.returncode, 1, text)
       self.assertIn("m4128/claude-host ping FAILED (rc=124): no answer in 2 s", text)
       self.assertIn("5 successful, 1 failed (m4128/claude-host)", text)
+
+  def test_the_mac_ping_waits_for_its_job_and_says_what_it_said(self):
+    """The Mac's side of the ping, run for real against a queue of two scripts."""
+    submitted = 'echo \'{"jobId": "7"}\''
+    job = '{"state": "%s", "outcome": {"exitCode": %s, "diagnostic": "%s"}}'
+    done, never = job % ("failed", 1, ""), job % ("queued", "null", "")
+    killed = job % ("failed", "null", "Execution timed out.")
+    for name, bq, shown, status, text in (
+      ("good", submitted, job % ("succeeded", 0, ""), 0, "ping ok: Oi"),
+      ("logged out", submitted, done, 1, "FAILED (rc=1): Not logged in"),
+      ("killed", submitted, killed, 1, "the job ended as failed: Execution timed out."),
+      ("never ran", submitted, never, 1, "the queue, not the login: the job was still"),
+      ("no queue", "exit 1", never, 1, "the queue, not the login: bq did not take"),
+    ):
+      with self.subTest(name), tempfile.TemporaryDirectory() as temporary:
+        home = Path(temporary)
+        log = home / "dotfiles/scripts/keepwarm.log"
+        log.parent.mkdir(parents=True)
+        for command, body in {
+          "ssh": 'case "$*" in *" m4128 "*--json*) ;; *) echo Oi; exit;; esac\n'
+          'for command; do :; done; exec /bin/sh -c "$command"',
+          # The login shell around the script, which would put another PATH first.
+          "zsh": 'for command; do :; done; exec /bin/sh -c "$command"',
+          "bq": bq,
+          "omq": 'case $1 in cancel) touch "$HOME/cancelled";;\n'
+          f"  show) echo '{shown}';;\n"
+          f"  logs) echo '{'Oi' if name == 'good' else 'Not logged in'}';; esac",
+        }.items():
+          fake = home / command
+          fake.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+          fake.chmod(0o755)
+        # Safe: ssh, bq and omq are fixtures, so nothing leaves this process.
+        result = subprocess.run(  # noqa: S603
+          ["/bin/bash", str(REPOSITORY / "scripts/keepwarm"), "--once"],
+          env={
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{home}{os.pathsep}{os.environ['PATH']}",
+            "KEEPWARM_INBOX": "none",
+            "KEEPWARM_PING_TIMEOUT": "4",
+          },
+          stdin=subprocess.DEVNULL,
+          capture_output=True,
+          timeout=30,
+          check=False,
+        )
+        line = next(
+          line for line in log.read_text().splitlines() if "m4128/claude-host" in line
+        )
+        self.assertEqual(result.returncode, status, log.read_text())
+        self.assertIn(text, line)
+        self.assertEqual((home / "cancelled").exists(), name == "never ran")
 
   def test_inbox_alert_waits_for_the_hold_down(self):
     posts: list[str] = []
@@ -288,7 +338,7 @@ class KeepwarmTests(unittest.TestCase):
       self.assertEqual(list(state.glob("*-m4128_*")), [])
 
   def test_loop_retries_only_failed_targets_and_keeps_recent_log(self):
-    """After a reboot a Mac's tmux server or Docker comes up minutes late: the
+    """After a reboot a Mac's queue or Docker comes up minutes late: the
     worker retries just the failed targets soon, naming them, instead of
     leaving the round line red for an hour."""
     with tempfile.TemporaryDirectory() as temporary:

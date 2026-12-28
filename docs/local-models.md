@@ -68,8 +68,9 @@ with consumers idle. It does not log in.
 
 `keepwarm` is a single central worker. Every round pings each target on `m132`,
 `m4128`, and `fedoraair` over SSH: host Claude Code (skipped on the daily
-driver, whose macOS Keychain login is unreachable over SSH), Sannux Claude Code
-on Linux only, where its token reaches the container through a secret-proxy
+driver, which keeps its login fresh by use; on the other Mac it runs as a `bq`
+job, since a fresh SSH session may not read the login Keychain), Sannux Claude
+Code on Linux only, where its token reaches the container through a secret-proxy
 sandbox (`haiku`, override with `KEEPWARM_CLAUDE_MODEL`), and Sannux Antigravity
 (`gemini-4-neon-low`, 120-second print timeout).
 
@@ -86,8 +87,8 @@ keepwarm         # Replace the worker on this machine and start the hourly loop
 
 Each hourly cycle runs two rounds 30 seconds apart, then retries only the
 targets still failing at +2, +5 and +10 minutes (`KEEPWARM_RETRY_DELAYS`): most
-failures are a host still booting (its tmux server or Docker not up yet) or a
-network blip. Every round, retries included, logs
+failures are a host still booting (its queue or Docker not up yet) or a network
+blip. Every round, retries included, logs
 `keepwarm round: N successful, M failed (targets).`; the status tile parses that
 prefix, so keep it. A new loop publishes an ownership token in
 `~/.cache/keepwarm/current`; the previous worker exits after its in-flight
