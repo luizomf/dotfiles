@@ -34,10 +34,12 @@ to run instead:
   kill-server` and `kill-session -a` on the default server. Also inside `ssh
   host '...'`, `bash -c`, `eval` and `trap`.
 - `pkill` or `pgrep` with an option after the pattern, which macOS takes as more
-  patterns: also in those places, and in a shell script written with a
-  here-document (`cat > t.sh <<EOF`). A lone `pgrep` counts, since its list is
-  wrong and the next command may kill from it. On Linux, which reads options
-  anywhere, only what `ssh` sends elsewhere is refused.
+  patterns: also in those places, and in a here-document that `cat` or `tee`
+  gets, when the command names a `.sh`, `.bash` or `.zsh` file or the text's
+  first line is `#!...sh` (up to SCRIPTS_MAX characters a command). A lone
+  `pgrep` counts, since its list is wrong and the next command may kill from it.
+  On Linux, which reads options anywhere, only what `ssh` sends elsewhere is
+  refused.
 
 An anti-accident guard, not a sandbox: it reads the command without running it,
 with agent_delete_guard's parser, and lets through anything it can't read.
@@ -1963,6 +1965,10 @@ PKILL_LONG = {
   "--ignore-case": "i",
 }
 PKILL_LONG_FLAGS = {"--full", "--exact", "--inverse", "--ignore-case"}
+# How much script text written by one command is read for that order: reading
+# 1 MB outlasts the hook's 10 s, and a hook that times out blocks nothing.
+SCRIPTS_MAX = 100_000
+PKILL_WORDS_MAX = 500  # and how much of one command's arguments, for the same reason
 SIGNAL_WORD_RE = re.compile(r"-(?:\d+|(?:SIG)?[A-Z]{2,}[0-9+-]*)")  # -9, -KILL
 ID_RE = re.compile(r"(?<!\d)(?!(?:19|20)\d\d(?!\d))\d{4,}")  # 4+ digits, not a year
 SCRIPT_NAME_RE = re.compile(
@@ -2043,6 +2049,7 @@ class KillScan:
   # Whether this may run on macOS: here, or on whatever host `ssh` reaches.
   macos: bool = field(default_factory=lambda: sys.platform != "linux")
   order_only: bool = False  # judge only the order of pkill's and pgrep's options
+  scripts_left: int = SCRIPTS_MAX
 
 
 def expand(word: str, shell: Any) -> tuple[str, str]:  # noqa: ANN401
@@ -2317,12 +2324,36 @@ def pkill_rule(  # noqa: C901, PLR0911, PLR0912
   return None
 
 
-def option_order_rule(verb: str, args: list[str], shell: Any) -> str | None:  # noqa: ANN401
+def late_option(args: list[str], shell: Any) -> str | None:  # noqa: ANN401
+  """The first option after the pattern, with variables read where they can be.
+
+  In `pkill $SIG -f "$pat"` the unknown `$SIG` may hold options. It counts as
+  the pattern only when nothing after it can be (`pkill -f "$name" -U 501`).
+  """
+  whole: list[str] = []
+  for word in args[:PKILL_WORDS_MAX]:  # `${1:+-u "$1"}` comes as two words
+    if whole and whole[-1].count("${") > whole[-1].count("}"):
+      whole[-1] += f" {word}"
+    else:
+      whole.append(word)
   words: list[str] = []
-  for word in args:  # `opts='-U 501'; pkill $opts -f NAME`
+  for word in whole:  # `opts='-U 501'; pkill $opts -f NAME`
     value = expand(word, shell)[0] if word.startswith("$") else ""
     words += value.split() if value.startswith("-") else [word]
-  late = pkill_options(words)[4]
+  _, _, patterns, _, late = pkill_options(words)
+  while late and patterns[0].startswith("$"):
+    if expand(patterns[0], shell)[0].replace(P.GUARDED, "").strip():
+      break  # its value is known
+    words.remove(patterns[0])
+    _, _, patterns, _, without = pkill_options(words)
+    if not patterns:
+      break
+    late = without
+  return late
+
+
+def option_order_rule(verb: str, args: list[str], shell: Any) -> str | None:  # noqa: ANN401
+  late = late_option(args, shell)
   if late is None:
     return None
   return (
@@ -2340,18 +2371,25 @@ def written_script_rule(words: list[str], ctx: Any, scan: KillScan) -> str | Non
   here-document: by its `.sh` name or its `#!` line, run now or later.
 
   Only the order is judged: the other kill rules need values the script gets
-  when it runs, and would refuse many that are fine.
+  when it runs, and would refuse many that are fine. Past SCRIPTS_MAX a script
+  passes unread, so that the rest of the command is still judged in time.
   """
   named = any(re.search(r"\.(?:ba|z)?sh$", word) for word in words)
   for token in filter(None, map(P.HEREDOC_TOKEN_RE.fullmatch, words)):
-    body: str = ctx.bodies[int(token.group(1))]
-    if not named and not re.match(r"#!.*sh\b", body):
+    index = int(token.group(1))
+    body: str = ctx.bodies[index] if index < len(ctx.bodies) else ""
+    # `<<-` drops the tabs before `#!`.
+    if not named and not re.match(r"\t*#!.*sh\b", body):
       continue
-    script = KillScan(macos=scan.macos, order_only=True)
+    if not re.search(r"pkill|pgrep", body) or len(body) > scan.scripts_left:
+      continue
+    left = scan.scripts_left - len(body)
+    script = KillScan(macos=scan.macos, order_only=True, scripts_left=left)
     try:
       reason = judge_kills(unescape(body), None, {}, script)
-    except Exception:  # noqa: BLE001, S112 - unreadable: the rest still counts
-      continue
+    except Exception:  # noqa: BLE001 - unreadable: the rest still counts
+      reason = None
+    scan.scripts_left = script.scripts_left
     if reason:
       return reason
   return None
@@ -2469,7 +2507,8 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     return judge_kills(unescape(script), shell.cwd, env, scan, risky=risky)
   if name == "eval":
     script = unescape(" ".join(args))
-    return judge_kills(script, shell.cwd, shell.known(), scan, risky=risky_of(shell))
+    env, risky = shell.known(), risky_of(shell)
+    return judge_kills(script, shell.cwd, env, scan, risky=risky, bodies=ctx.bodies)
   if name == "trap" and args:
     body = args[1] if args[0] == "--" and len(args) > 1 else args[0]
     env = shell.known()

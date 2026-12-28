@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.machinery
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,37 @@ def decide(
   output = json.loads(result.stdout)["hookSpecificOutput"]
   assert output["permissionDecision"] == "deny"
   return output["permissionDecisionReason"]
+
+
+@functools.cache
+def load_guard() -> Any:  # noqa: ANN401
+  """The guard as a module, to judge many commands or env file lines fast."""
+  sys.dont_write_bytecode = True
+  loader = importlib.machinery.SourceFileLoader("agent_command_guard", str(GUARD))
+  spec = importlib.util.spec_from_loader(loader.name, loader)
+  assert spec is not None
+  module = importlib.util.module_from_spec(spec)
+  sys.modules[loader.name] = module
+  loader.exec_module(module)
+  return module
+
+
+class KillTestCase(unittest.TestCase):
+  def judge(self, command: str, platform: str = "darwin") -> str:
+    """The deny reason if this ran on `platform`, or ""."""
+    with mock.patch.object(sys, "platform", platform):
+      return load_guard().judge(command, REPOSITORY) or ""
+
+  def assert_judged_whole(self, command: str, platform: str = "darwin") -> None:
+    """The guard read all of the command. A rule that crashes lets everything
+    through, so "" may mean either; a kill added at the end tells them apart."""
+    self.assertIn(
+      "`killall canary`", self.judge(f"{command}\nkillall canary", platform)
+    )
+
+  def assert_allowed(self, command: str, platform: str = "darwin") -> None:
+    self.assertEqual(self.judge(command, platform), "")
+    self.assert_judged_whole(command, platform)
 
 
 class SecretTests(unittest.TestCase):
@@ -366,18 +399,6 @@ class SecretTests(unittest.TestCase):
     self.assertIn("Blocked", decide(file_path="/srv/app/.env"))
     self.assertEqual(decide(file_path="/srv/app/.env.example"), "")
     self.assertEqual(decide(file_path=str(GUARD)), "")
-
-
-def load_guard() -> Any:  # noqa: ANN401
-  """The guard as a module, to judge many env file lines fast."""
-  sys.dont_write_bytecode = True
-  loader = importlib.machinery.SourceFileLoader("agent_command_guard", str(GUARD))
-  spec = importlib.util.spec_from_loader(loader.name, loader)
-  assert spec is not None
-  module = importlib.util.module_from_spec(spec)
-  sys.modules[loader.name] = module
-  loader.exec_module(module)
-  return module
 
 
 # Fake credential material, built here so no real-looking secret sits in git.
@@ -1157,7 +1178,7 @@ class UnpushedMergeTests(unittest.TestCase):
         self.assertEqual(self.decide("gh pr merge 5 -sd"), "")
 
 
-class ProcessKillTests(unittest.TestCase):
+class ProcessKillTests(KillTestCase):
   # The case that took a Mac's GUI apps and tmux server down: the runner was
   # gone, so the substitution fell back to 1 and -P 1 matched launchd's children.
   INCIDENT = 'pkill -f "^just check$" -P $(pgrep -f run-lane.sh 2>/dev/null || echo 1)'
@@ -1431,6 +1452,23 @@ class ProcessKillTests(unittest.TestCase):
     ):
       with self.subTest(command=command):
         self.assertEqual(decide(command), "")
+        self.assert_judged_whole(command)
+
+  def test_a_heredoc_leaves_the_rest_of_the_command_judged(self):
+    for command in (
+      "eval 'cat > t.sh' <<'EOF'\nhi\nEOF",
+      "eval tee t.sh <<'EOF'\nhi\nEOF",
+      "eval cat <<'EOF'\nhi\nEOF",
+      "eval bash <<'EOF'\necho hi\nEOF",
+      "x=$(eval 'cat > t.sh' <<'EOF'\nhi\nEOF\n)",
+      "x=$(cat <<'EOF'\nhi\nEOF\n)",
+      "cat > t.sh <<'EOF'\necho 'unbalanced\nEOF",
+      "cat > t.sh <<'EOF'\npkill 'unbalanced\nEOF",
+      "cat > t.sh __agent_guard_heredoc_7__",
+    ):
+      with self.subTest(command=command):
+        self.assert_allowed(command)
+    self.assertIn("pid 1", self.judge("eval bash <<'EOF'\npkill -P 1\nEOF"))
 
   def test_the_message_names_the_unknown_value(self):
     reason = decide("kill $(pgrep -f server.py)")
@@ -1445,25 +1483,9 @@ class ProcessKillTests(unittest.TestCase):
     self.assertIn("Blocked", decide("pkill -f " + "a" * 200_000))
 
 
-class OptionOrderTests(unittest.TestCase):
+class OptionOrderTests(KillTestCase):
   """`pkill -f NAME -U 501` on macOS: `-U` and `501` are patterns too, and `501`
   matches `tmux-501`. Linux reads options anywhere, so each test names its OS."""
-
-  guard: Any
-
-  @classmethod
-  def setUpClass(cls) -> None:
-    loader = importlib.machinery.SourceFileLoader("order_guard", str(GUARD))
-    spec = importlib.util.spec_from_loader("order_guard", loader)
-    assert spec is not None
-    cls.guard = importlib.util.module_from_spec(spec)
-    sys.modules["order_guard"] = cls.guard  # its dataclasses look themselves up
-    cls.addClassCleanup(sys.modules.pop, "order_guard")
-    loader.exec_module(cls.guard)
-
-  def judge(self, command: str, platform: str = "darwin") -> str:
-    with mock.patch.object(sys, "platform", platform):
-      return self.guard.judge(command, REPOSITORY) or ""
 
   LATE = "comes after the pattern"
   SCRIPT = "<<'EOF'\n#!/bin/bash\nkill $C\npkill -f run-lane.sh -U 501\nEOF\n"
@@ -1481,7 +1503,9 @@ class OptionOrderTests(unittest.TestCase):
       "pkill -f -- run-lane.sh -U 501",
       'pkill -f "$name" -U 501',
       "opts='-U 501'; pkill -f run-lane.sh $opts",
-      "pgrep $unknown -f run-lane.sh",  # may be the pattern
+      "pkill $SIG -f run-lane.sh -U 501",  # whatever $SIG holds
+      'pgrep "$name" -x',  # nothing else can be the pattern
+      'name=run-lane.sh; pkill "$name" -f other.sh',
       "pkill -f demo-server.py --pane",  # unquoted, `--pane` is on its own
       "sudo -n pkill -f run-lane.sh -u me",
       "echo run-lane.sh | xargs -I{} pkill -f {} -U 501",
@@ -1504,7 +1528,7 @@ class OptionOrderTests(unittest.TestCase):
       "cat > t.sh " + self.SCRIPT,
     ):
       with self.subTest(command=command):
-        self.assertEqual(self.judge(command, "linux"), "")
+        self.assert_allowed(command, "linux")
     self.assertIn("children of pid 1", self.judge("pkill -f x.sh -P 1", "linux"))
     for command in (
       "ssh box 'pkill -f run-lane.sh -U 501'",
@@ -1525,6 +1549,7 @@ class OptionOrderTests(unittest.TestCase):
       'pkill -"$sig" -U 501 -f run-lane.sh',
       "pkill -$s -U 501 -f run-lane.sh",
       "opts='-U 501'; pgrep $opts -f run-lane.sh",
+      "pgrep $unknown -f run-lane.sh",  # it may hold options
       "cat > t.sh <<'EOF'\nopts='-U 501'\npgrep $opts -f run-lane.sh\nEOF",
       "pkill -f run-lane.sh 2>/dev/null",
       "pkill -f run-lane.sh >/dev/null 2>&1; true",
@@ -1549,7 +1574,7 @@ class OptionOrderTests(unittest.TestCase):
       "git commit -m \"$(cat <<'EOF'\npkill -f name -U 501\nEOF\n)\" -- notes.md",
     ):
       with self.subTest(command=command):
-        self.assertEqual(self.judge(command), "")
+        self.assert_allowed(command)
 
   def test_reads_the_order_in_a_shell_script_it_writes(self):
     double_quoted = self.SCRIPT.replace("'", '"')
@@ -1558,6 +1583,7 @@ class OptionOrderTests(unittest.TestCase):
       f"cat >> t.sh {self.SCRIPT}bash t.sh",
       f"tee /tmp/t.bash {self.SCRIPT}",
       f'cat > "$f" {self.SCRIPT}',  # known by its `#!` line
+      "cat > stop <<-'EOF'\n\t#!/bin/sh\n\tpkill -f run-lane.sh -U 501\n\tEOF",
       f"ssh box 'cd /tmp && cat > t.sh {double_quoted}bash t.sh'",
       "cat > t.sh <<'EOF'\nssh box 'pkill -f run-lane.sh -U 501'\nEOF",
     ):
@@ -1569,16 +1595,43 @@ class OptionOrderTests(unittest.TestCase):
     for command in (
       f"cat > notes.md <<'EOF'\n{late}\nEOF",
       f"cat > t.py <<'EOF'\n#!/usr/bin/env python3\n{late}\nEOF",
-      f"cat > t.sh <<'EOF'\n# {late}\necho '{late}'\nEOF",
-      # Only the order: a script's values are known when it runs.
-      'cat > t.sh <<\'EOF\'\nkill "$1"\npkill -f "$NAME"\ntmux kill-server\nEOF',
-      "cat > t.sh <<'EOF'\nfor p in $(pgrep -f pytest); do kill $p; done\nEOF",
-      "cat > t.sh <<'EOF'\necho 'unbalanced\nEOF",
     ):
       with self.subTest(command=command):
-        self.assertEqual(self.judge(command), "")
-    unreadable = "cat > t.sh <<'EOF'\necho 'unbalanced\nEOF\npkill -P 1"
-    self.assertIn("children of pid 1", self.judge(unreadable))
+        self.assert_allowed(command)
+    for body in (
+      f"# {late}\necho '{late}'",
+      # Only the order: a script's values are known when it runs.
+      'kill "$1"\npkill -f "$NAME"\ntmux kill-server\nkillall node',
+      "for p in $(pgrep -f pytest); do kill $p; done",
+      # A variable before the options may hold options too.
+      'pkill $SIG -f "$pat"',
+      'pkill ${SIG:+-$SIG} -f "$pat"',
+      'pgrep $PGREP_OPTS -f "$1"',
+      "pkill $SIG $MORE -f run-lane.sh",
+      'exec pgrep ${1:+-u "$1"} -f run-lane.sh',
+      'pgrep "$@"',
+    ):
+      with self.subTest(body=body):
+        self.assert_allowed(f"cat > t.sh <<'EOF'\n{body}\nEOF")
+        read_whole = f"cat > t.sh <<'EOF'\n{body}\n{late}\nEOF"
+        self.assertIn(self.LATE, self.judge(read_whole))
+
+  def test_a_big_written_script_stays_fast(self):
+    # The hook times out at 10 s, and then blocks nothing.
+    late = "pkill -f run-lane.sh -U 501\n"
+    line = "pgrep -U 501 -f run-lane.sh | while read -r p; do echo $p; done\n"
+    many = f"cat > t.sh <<'EOF'\n{line * 1000}EOF\n"
+    for command in (
+      f"cat > t.sh <<'EOF'\n{'echo hi; ' * 200_000}\nEOF",
+      f"cat > t.sh <<'EOF'\n{line * 20_000}EOF",
+      many * 20,
+      "pgrep ${x:+" + "-f a " * 100_000,
+      "pgrep " + "$x " * 100_000 + "-U 501",
+    ):
+      start = time.monotonic()
+      self.assert_allowed(command)
+      self.assertLess(time.monotonic() - start, 5)
+    self.assertIn(self.LATE, self.judge(f"cat > t.sh <<'EOF'\n{line * 1000}{late}EOF"))
 
   def test_the_message_says_how_to_write_it(self):
     reason = self.judge("pgrep -f run-lane.sh -U 501")
