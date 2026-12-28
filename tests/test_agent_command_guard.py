@@ -1479,6 +1479,23 @@ class ProcessKillTests(KillTestCase):
     self.assertIn("children of pid 1", decide("pkill -P 1"))
     self.assertIn("may print 1", decide("p=$(pgrep x || echo 1); kill ${p:?}"))
 
+  def test_a_number_in_the_agents_directory_names_no_program(self):
+    with tempfile.TemporaryDirectory(prefix="job-20261224-") as tmp:
+      cwd = Path(tmp) / "repo"
+      cwd.mkdir()
+      for command, blocked in (
+        ('pkill -f "$PWD"', True),
+        (f"pkill -f {tmp}/repo/", True),
+        (f"pkill -f {tmp}", True),
+        ('pkill -f "$PWD/worker"', False),
+        ("pkill -f /tmp/job-8765", False),
+        # Over ssh the guard can't see whose directory it is.
+        ("ssh box 'cd /tmp/spike && pkill -f \"caddy --config /tmp/spike\"'", False),
+      ):
+        with self.subTest(command=command):
+          reason = load_guard().judge(command, cwd) or ""
+          self.assertEqual("matches every command line" in reason, blocked, reason)
+
   def test_a_huge_pattern_stays_fast(self):
     self.assertIn("Blocked", decide("pkill -f " + "a" * 200_000))
 
@@ -1506,6 +1523,15 @@ class OptionOrderTests(KillTestCase):
       "pkill $SIG -f run-lane.sh -U 501",  # whatever $SIG holds
       'pgrep "$name" -x',  # nothing else can be the pattern
       'name=run-lane.sh; pkill "$name" -f other.sh',
+      # An unknown variable that starts the name leaves `-server`: no option.
+      'pkill -f "${APP}-server.py" -U 501',
+      'pgrep -f "$APP-server" -l',
+      'pgrep "$(cat name)-server" -l',
+      "ssh box 'pkill -f \"${APP}-server.py\" -U 501'",
+      "cat > t.sh <<'EOF'\npgrep -f \"$1-server\" -l\nEOF",
+      'app="$NAME-server"; pkill -f "$app" -U 501',
+      'app=$(cat name)-server; pgrep -f "$app.py" -l',
+      'pgrep -f "${APP:-}-server" -l',
       "pkill -f demo-server.py --pane",  # unquoted, `--pane` is on its own
       "sudo -n pkill -f run-lane.sh -u me",
       "echo run-lane.sh | xargs -I{} pkill -f {} -U 501",
@@ -1550,6 +1576,10 @@ class OptionOrderTests(KillTestCase):
       "pkill -$s -U 501 -f run-lane.sh",
       "opts='-U 501'; pgrep $opts -f run-lane.sh",
       "pgrep $unknown -f run-lane.sh",  # it may hold options
+      'opts="-U $uid"; pgrep $opts -f "$APP-server"',
+      "opts='-U 501'; pgrep -f $opts run-lane.sh",
+      "opts='-U 501'; pgrep $opts -l",
+      'pgrep ${U:+-U "$U"} -f "$APP-server"',
       "cat > t.sh <<'EOF'\nopts='-U 501'\npgrep $opts -f run-lane.sh\nEOF",
       "pkill -f run-lane.sh 2>/dev/null",
       "pkill -f run-lane.sh >/dev/null 2>&1; true",

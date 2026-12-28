@@ -2166,15 +2166,18 @@ def names_program(pattern: str, cwd: Path | None) -> bool:
 def names_one(token: str, cwd: Path | None) -> bool:  # noqa: PLR0911
   """A script file, a 4+ digit number that is no year, or a path to one program.
 
-  Not a path that is a directory (on this host), a home, a system directory or
-  an app bundle, nor a tool in a shared `bin` (`/opt/homebrew/bin/node`,
+  Not a path that is a directory (on this host; one with such a number, as
+  temporary ones have, passes unless the agent is in it), a home, a system
+  directory or an app bundle, nor a tool in a shared `bin` (`/opt/homebrew/bin/node`,
   `.venv/bin/pytest`); one inside a checkout's own `bin` passes when spelled
   out in full (`$PWD/node_modules/.bin/vite`).
   """
   token = token.strip("'\"").rsplit("=", 1)[-1]
   if len(token) > TOKEN_MAX:
     return False
-  if SCRIPT_NAME_RE.fullmatch(Path(token).name) or ID_RE.search(token):
+  # A number in the agent's own directory says nothing: others may work there.
+  here = cwd is not None and Path(token) in {cwd, *cwd.parents}
+  if SCRIPT_NAME_RE.fullmatch(Path(token).name) or (ID_RE.search(token) and not here):
     return True
   if "/" not in token or token.endswith("/"):
     return False
@@ -2338,9 +2341,15 @@ def late_option(args: list[str], shell: Any) -> str | None:  # noqa: ANN401
       whole.append(word)
   words: list[str] = []
   for word in whole:  # `opts='-U 501'; pkill $opts -f NAME`
-    value = expand(word, shell)[0] if word.startswith("$") else ""
-    words += value.split() if value.startswith("-") else [word]
-  _, _, patterns, _, late = pkill_options(words)
+    value, unknown = expand(word, shell) if word.startswith("$") else ("", "")
+    # In `$APP-server` an unknown `$APP` leaves `-server`, which is no option.
+    words += value.split() if value.startswith("-") and not unknown else [word]
+  flags, _, patterns, _, late = pkill_options(words)
+  if "f" in flags and not patterns:
+    # `-f` needs a pattern, so what looked like options was it: `$APP`, set
+    # from `"$UNKNOWN-server"`.
+    words = whole
+    _, _, patterns, _, late = pkill_options(words)
   while late and patterns[0].startswith("$"):
     if expand(patterns[0], shell)[0].replace(P.GUARDED, "").strip():
       break  # its value is known
