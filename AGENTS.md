@@ -26,7 +26,8 @@ Ubuntu, and Fedora/Asahi: not a unified application or framework.
   around a repo's own `just gh-post` scan, a `gh pr merge --delete-branch` that
   would delete unpushed commits, and kills that reach past what the agent
   started (pid 1, `-P 1`, an unguarded `$pid`, `killall`, a generic `pkill -f`
-  or `pkill node`, `tmux kill-server`). It loads its shell parser from
+  or `pkill node`, `tmux kill-server`, a `pkill` or `pgrep` option after the
+  pattern, which macOS reads as more patterns). It loads its shell parser from
   `agent_delete_guard`.
 - `scripts/agent_alert`: a hook of Claude Code's `UserPromptSubmit`, `Stop` and
   `Notification`: a sound and the terminal's bell when a long turn ends, or a

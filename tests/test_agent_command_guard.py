@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 GUARD = REPOSITORY / "scripts/agent_command_guard"
@@ -1306,6 +1307,7 @@ class ProcessKillTests(unittest.TestCase):
       'pids=$(pgrep -f pytest); for p in $pids; do kill "$p"; done',
       "pkill -f /usr/lib/systemd",
       "pkill x",
+      "x=$(bash <<'EOF'\npkill -P 1\nEOF\n)",  # a here-document in a substitution
     ):
       with self.subTest(command=command):
         reason = decide(command)
@@ -1351,7 +1353,7 @@ class ProcessKillTests(unittest.TestCase):
       "ssh box 'pkill -f \"user-data-dir=$HOME/.cache/xvfb/profile\"'",
       "pkill -u me -f build.sh",
       'pkill -f "${pattern:?}"',
-      'pkill -f "just check" -P "${pid:?}"',
+      'pkill -P "${pid:?}" -f "just check"',
       "pgrep -f pytest",
       "pgrep -P 1",
       "docker kill abc123",
@@ -1424,6 +1426,7 @@ class ProcessKillTests(unittest.TestCase):
       "pkill nodemon-xyz-not",
       "pkill shellcheck",
       "pkill nodemon",
+      "pgrep -d , -f run-lane.sh | xargs kill",
       'sleep 60 & pid=$!; kill "$pid"',
     ):
       with self.subTest(command=command):
@@ -1440,6 +1443,144 @@ class ProcessKillTests(unittest.TestCase):
 
   def test_a_huge_pattern_stays_fast(self):
     self.assertIn("Blocked", decide("pkill -f " + "a" * 200_000))
+
+
+class OptionOrderTests(unittest.TestCase):
+  """`pkill -f NAME -U 501` on macOS: `-U` and `501` are patterns too, and `501`
+  matches `tmux-501`. Linux reads options anywhere, so each test names its OS."""
+
+  guard: Any
+
+  @classmethod
+  def setUpClass(cls) -> None:
+    loader = importlib.machinery.SourceFileLoader("order_guard", str(GUARD))
+    spec = importlib.util.spec_from_loader("order_guard", loader)
+    assert spec is not None
+    cls.guard = importlib.util.module_from_spec(spec)
+    sys.modules["order_guard"] = cls.guard  # its dataclasses look themselves up
+    cls.addClassCleanup(sys.modules.pop, "order_guard")
+    loader.exec_module(cls.guard)
+
+  def judge(self, command: str, platform: str = "darwin") -> str:
+    with mock.patch.object(sys, "platform", platform):
+      return self.guard.judge(command, REPOSITORY) or ""
+
+  LATE = "comes after the pattern"
+  SCRIPT = "<<'EOF'\n#!/bin/bash\nkill $C\npkill -f run-lane.sh -U 501\nEOF\n"
+
+  def test_blocks_an_option_after_the_pattern_on_macos(self):
+    for command in (
+      'pkill -f "demo-server --pane" -U 501',
+      "pkill -f run-lane.sh -U $(id -u) 2>/dev/null; true",
+      "pkill run-lane -x",
+      "pkill -f run-lane.sh -9",
+      "pkill -f run-lane.sh -0",  # there it sends TERM
+      'pkill -f run-lane.sh -P "${pid:?}"',
+      "pkill -f run-lane.sh --signal KILL",
+      "pkill -f run-lane.sh --",
+      "pkill -f -- run-lane.sh -U 501",
+      'pkill -f "$name" -U 501',
+      "pkill -f demo-server.py --pane",  # unquoted, `--pane` is on its own
+      "sudo -n pkill -f run-lane.sh -u me",
+      "echo run-lane.sh | xargs -I{} pkill -f {} -U 501",
+      "bash -c 'pkill -f run-lane.sh -U 501'",
+      "trap 'pkill -f run-lane.sh -U 501' EXIT",
+      "pgrep -f run-lane.sh -U 501 | xargs kill",
+      'pid=$(pgrep -f run-lane.sh -n); kill "${pid:?}"',
+      "pgrep -f run-lane.sh -l",  # its list is wrong, and the next command kills
+      "if pgrep run-lane -x >/dev/null; then echo up; fi",
+    ):
+      with self.subTest(command=command):
+        self.assertIn(self.LATE, self.judge(command))
+
+  def test_linux_reads_options_anywhere_but_ssh_may_reach_a_mac(self):
+    for command in (
+      "pkill -f run-lane.sh -U 501",
+      "pkill -f run-lane.sh -9",
+      "pgrep -x caddy -a",
+      "ssh box uptime; pgrep -x caddy -a",
+      "cat > t.sh " + self.SCRIPT,
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.judge(command, "linux"), "")
+    self.assertIn("children of pid 1", self.judge("pkill -f x.sh -P 1", "linux"))
+    for command in (
+      "ssh box 'pkill -f run-lane.sh -U 501'",
+      "ssh box pkill -f run-lane.sh -U 501",
+      "ssh box \"pkill -f 'demo-server --pane' -U \\$(id -u)\"",
+      "ssh box bash <<'EOF'\npkill -f run-lane.sh -U 501\nEOF",
+      "tailscale ssh box 'pgrep -f run-lane.sh -l'",
+    ):
+      for platform in ("darwin", "linux"):
+        with self.subTest(command=command, platform=platform):
+          self.assertIn(self.LATE, self.judge(command, platform))
+
+  def test_lets_through_options_before_the_pattern(self):
+    for command in (
+      "pkill -U 501 -f run-lane.sh",
+      "pkill -U501 -f run-lane.sh",
+      "pkill -9 -U $(id -u) -f run-lane.sh || true",
+      'pkill -"$sig" -U 501 -f run-lane.sh',
+      "pkill -$s -U 501 -f run-lane.sh",
+      "pkill -f run-lane.sh 2>/dev/null",
+      "pkill -f run-lane.sh >/dev/null 2>&1; true",
+      "pkill -f run-lane.sh &>/dev/null",
+      "pkill -f run-lane.sh & wait -n",
+      "pkill -f run-lane.sh  # not -U 501 here",
+      "pkill -f 'run-lane.sh --pane -U 501'",
+      "pkill -f -- '--port 8765'",
+      "ssh box 'pkill -U 501 -f run-lane.sh' | tail -5",
+      "ssh box pgrep -f run-lane.sh | grep -v x",
+      "sudo -u me pgrep -U 501 -f run-lane.sh",
+      "pgrep -f run-lane.sh | xargs -r kill -9",
+      "pgrep -f run-lane.sh | xargs ps -o pid,command -p",
+      "pgrep -d ' ' -f run-lane.sh | xargs kill",
+      "pgrep --delimiter ' ' -f run-lane.sh | xargs kill",
+      "if ! pgrep -qf run-lane.sh; then ls -l; fi",
+      "(pgrep -f run-lane.sh) && ls -l",
+      "docker exec app pgrep run -l",  # a container is Linux
+      "man pkill -f name -U 501",
+      "grep -rn 'pkill -f name -U 501' docs",
+      "git commit -m 'never pkill -f name -U 501' -- notes.md",
+      "git commit -m \"$(cat <<'EOF'\npkill -f name -U 501\nEOF\n)\" -- notes.md",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.judge(command), "")
+
+  def test_reads_the_order_in_a_shell_script_it_writes(self):
+    double_quoted = self.SCRIPT.replace("'", '"')
+    for command in (
+      f"cat > t.sh {self.SCRIPT}",
+      f"cat >> t.sh {self.SCRIPT}bash t.sh",
+      f"tee /tmp/t.bash {self.SCRIPT}",
+      f'cat > "$f" {self.SCRIPT}',  # known by its `#!` line
+      f"ssh box 'cd /tmp && cat > t.sh {double_quoted}bash t.sh'",
+      "cat > t.sh <<'EOF'\nssh box 'pkill -f run-lane.sh -U 501'\nEOF",
+    ):
+      with self.subTest(command=command):
+        self.assertIn(self.LATE, self.judge(command))
+
+  def test_a_written_file_is_otherwise_left_alone(self):
+    late = "pkill -f run-lane.sh -U 501"
+    for command in (
+      f"cat > notes.md <<'EOF'\n{late}\nEOF",
+      f"cat > t.py <<'EOF'\n#!/usr/bin/env python3\n{late}\nEOF",
+      f"cat > t.sh <<'EOF'\n# {late}\necho '{late}'\nEOF",
+      # Only the order: a script's values are known when it runs.
+      'cat > t.sh <<\'EOF\'\nkill "$1"\npkill -f "$NAME"\ntmux kill-server\nEOF',
+      "cat > t.sh <<'EOF'\nfor p in $(pgrep -f pytest); do kill $p; done\nEOF",
+      "cat > t.sh <<'EOF'\necho 'unbalanced\nEOF",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.judge(command), "")
+    unreadable = "cat > t.sh <<'EOF'\necho 'unbalanced\nEOF\npkill -P 1"
+    self.assertIn("children of pid 1", self.judge(unreadable))
+
+  def test_the_message_says_how_to_write_it(self):
+    reason = self.judge("pgrep -f run-lane.sh -U 501")
+    self.assertIn("`-U` comes after the pattern", reason)
+    self.assertIn("`pgrep -U 501 -f NAME`", reason)
+    self.assertIn("record its pid when you start it", reason)
 
 
 class HookTests(unittest.TestCase):

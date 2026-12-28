@@ -33,6 +33,11 @@ to run instead:
   `pgrep` with those arguments feeding a kill; any `killall`; `tmux
   kill-server` and `kill-session -a` on the default server. Also inside `ssh
   host '...'`, `bash -c`, `eval` and `trap`.
+- `pkill` or `pgrep` with an option after the pattern, which macOS takes as more
+  patterns: also in those places, and in a shell script written with a
+  here-document (`cat > t.sh <<EOF`). A lone `pgrep` counts, since its list is
+  wrong and the next command may kill from it. On Linux, which reads options
+  anywhere, only what `ssh` sends elsewhere is refused.
 
 An anti-accident guard, not a sandbox: it reads the command without running it,
 with agent_delete_guard's parser, and lets through anything it can't read.
@@ -1932,7 +1937,7 @@ JOBS_RE = re.compile(r"\$\(\s*jobs\s+-p\s*\)")
 TOOL_DIRS = {".venv", "venv", "env", "node_modules", ".local", ".cargo"}
 KILL_VALUE_OPTIONS = {"-s", "-n", "--signal", "-q", "--queue", "--timeout"}
 # pkill letters that take a value (`-P 1`, `-P1`), and long names for letters.
-PKILL_VALUE_LETTERS = set("PuUgGstFJMNOr")
+PKILL_VALUE_LETTERS = set("PuUgGstFJMNOrd")
 PKILL_LONG = {
   "--parent": "P",
   "--euid": "u",
@@ -1951,6 +1956,7 @@ PKILL_LONG = {
   "--cgroup": "",
   "--env": "",
   "--pid": "",
+  "--delimiter": "",
   "--full": "f",
   "--exact": "x",
   "--inverse": "v",
@@ -2034,6 +2040,9 @@ class KillScan:
   kills: bool = False  # it really signals something (not `kill -0`)
   kill_vars: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
   loops: dict[str, set[str]] = field(default_factory=lambda: {})  # noqa: PIE807
+  # Whether this may run on macOS: here, or on whatever host `ssh` reaches.
+  macos: bool = field(default_factory=lambda: sys.platform != "linux")
+  order_only: bool = False  # judge only the order of pkill's and pgrep's options
 
 
 def expand(word: str, shell: Any) -> tuple[str, str]:  # noqa: ANN401
@@ -2186,17 +2195,25 @@ def names_one(token: str, cwd: Path | None) -> bool:  # noqa: PLR0911
 
 def pkill_options(  # noqa: C901, PLR0912
   args: list[str],
-) -> tuple[set[str], dict[str, list[str]], list[str], str | None]:
-  """(flag letters, values by letter, patterns, signal) of a pkill command."""
+) -> tuple[set[str], dict[str, list[str]], list[str], str | None, str | None]:
+  """(flag letters, values by letter, patterns, signal, late) of a pkill command.
+
+  Read as Linux does, options anywhere. `late` is the first dash word after a
+  pattern, which macOS takes as one more pattern (a `--` there included).
+  """
   flags: set[str] = set()
   values: dict[str, list[str]] = {}
   patterns: list[str] = []
   signal: str | None = None
+  late: str | None = None
   rest = list(args)
   while rest:
     word, rest = rest[0], rest[1:]
+    if patterns and word.startswith("-"):
+      late = late or word
     if word == "--":
       patterns += rest
+      late = late or next((w for w in patterns[1:] if w.startswith("-")), None)
       break
     if word.startswith("--"):
       key, eq, value = word.partition("=")
@@ -2214,6 +2231,8 @@ def pkill_options(  # noqa: C901, PLR0912
       signal = word[1:]
     elif word.startswith("-") and len(word) > 1:
       for n, letter in enumerate(word[1:], 2):
+        if letter == "$":  # `-$SIG`
+          break
         if letter in PKILL_VALUE_LETTERS:
           value = word[n:]
           if not value and rest:
@@ -2223,7 +2242,7 @@ def pkill_options(  # noqa: C901, PLR0912
         flags.add(letter)
     else:
       patterns.append(word)
-  return flags, values, patterns, signal
+  return flags, values, patterns, signal, late
 
 
 def session_name(pattern: str, flags: set[str]) -> str | None:
@@ -2247,7 +2266,7 @@ def pkill_rule(  # noqa: C901, PLR0911, PLR0912
   shell: Any,  # noqa: ANN401
   verb: str = "pkill",
 ) -> str | None:
-  flags, values, patterns, signal = pkill_options(args)
+  flags, values, patterns, signal, _ = pkill_options(args)
   if verb == "pkill" and no_signal(signal):
     return None
   shown = f"`{verb} {show(args)}`" + (" feeds a kill here" if verb != "pkill" else "")
@@ -2295,6 +2314,42 @@ def pkill_rule(  # noqa: C901, PLR0911, PLR0912
         f"Blocked: {shown}: `{pattern}` matches every `{name}` process: the"
         " user's sessions, the agent harnesses or other agents' runs." + KILL_WAY
       )
+  return None
+
+
+def option_order_rule(verb: str, args: list[str]) -> str | None:
+  late = pkill_options(args)[4]
+  if late is None:
+    return None
+  return (
+    f"Blocked: `{verb} {show(args)}`: `{show([late])}` comes after the pattern."
+    " macOS stops reading options at the first pattern and takes every later"
+    " word as one more: in `pkill -f NAME -U 501`, `501` matches `tmux-501`, the"
+    f" user's tmux. Put the options first (`{verb} -U 501 -f NAME`), which works"
+    " on Linux too; quote a pattern with spaces, and put `--` before one that"
+    " starts with a dash. To kill, better:" + KILL_WAY
+  )
+
+
+def written_script_rule(words: list[str], ctx: Any, scan: KillScan) -> str | None:  # noqa: ANN401
+  """A misordered pkill in a shell script this `cat` or `tee` writes from a
+  here-document: by its `.sh` name or its `#!` line, run now or later.
+
+  Only the order is judged: the other kill rules need values the script gets
+  when it runs, and would refuse many that are fine.
+  """
+  named = any(re.search(r"\.(?:ba|z)?sh$", word) for word in words)
+  for token in filter(None, map(P.HEREDOC_TOKEN_RE.fullmatch, words)):
+    body: str = ctx.bodies[int(token.group(1))]
+    if not named and not re.match(r"#!.*sh\b", body):
+      continue
+    script = KillScan(macos=scan.macos, order_only=True)
+    try:
+      reason = judge_kills(unescape(body), None, {}, script)
+    except P.UnparsableError:  # the rest of the command still counts
+      continue
+    if reason:
+      return reason
   return None
 
 
@@ -2355,6 +2410,13 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     return None
   name = Path(inner[0]).name
   args = streams(inner).args[1:]
+  if name in {"cat", "tee"}:
+    return written_script_rule(inner, ctx, scan)
+  ordered = name in {"pkill", "pgrep"} and scan.macos
+  if ordered and (reason := option_order_rule(name, args)):
+    return reason
+  if scan.order_only and name in {"kill", "pkill", "killall", "killall5", "tmux"}:
+    return None
   if name == "kill":
     call = kill_call(args)
     signals = call is not None and not no_signal(call[0])
@@ -2385,12 +2447,14 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     rest = skip_options(args, {"-p", "-f", "-d", "-P"})
     return kill_words(rest, shell, ctx, sep, scan) if rest else None
   if name == "ssh":
+    here, scan.macos = scan.macos, True
     for script in ssh_scripts(args, ctx):
       env = remote_env(shell)
       if reason := judge_kills(
         unescape(script), None, env, scan, risky=risky_of(shell)
       ):
         return reason
+    scan.macos = here
     return None
   if name in KILL_SHELLS:
     script = P.shell_script(inner, ctx)
@@ -2572,6 +2636,7 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
   feed: bool | frozenset[str] = False,
   risky: set[str] | None = None,
   deferred: bool = False,
+  bodies: list[str] | None = None,
 ) -> str | None:
   """The first kill that can reach past what the agent started.
 
@@ -2581,11 +2646,12 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
   `bash -c`, `eval`, `trap` and the command `ssh host` runs. A `pgrep` that
   feeds a kill (`pgrep -P 1 | xargs kill`, `for p in $(pgrep ...)`) is judged
   as the pkill it amounts to. `feed` says what this script's output feeds
-  (it's a `$(...)`); `deferred` code (a trap) runs after the rest is set.
+  (it's a `$(...)`), and `bodies` holds the here-documents its text refers to;
+  `deferred` code (a trap) runs after the rest is set.
   """
   top = scan is None
   scan = scan or KillScan()
-  ctx = P.Scan()
+  ctx = P.Scan(bodies=list(bodies or ()))
   commands = P.split_commands(JOBS_RE.sub("$!", command), ctx)
   feeds: dict[int, bool | frozenset[str]] = {}
   indices = top_level_indices(ctx.subs)
@@ -2595,7 +2661,9 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
     feeds |= dict.fromkeys(mine, sub_feeds(raw))
   for index, sub in enumerate(ctx.subs):  # `x=$(kill ...)` still kills
     kind = feeds.get(index, False)
-    if reason := judge_kills(sub, cwd, env, scan, feed=kind, risky=risky):
+    if reason := judge_kills(
+      sub, cwd, env, scan, feed=kind, risky=risky, bodies=ctx.bodies
+    ):
       return reason
   queue = top_level_subs(ctx.subs)
   shell = P.Shell(cwd) if env is None else P.Shell(cwd, dict(env))
