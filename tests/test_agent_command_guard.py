@@ -1479,6 +1479,19 @@ class ProcessKillTests(KillTestCase):
     self.assertIn("children of pid 1", decide("pkill -P 1"))
     self.assertIn("may print 1", decide("p=$(pgrep x || echo 1); kill ${p:?}"))
 
+  def test_the_agents_directory_names_no_program_whatever_its_name(self):
+    cwd = Path("/tmp/job-20261224/repo")  # noqa: S108
+    for command, blocked in (
+      ('pkill -f "$PWD"', True),
+      ("pkill -f /tmp/job-20261224/repo/", True),
+      ("pkill -f /tmp/job-20261224", True),
+      ('pkill -f "$PWD/worker"', False),
+      ("pkill -f /tmp/job-8765", False),
+    ):
+      with self.subTest(command=command):
+        reason = load_guard().judge(command, cwd) or ""
+        self.assertEqual("matches every command line" in reason, blocked, reason)
+
   def test_a_huge_pattern_stays_fast(self):
     self.assertIn("Blocked", decide("pkill -f " + "a" * 200_000))
 

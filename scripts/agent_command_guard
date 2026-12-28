@@ -2163,17 +2163,20 @@ def names_program(pattern: str, cwd: Path | None) -> bool:
   return True
 
 
-def names_one(token: str, cwd: Path | None) -> bool:  # noqa: PLR0911
+def names_one(token: str, cwd: Path | None) -> bool:  # noqa: C901, PLR0911
   """A script file, a 4+ digit number that is no year, or a path to one program.
 
-  Not a path that is a directory (on this host), a home, a system directory or
-  an app bundle, nor a tool in a shared `bin` (`/opt/homebrew/bin/node`,
+  Not a path that is a directory (on this host; one with such a number, as
+  temporary ones have, passes unless the agent is in it), a home, a system
+  directory or an app bundle, nor a tool in a shared `bin` (`/opt/homebrew/bin/node`,
   `.venv/bin/pytest`); one inside a checkout's own `bin` passes when spelled
   out in full (`$PWD/node_modules/.bin/vite`).
   """
   token = token.strip("'\"").rsplit("=", 1)[-1]
   if len(token) > TOKEN_MAX:
     return False
+  if cwd is not None and Path(token) in {cwd, *cwd.parents}:
+    return False  # where the agent works, others may too, whatever its name
   if SCRIPT_NAME_RE.fullmatch(Path(token).name) or ID_RE.search(token):
     return True
   if "/" not in token or token.endswith("/"):
