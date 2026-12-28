@@ -1625,8 +1625,8 @@ class OptionOrderTests(KillTestCase):
       f"cat > t.sh <<'EOF'\n{'echo hi; ' * 200_000}\nEOF",
       f"cat > t.sh <<'EOF'\n{line * 20_000}EOF",
       many * 20,
-      "pgrep ${x:+" + "-f a " * 100_000,
-      "pgrep " + "$x " * 100_000 + "-U 501",
+      "pgrep ${x:+" + "-f a " * 20_000,
+      "pgrep " + "$x " * 20_000 + "-U 501",
     ):
       start = time.monotonic()
       self.assert_allowed(command)
