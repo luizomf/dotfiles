@@ -159,8 +159,10 @@ if run_step 'history merge (offline peers are optional)' "$script_dir/zsh_histor
   history_ready=1
 fi
 # Publish the default server, not an incidental custom/agent socket inherited
-# from the terminal running this command. Never export an old save after failure.
-tmux_saved=0
+# from the terminal running this command. Never export an old save after failure,
+# nor a stopped server's: its last list would replace one that a peer still uses.
+tmux_saved=0 tmux_running=0
+env -u TMUX -u TMUX_PANE tmux list-sessions >/dev/null 2>&1 && tmux_running=1
 if run_step 'tmux save' env -u TMUX -u TMUX_PANE "$script_dir/tmux-lazy" save --quiet --if-running; then
   tmux_saved=1
 fi
@@ -231,7 +233,7 @@ data_directories=(
 
 # Export only validated portable state, never sockets, locks, focus or runtime files.
 tmux_ready=0
-if (( tmux_saved && ${#trash_command} )); then
+if (( tmux_running && tmux_saved && ${#trash_command} )); then
   if tmux_stage="$(mktemp -d "${TMPDIR:-/tmp}/synchosts-tmux-lazy.XXXXXX")"; then
     tmux_stage="${tmux_stage:A}"
     if run_step 'tmux export' env -u TMUX -u TMUX_PANE "$script_dir/tmux-lazy" export "$tmux_stage/snapshot"; then
@@ -241,7 +243,7 @@ if (( tmux_saved && ${#trash_command} )); then
     report_failure 'tmux staging directory' "$?"
   fi
 fi
-(( tmux_ready )) || blocked+=('tmux publication: save or staging unavailable')
+(( tmux_ready || ! tmux_running )) || blocked+=('tmux publication: save or staging unavailable')
 
 # Usage: sync_home <home-relative directory> <push:host|pull:host> [rsync options...]
 sync_home() {

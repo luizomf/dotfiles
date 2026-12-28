@@ -11,7 +11,7 @@
 #          builds it once; scripts/lib/cred-keychain.c). Its items trust only
 #          that build: `security find-generic-password -w` raises a password
 #          dialog instead of printing (answer Deny). Over SSH the Keychain is
-#          locked: run cred from the GUI session (LaunchAgents, tmux, bq).
+#          locked: run cred from the login session (a LaunchAgent, a bq job, a terminal on its screen).
 #   Linux  one file per secret, $CRED_DIR/NAME.cred (default
 #          ${XDG_CONFIG_HOME:-~/.config}/cred), encrypted by systemd-creds
 #          (systemd 256+) with the host key for this user, under the

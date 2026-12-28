@@ -109,7 +109,8 @@ class SyncHostsTests(unittest.TestCase):
       "if name==os.environ.get('FAIL_COMMAND'): sys.exit(17)\n"
       "if name=='hostname': "
       "print(os.environ.get('FAKE_HOST','m132')); sys.exit(0)\n"
-      "if name in ['sleep','pullall','prline','stop_omnivoicetts']: sys.exit(0)\n"
+      "if name in ['sleep','pullall','prline','stop_omnivoicetts','tmux']: "
+      "sys.exit(0)\n"
       "if name=='gio':\n"
       " assert args[:2]==['trash','--']; args=args[2:]; name='trash'\n"
       "if name in ['trash','rm']:\n"
@@ -160,6 +161,7 @@ class SyncHostsTests(unittest.TestCase):
       "gio",
       "rm",
       "stop_omnivoicetts",
+      "tmux",
     ]:
       (self.bin / name).symlink_to(fake)
     for name in ["python3", "python3.14"]:
@@ -990,6 +992,14 @@ class SyncHostsTests(unittest.TestCase):
         self.root / "homes/fedoraair/Desktop/tutoriais_e_cursos/project/m132.txt"
       ).exists()
     )
+
+  def test_a_stopped_tmux_server_does_not_replace_a_peers_list(self):
+    peer_state = self.root / "homes/fedoraair/.local/share/tmux/lazy/state.json"
+    peer_state.write_text("the peer's own list\n")
+    result = self.run_sync(extra_env={"FAIL_COMMAND": "tmux"})
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    self.assertNotIn("tmux publication", result.stdout)
+    self.assertEqual(peer_state.read_text(), "the peer's own list\n")
 
   def test_failed_tmux_push_does_not_block_other_peers(self):
     peer = self.root / "homes/fedoraair/.local/share/tmux/lazy/state.json"

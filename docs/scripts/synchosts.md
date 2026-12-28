@@ -45,7 +45,7 @@ not write its old state back, and keep backups for recovery.
 | `~/sannux-data/`                | Whole directory except `workspaces/`, `worktrees/`, `WIP/`, `services/`, `backups/pi-hole/` and `backups/pihole/`             |
 | `~/.ollama/service/`            | Whole directory                                                                                                               |
 | `~/.config/omxterm/`            | Whole directory                                                                                                               |
-| `~/.local/share/tmux/lazy/`     | Only the caller's exported `state.json`                                                                                       |
+| `~/.local/share/tmux/lazy/`     | Only the caller's exported `state.json`, while its tmux server runs                                                           |
 | `~/.zsh_history`                | Merged from the main fleet minus `scripts/zsh_history_forget` matches, then sent to every destination                         |
 
 Shared exclusions apply everywhere. The Sannux tree includes its nested agent
