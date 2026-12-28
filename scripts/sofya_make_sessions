@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Make a Sofya session for HOME, for the dotfiles and for each project folder,
+# with two windows: code and term. They start asleep, so this takes a second
+# and opens no shell. A session that is already there is left as it is, so it
+# can run at any time: after losing the list, on a new machine, for new projects.
+#
+# Usage: sofya_make_sessions [-n] [PROJECTS_DIR]
+#        -n  only say which ones are missing
+
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+only_say=false
+while getopts nh option; do
+  case $option in
+    n) only_say=true ;;
+    h) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+if [[ -n ${OM_PATHS_FILE:-} || -z ${PROJECTS_DIR:-} ]]; then
+  # shellcheck disable=SC1090,SC1091
+  source "${OM_PATHS_FILE:-$script_dir/../config/paths.sh}"
+fi
+projects_dir=${1:-$PROJECTS_DIR}
+if [[ ! -d $projects_dir ]]; then
+  printf 'Not a directory: %s\n' "$projects_dir" >&2
+  exit 1
+fi
+
+there=$(sofya list-sessions -F '#{session_name}')
+made=0
+
+make_session() {
+  local name=$1 folder=$2
+  if grep -qxF -- "$name" <<<"$there"; then return; fi
+  made=$((made + 1))
+  printf '%s\n' "$name"
+  if $only_say; then return; fi
+  sofya new-session -d -s "$name" -n code -c "$folder"
+  sofya new-window -d -t "$name:" -n term -c "$folder"
+}
+
+make_session HOME "$HOME"
+make_session dotfiles "$HOME/dotfiles"
+for folder in "$projects_dir"/*/; do
+  [[ -d $folder ]] || continue
+  folder=${folder%/}
+  name=${folder##*/}
+  make_session "${name//./_}" "$folder"
+done
+
+if $only_say; then echo "$made missing"; else echo "$made made"; fi

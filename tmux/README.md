@@ -358,7 +358,8 @@ tmux-lazy export /path/to/new-staging-directory
 - `tmux_make_sessions [PROJECTS_DIR]` is an optional initial generator. It
   refuses an existing target server, creates initial shells eagerly, and saves
   through the same lazy command. Shared `OM_PATHS_FILE` and project-path rules
-  are preserved.
+  are preserved. For Sofya, `sofya_make_sessions` does it asleep, and only
+  what's missing.
 - `tmux_respawn_all --yes` is explicitly destructive: save first, reset loaded
   panes to login shells in their current working directories, then save again.
   Pending panes stay pending.
