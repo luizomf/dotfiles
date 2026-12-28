@@ -219,16 +219,20 @@ remote_command() {
 # ours, after the hold.
 # shellcheck disable=SC2016 # all of it expands on the Mac
 in_login_session='limit=$1; shift
-gone() { echo "the queue, not the login: $1" >&2; exit "$2"; }
+gone() { echo "$1" >&2; exit 1; }
 show() { omq show "$id" --json | jq -r "$1"; }
-id=$(bq --json --label try-keepwarm --timeout "${limit}s" -- "$@" | jq -er .jobId) || gone "bq did not take the ping" 1
+id=$(bq --json --label try-keepwarm --timeout "${limit}s" -- "$@" | jq -er .jobId) || gone "the queue, not the login: bq did not take the ping"
 while state=$(show .state); [[ $state == queued || $state == running ]]; do
-  (( SECONDS < limit )) || { omq cancel "$id" >/dev/null; gone "the job was still $state after $limit s" 124; }
+  if (( SECONDS >= limit )); then
+    omq cancel "$id" >/dev/null
+    [[ $state == running ]] || gone "the queue, not the login: the ping was still waiting its turn after $limit s"
+    gone "Claude did not answer in $limit s (a question on the screen of this Mac?)"
+  fi
   sleep 1
 done
 omq logs "$id"
 rc=$(show ".outcome.exitCode // empty")
-[[ -n $rc ]] || gone "the job ended as ${state:-nobody knows}: $(show .outcome.diagnostic)" 1
+[[ -n $rc ]] || gone "the job ended as ${state:-nobody knows}: $(show .outcome.diagnostic)"
 exit "$rc"'
 remote_command_gui() {
   local host="$1" inner

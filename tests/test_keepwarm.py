@@ -213,12 +213,20 @@ class KeepwarmTests(unittest.TestCase):
     submitted = 'echo \'{"jobId": "7"}\''
     job = '{"state": "%s", "outcome": {"exitCode": %s, "diagnostic": "%s"}}'
     done, never = job % ("failed", 1, ""), job % ("queued", "null", "")
+    hung = job % ("running", "null", "")
     killed = job % ("failed", "null", "Execution timed out.")
     for name, bq, shown, status, text in (
       ("good", submitted, job % ("succeeded", 0, ""), 0, "ping ok: Oi"),
       ("logged out", submitted, done, 1, "FAILED (rc=1): Not logged in"),
       ("killed", submitted, killed, 1, "the job ended as failed: Execution timed out."),
-      ("never ran", submitted, never, 1, "the queue, not the login: the job was still"),
+      (
+        "never ran",
+        submitted,
+        never,
+        1,
+        "the queue, not the login: the ping was still",
+      ),
+      ("hung", submitted, hung, 1, "(rc=1): Claude did not answer in 3 s"),
       ("no queue", "exit 1", never, 1, "the queue, not the login: bq did not take"),
     ):
       with self.subTest(name), tempfile.TemporaryDirectory() as temporary:
@@ -258,7 +266,8 @@ class KeepwarmTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, status, log.read_text())
         self.assertIn(text, line)
-        self.assertEqual((home / "cancelled").exists(), name == "never ran")
+        cancelled = (home / "cancelled").exists()
+        self.assertEqual(cancelled, name in ("never ran", "hung"))
 
   def test_inbox_alert_waits_for_the_hold_down(self):
     posts: list[str] = []
