@@ -24,23 +24,34 @@ vim.opt.smartindent = true
 vim.opt.mouse = ""
 vim.opt.clipboard = "unnamedplus"
 
--- Clipboard
+-- Clipboard: OSC 52 reaches the machine where you sit, however far this one is.
+local osc52 = require("vim.ui.clipboard.osc52")
+
+-- The terminal gives its clipboard to nobody who asks, so a paste is what was yanked here.
+local function yanked()
+  return vim.split(vim.fn.getreg('"'), "\n")
+end
+
 if os.getenv("SSH_TTY") or os.getenv("SSH_CONNECTION") then
-  local osc52 = require("vim.ui.clipboard.osc52")
   vim.g.clipboard = {
     name = "OSC 52",
-    copy = {
-      ["+"] = osc52.copy("+"),
-      ["*"] = osc52.copy("*"),
-    },
-    paste = {
-      ["+"] = function()
-        return vim.split(vim.fn.getreg('"'), "\n")
-      end,
-      ["*"] = function()
-        return vim.split(vim.fn.getreg('"'), "\n")
-      end,
-    },
+    copy = { ["+"] = osc52.copy("+"), ["*"] = osc52.copy("*") },
+    paste = { ["+"] = yanked, ["*"] = yanked },
+  }
+elseif os.getenv("SOFYA_PANE") and vim.fn.executable("pbcopy") == 1 then
+  -- A tab of Sofya may be on another Mac with no sign of an ssh. A yank goes to both
+  -- clipboards, and a paste reads this Mac's, which is the only one when it's the same.
+  local function copy(register)
+    local send = osc52.copy(register)
+    return function(lines, kind)
+      vim.fn.system("pbcopy", lines)
+      send(lines, kind)
+    end
+  end
+  vim.g.clipboard = {
+    name = "Sofya",
+    copy = { ["+"] = copy("+"), ["*"] = copy("*") },
+    paste = { ["+"] = "pbpaste", ["*"] = "pbpaste" },
   }
 end
 
