@@ -7,8 +7,8 @@ case "${1:-}" in
   -h | --help)
     printf '%s\n' \
       'Usage: restart_terminal' \
-      'Reset this terminal. In a local tmux it also kills everything in this window' \
-      'and starts it again.'
+      'Reset this terminal. In a local tmux, or in a window of Sofya, it also kills' \
+      'everything in this window and starts it again.'
     exit 0
     ;;
   *)
@@ -46,6 +46,8 @@ restart_terminal() {
     -n "$tmux_bin"
   ]]; then
     "$tmux_bin" respawn-window -k || true
+  elif [[ "$has_tty" == true && -z "${TMUX:-}" && -n "${SOFYA_PANE:-}" ]]; then
+    sofya respawn-window -k || true
   fi
 
   exit 0

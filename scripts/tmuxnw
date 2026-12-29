@@ -25,6 +25,14 @@ if (($# > 0)); then
   shift
 fi
 
-_session_name="$(tmux display-message -p "#{session_name}")"
 _window_dir="${_window_dir:-$(pwd)}"
+
+# In a window of Sofya it's one of Sofya's, unless a tmux runs in it.
+if [[ -n "${SOFYA_PANE:-}" && -z "${TMUX:-}" ]]; then
+  _error_msg="sofya could not open the window"
+  sofya new-window -c "$_window_dir" -n "$_window_name" "$@"
+  exit
+fi
+
+_session_name="$(tmux display-message -p "#{session_name}")"
 tmux neww -t "$_session_name" -c "$_window_dir" -n "$_window_name" -a "$@"

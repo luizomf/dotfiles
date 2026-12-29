@@ -26,6 +26,16 @@ tmuxns() {
   session_dir="${PROJECTS_DIR}/${session_name}"
   mkdir -p "${session_dir}"
 
+  # In a window of Sofya its own sessions, unless a tmux runs in it. Its windows sleep until somebody goes there.
+  if [[ -n "${SOFYA_PANE:-}" && -z "${TMUX:-}" ]]; then
+    sofya has-session -t "${session_name}" 2>/dev/null ||
+      sofya new-session -d -s "${session_name}" -c "${session_dir}" -n "code"
+    for arg in "$@"; do
+      sofya new-window -d -t "${session_name}:" -n "${arg}" -c "${session_dir}"
+    done
+    return
+  fi
+
   tmux has-session -t "${session_name}" 2>/dev/null || tmux new-session -d -s "${session_name}" -c "${session_dir}" -n "code"
 
   for arg in "$@"; do
