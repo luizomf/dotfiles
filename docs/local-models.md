@@ -61,9 +61,9 @@ an accepted limitation.
 
 `test_models` first runs `sannux_ephemeral --refresh-pi-resources`, then makes
 real model requests on the host and in the Sannux homes (local Ollama models and
-Claude Code `opus`, `sonnet`, `haiku`) and exits nonzero on any failure. A host
-with no image of a Sannux template skips that template's checks. Run it with
-consumers idle. It does not log in.
+Claude Code `opus`, `sonnet`, `haiku`) and exits nonzero on any failure. A Linux
+host with no image of a Sannux template skips that template's checks; on a Mac a
+missing image is a failure. Run it with consumers idle. It does not log in.
 
 ### keepwarm
 
