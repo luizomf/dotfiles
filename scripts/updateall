@@ -7,7 +7,8 @@
 # Steps: old history backups removed, tmux config reloaded, Neovim logs
 # cleaned, zsh history merged with the other hosts, then Homebrew, Oh My Zsh,
 # uv (itself, its tools, its Pythons), global npm packages, dnf on Fedora, and
-# a check for known vulnerabilities. A tool this machine lacks is skipped.
+# checks for known vulnerabilities and for commands that a terminal finds and a
+# script doesn't. A tool this machine lacks is skipped.
 #
 # A step that fails doesn't stop the others. The end says "done" when all of
 # them worked, or names each failed one to run again alone (exit status 1).
@@ -48,6 +49,26 @@ update_oh_my_zsh() {
     >| "${ZSH_CACHE_DIR:-$ZSH/cache}/.zsh-update"
 }
 
+# Images and YAML for a throwaway `python3 -c`; no virtualenv sees them. Uv's own
+# Python takes no installs, so there it's the user site, which also outlives a
+# new patch release. Any other Python shares that directory with the distro's,
+# whose packages it would shadow, so it gets them itself; and the distro's own
+# belongs to its package manager. Wheels only: nothing runs while installing.
+python_modules() {
+  local target=() places
+  places=("${(@f)$(python3 -I -c 'import os, site, sysconfig as s
+print(os.path.join(s.get_path("stdlib"), "EXTERNALLY-MANAGED"))
+print(s.get_path("purelib"))
+print(site.getusersitepackages())')}")
+  if [[ -e "${places[1]}" ]]; then
+    target=(--target "${places[3]}")
+  elif [[ ! -w "${places[2]}" ]]; then
+    print -r -- "skipped: python3 here is the system's; use its packages"
+    return 0
+  fi
+  uv pip install --quiet --upgrade --only-binary :all: --python python3 $target "$@"
+}
+
 trap 'print -u2 -r -- "updateall: stopped at: $current. Later steps did not run; run updateall again."; exit 130' INT TERM
 
 # At the top level, not in a function: .zshrc declares its variables there.
@@ -83,6 +104,7 @@ if have uv; then
   # From /, so uv reads no uv.toml or .python-version from the caller's directory.
   cd /
   step uv python upgrade
+  step python_modules pillow pyyaml
 fi
 if have npm; then
   # Not `npm -g upgrade`: under the release cooldown it downgrades fresh versions.
@@ -93,6 +115,9 @@ if have dnf; then step sudo dnf upgrade -y --refresh; fi
 # Known vulnerabilities with a fix: the cue to override the release cooldown
 # for that one package. Last, so its lines stay in sight; quiet when clean.
 "$scripts/vuln_check"
+
+# A tool that moved may now be on a terminal's PATH alone.
+step "$scripts/shell_parity"
 
 print -r -- ""
 if (( ${#failed} )); then

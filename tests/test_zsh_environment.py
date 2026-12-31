@@ -14,6 +14,13 @@ ZSH = shutil.which("zsh")
 
 @unittest.skipUnless(ZSH, "zsh is required")
 class ZshEnvironmentTests(unittest.TestCase):
+  def setUp(self) -> None:
+    # The files find each other at ~/dotfiles, whatever this checkout is called.
+    temporary = tempfile.TemporaryDirectory()
+    self.addCleanup(temporary.cleanup)
+    self.home = temporary.name
+    (Path(self.home) / "dotfiles").symlink_to(REPO, target_is_directory=True)
+
   def test_startup_modes_preserve_shared_paths_and_defaults(self):
     with tempfile.TemporaryDirectory() as temporary:
       home = Path(temporary)
@@ -128,7 +135,7 @@ class ZshEnvironmentTests(unittest.TestCase):
             ),
           ],
           env={
-            "HOME": str(REPO.parent),
+            "HOME": self.home,
             "PATH": "/usr/bin:/bin",
             "AVAILABLE": available,
             **overrides,
@@ -140,7 +147,7 @@ class ZshEnvironmentTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), expected)
 
   def test_locale_preference_among_usable_candidates(self):
-    environment = {"HOME": str(REPO.parent), "PATH": "/usr/bin:/bin"}
+    environment = {"HOME": self.home, "PATH": "/usr/bin:/bin"}
     usable = subprocess.run(  # noqa: S603
       [
         str(ZSH),
@@ -186,7 +193,7 @@ class ZshEnvironmentTests(unittest.TestCase):
           's="\u276f"; print -r -- "${#s}:${LC_ALL-unset}"'
         ),
       ],
-      env={"HOME": str(REPO.parent), "PATH": "/usr/bin:/bin"},
+      env={"HOME": self.home, "PATH": "/usr/bin:/bin"},
       capture_output=True,
       text=True,
       check=True,
@@ -308,8 +315,7 @@ class ZshEnvironmentTests(unittest.TestCase):
                 "typeset -A ZSH_HIGHLIGHT_STYLES; OSTYPE=test; "
                 "uname() { print Test; }; pyenv() { return 0; }; "
                 'source "$HOME/dotfiles/zsh/config/exports"; '
-                '[[ $EDITOR == nvim && $PNPM_HOME == "$HOME/Library/pnpm" '
-                '&& $path[1] == "$HOME/dotfiles/scripts" ]]'
+                '[[ $EDITOR == nvim && $path[1] == "$HOME/dotfiles/scripts" ]]'
               ),
             ],
             env={"HOME": str(home), "PATH": "/usr/bin:/bin", "TERM": "xterm"},
@@ -327,41 +333,64 @@ class ZshEnvironmentTests(unittest.TestCase):
           os.close(slave)
           os.close(master)
 
-  def test_initial_fallback_demotion_preserves_inherited_custom_paths(self):
-    for phase in ("--initial", "--refresh"):
-      for platform in ("darwin-test", "linux-test"):
-        with self.subTest(phase=phase, platform=platform):
-          result = subprocess.run(  # noqa: S603
-            [
-              str(ZSH),
-              "-dfc",
-              (
-                f'OSTYPE={platform}; source "{REPO}/zsh/config/path" {phase}; '
-                "print -l -- $path"
-              ),
-            ],
-            env={
-              "HOME": "/nonexistent",
-              "PATH": (
-                "/opt/homebrew/bin:/example/venv/bin:/usr/local/bin:/usr/bin:/bin"
-              ),
-            },
-            capture_output=True,
-            text=True,
-            check=True,
-          )
-          paths = result.stdout.splitlines()
-          if phase == "--initial":
-            self.assertLess(paths.index("/usr/bin"), paths.index("/usr/local/bin"))
-            if platform == "darwin-test":
-              self.assertLess(
-                paths.index("/example/venv/bin"), paths.index("/opt/homebrew/bin")
-              )
-          else:
-            self.assertLess(paths.index("/usr/local/bin"), paths.index("/usr/bin"))
-            self.assertLess(
-              paths.index("/opt/homebrew/bin"), paths.index("/example/venv/bin")
-            )
+  def paths(self, platform: str, inherited: str, home: str = "/nonexistent"):
+    result = subprocess.run(  # noqa: S603
+      [
+        str(ZSH),
+        "-dfc",
+        f'OSTYPE={platform}; source "{REPO}/config/shell/path.sh"; print -l -- $path',
+      ],
+      env={"HOME": home, "PATH": inherited},
+      capture_output=True,
+      text=True,
+      check=True,
+    )
+    return result.stdout.splitlines()
+
+  def assert_order(self, paths: list[str], *directories: str) -> None:
+    self.assertEqual([p for p in paths if p in directories], list(directories))
+
+  def test_a_callers_directory_precedes_toolchains_and_they_the_system(self):
+    bare, venv = "/usr/bin:/bin", "/example/venv/bin"
+    for platform, brew in (
+      ("darwin-test", "/opt/homebrew/bin"),
+      ("linux-test", "/home/linuxbrew/.linuxbrew/bin"),
+    ):
+      for inherited in (f"{venv}:{bare}", f"{brew}:{venv}:/usr/local/bin:{bare}"):
+        with self.subTest(platform=platform, inherited=inherited):
+          paths = self.paths(platform, inherited)
+          ours, shims = "/nonexistent/.local/bin", "/nonexistent/.pyenv/shims"
+          self.assert_order(paths, ours, venv, shims, brew, "/usr/bin")
+          local = paths.index("/usr/local/bin")
+          self.assertEqual(local < paths.index("/usr/bin"), platform == "darwin-test")
+
+  def test_every_shell_reads_the_shared_files_alike(self):
+    """Plain sh: bash and dash can source what zsh does."""
+    script = '. "$F/env.sh"; . "$F/path.sh"; . "$F/path.sh"; echo "$PATH"; '
+    script += 'echo "$PNPM_HOME $LEAK_REQUIRE"; set | grep -c "^_om_"'
+    outputs: dict[str, str] = {}
+    with tempfile.TemporaryDirectory() as temporary:
+      (Path(temporary) / "dotfiles").symlink_to(REPO, target_is_directory=True)
+      for shell in ("bash", "dash", "zsh"):
+        found = shutil.which(shell)
+        if found is None:
+          continue
+        flags = ["-dfc", f"emulate -R sh -c '{script}'"]
+        result = subprocess.run(  # noqa: S603
+          [found, *(flags if shell == "zsh" else ["-c", script])],
+          env={
+            "HOME": temporary,
+            "PATH": "/example/bin:/usr/bin:/bin",
+            "F": str(REPO / "config/shell"),
+          },
+          capture_output=True,
+          text=True,
+          check=False,
+        )
+        self.assertEqual(result.stderr, "", shell)
+        outputs[shell] = result.stdout
+    self.assertEqual(len(set(outputs.values())), 1, outputs)
+    self.assertTrue(outputs["zsh"].endswith("\n0\n"), outputs["zsh"])
 
   def test_nvm_default_link_follows_alias_and_leads_path_without_nvm(self):
     with tempfile.TemporaryDirectory() as temporary:
@@ -407,94 +436,73 @@ class ZshEnvironmentTests(unittest.TestCase):
             )
             self.assertLess(paths.index(str(link / "bin")), paths.index("/usr/bin"))
 
-  def test_lfs_exports_keep_native_tools_ahead_of_brew_dependencies(self):
+  def test_lfs_keeps_native_tools_ahead_of_brew_dependencies(self):
+    brew = "/home/linuxbrew/.linuxbrew/bin"
+    policy = (REPO / "config/shell/path.sh").read_text()
+    for os_id in ("lfs", "lebasix", '"lebasix"', "'lebasix'", "marker", "fedora"):
+      with self.subTest(os_id=os_id), tempfile.TemporaryDirectory() as temporary:
+        home = Path(temporary)
+        release, marker = home / "os-release", home / "lfs-release"
+        release.write_text(f"NAME=x\nID={os_id}\nID_LIKE=lfs\n")
+        if os_id == "marker":
+          marker.touch()
+        script = policy.replace("/etc/lfs-release", str(marker))
+        script = script.replace("/etc/os-release", str(release))
+        result = subprocess.run(  # noqa: S603
+          [str(ZSH), "-dfc", "OSTYPE=linux-test\n" + script + "\nprint -l -- $path"],
+          env={"HOME": str(home), "PATH": f"{brew}:/usr/bin:/bin"},
+          capture_output=True,
+          text=True,
+          check=True,
+        )
+        paths = result.stdout.splitlines()
+        order = (brew, "/usr/bin") if os_id == "fedora" else ("/usr/bin", brew)
+        self.assert_order(paths, *order)
+        self.assertEqual(paths[0], str(home / "dotfiles/scripts"))
+
+  def test_mac_reaches_kegs_that_homebrew_links_nowhere(self):
+    paths = self.paths("darwin-test", "/usr/bin:/bin")
+    self.assert_order(
+      paths, "/nonexistent/.cargo/bin", "/usr/bin", "/opt/homebrew/opt/rustup/bin"
+    )
+    self.assertNotIn("/home/linuxbrew/.linuxbrew/bin", paths)
+
+  def test_only_a_command_string_reads_globs_and_equals_as_text(self):
+    line = "echo --include=*.nope; echo ====; [ a == a ] && echo after"
     with tempfile.TemporaryDirectory() as temporary:
       home = Path(temporary)
       (home / "dotfiles").symlink_to(REPO, target_is_directory=True)
-      result = subprocess.run(  # noqa: S603
-        [
-          str(ZSH),
-          "-dfc",
-          """
-          typeset -A ZSH_HIGHLIGHT_STYLES
-          OSTYPE=linux-test
-          uname() { print Test; }
-          pyenv() { return 0; }
-          test() {
-            if [[ "$*" == '-r /etc/lfs-release' ]]; then return 0; fi
-            builtin test "$@"
-          }
-          source "$HOME/dotfiles/zsh/config/exports"
-          print -l -- $path
-          """,
-        ],
-        env={
-          "HOME": str(home),
-          "PATH": "/fixture/brew/bin:/usr/bin:/bin",
-        },
-        capture_output=True,
-        text=True,
-        check=True,
-      )
-      paths = result.stdout.splitlines()
-      self.assertLess(paths.index("/usr/bin"), paths.index("/fixture/brew/bin"))
-      self.assertEqual(paths[0], str(home / "dotfiles/scripts"))
+      (home / ".zshenv").symlink_to(REPO / "zsh/.zshenv")
+      script = home / "script.zsh"
+      script.write_text(line + "\n")
 
-  def test_exports_recognize_lfs_os_release_without_marker(self):
-    for os_id in ("lfs", "lebasix", '"lebasix"', "'lebasix'", "fedora"):
-      with self.subTest(os_id=os_id), tempfile.TemporaryDirectory() as temporary:
-        home = Path(temporary)
-        (home / "dotfiles").symlink_to(REPO, target_is_directory=True)
-        release = home / "os-release"
-        release.write_text(f"ID={os_id}\n")
-        exports = (REPO / "zsh/config/exports").read_text()
-        exports = exports.replace("/etc/lfs-release", str(home / "missing-marker"))
-        exports = exports.replace("/etc/os-release", str(release))
-        result = subprocess.run(  # noqa: S603
-          [
-            str(ZSH),
-            "-dfc",
-            "typeset -A ZSH_HIGHLIGHT_STYLES; OSTYPE=linux-test; "
-            "uname() { print Test; }; pyenv() { return 0; };\n"
-            + exports
-            + "\nprint -l -- $path",
-          ],
-          env={"HOME": str(home), "PATH": "/fixture/brew/bin:/usr/bin:/bin"},
+      def run(*arguments: str, text: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+          [str(ZSH), *arguments],
+          env={"HOME": str(home), "PATH": "/usr/bin:/bin", "TERM": "dumb"},
+          cwd=home,
+          input=text,
           capture_output=True,
           text=True,
-          check=True,
+          check=False,
         )
-        paths = result.stdout.splitlines()
-        if os_id == "fedora":
-          self.assertLess(paths.index("/fixture/brew/bin"), paths.index("/usr/bin"))
-        else:
-          self.assertLess(paths.index("/usr/bin"), paths.index("/fixture/brew/bin"))
 
-  def test_linuxbrew_is_a_fallback_for_non_interactive_linux_shells(self):
-    linuxbrew = "/home/linuxbrew/.linuxbrew/bin"
-    for platform in ("linux-gnu", "darwin-test"):
-      with self.subTest(platform=platform):
-        # The sourced path is the repository-owned config, not external input.
-        result = subprocess.run(  # noqa: S603
-          [
-            str(ZSH),
-            "-dfc",
-            (
-              f'OSTYPE={platform}; source "{REPO}/zsh/config/path" --initial; '
-              "print -l -- $path"
-            ),
-          ],
-          env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"},
-          capture_output=True,
-          text=True,
-          check=True,
-        )
-        paths = result.stdout.splitlines()
-        if platform == "linux-gnu":
-          self.assertIn(linuxbrew, paths)
-          self.assertLess(paths.index("/usr/bin"), paths.index(linuxbrew))
-        else:
-          self.assertNotIn(linuxbrew, paths)
+      # With and without the system's own startup files.
+      for mode in ("-c", "-lc", "-ic", "-lic", "-dc", "-dlc"):
+        with self.subTest(mode=mode):
+          result = run(mode, line)
+          self.assertEqual(
+            result.stdout.splitlines()[-3:], ["--include=*.nope", "====", "after"]
+          )
+          self.assertNotIn("not found", result.stderr)
+      # A file, and lines on stdin, keep zsh's own reading.
+      for arguments, text in ((("script.zsh",), ""), (("-s",), line + "\n")):
+        with self.subTest(arguments=arguments):
+          self.assertIn("no matches found", run(*arguments, text=text).stderr)
+      # A prompt has no command string: nothing is set for it here.
+      prompt = run("-i", text="set -o | grep -E '^no(nomatch|equals)'\n")
+      self.assertRegex(prompt.stdout, r"nonomatch +off")
+      self.assertRegex(prompt.stdout, r"noequals +off")
 
   def test_path_can_be_reapplied_without_duplicates(self):
     # The sourced path is the repository-owned config, not external input.
@@ -507,7 +515,7 @@ class ZshEnvironmentTests(unittest.TestCase):
           f'source "{REPO}/zsh/config/path" && [[ $first == $PATH ]]'
         ),
       ],
-      env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"},
+      env={"HOME": self.home, "PATH": "/usr/bin:/bin"},
       capture_output=True,
       text=True,
       check=False,

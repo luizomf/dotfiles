@@ -13,25 +13,33 @@ changes it again.
 
 ## Where to edit
 
-- **`zsh/config/path`**: the single PATH policy for scripts, local binaries,
-  Cargo, Docker, and an active nvm Node. It is applied from `.zshenv`,
-  `.zprofile`, and the end of toolchain setup in `config/exports`, without
-  duplicates. Order: dotfiles scripts, nvm, local binaries, Cargo/Docker, then
-  inherited paths, so app-bundled Node links in `~/.local/bin` cannot shadow
-  nvm. Without an active nvm (SSH commands, `zsh -c`/`-lc`), nvm's default takes
-  that slot through `~/.local/share/nvm-default`, a link the first call repoints
-  after `nvm alias default`. `bq` jobs and service configs use that path too, so
-  a Node upgrade needs no edits there. The first call moves system fallback
-  directories to the end. Homebrew (`/opt/homebrew`, or
-  `/home/linuxbrew/.linuxbrew` on Linux) is a fallback too, so non-interactive
-  SSH commands find brew tools such as `trash`; interactive shells move it ahead
-  in `config/exports`.
-- **`zsh/config/env`**: public defaults that non-interactive Zsh also needs,
-  such as `OLLAMA_*` and `LOCAL_MODEL` (`MODEL` follows `LOCAL_MODEL`). No
-  credential lookups or toolchain initialization here.
-- **`zsh/config/exports`**: interactive preferences and toolchain setup
-  (Homebrew, pyenv, nvm, Bun, pnpm, completions). Keep tool-specific paths
-  beside the initialization that needs them.
+A command gets the same environment as a terminal: the same tools, in the same
+versions, whether typed at a prompt, run by `zsh -c` or sent by `ssh HOST CMD`.
+So PATH and exported variables live in `config/shell`, which every shell reads,
+and `scripts/shell_parity` fails when the two drift (`updateall` runs it;
+`shell_parity HOST` checks another machine over SSH).
+
+- **`config/shell/path.sh`**: the single PATH policy, in plain sh so that Bash
+  can source it too. Order: dotfiles scripts, an active nvm Node, local
+  binaries, Cargo/Docker, what the caller had put before the system's
+  directories (a virtualenv), pnpm, Bun, pyenv and Homebrew, then the system.
+  Linux From Scratch keeps its native tools before Homebrew's. App-bundled Node
+  links in `~/.local/bin` cannot shadow nvm: without an active nvm (SSH
+  commands, `zsh -c`), nvm's default takes that slot through
+  `~/.local/share/nvm-default`, a link repointed after `nvm alias default`. `bq`
+  jobs and service configs use that path too, so a Node upgrade needs no edits
+  there. `zsh/config/path` sources it from `.zshenv`, `.zprofile`, and the end
+  of toolchain setup in `config/exports`; repeating it changes nothing.
+- **`config/shell/env.sh`**: the public variables a command may need, also plain
+  sh: locale, `OLLAMA_*` and `LOCAL_MODEL` (`MODEL` follows `LOCAL_MODEL`),
+  toolchain homes, build flags. No credential lookups or toolchain
+  initialization here. `zsh/config/env` sources it.
+- **`zsh/.zshenv`** also makes a command string (`zsh -c`, `ssh HOST CMD`) read
+  an unmatched `*` and a word like `====` as plain text, as sh does; script
+  files keep Zsh's defaults.
+- **`zsh/config/exports`**: what only a person at a prompt needs: editor,
+  colors, pickers, completions, and the shell functions of Homebrew, pyenv and
+  nvm.
 - **`config/paths.sh`**: shared host directories such as `PROJECTS_DIR`, not the
   executable PATH.
 - **`~/.env/.env.*`**: private service configuration, sourced by the interactive
@@ -73,7 +81,8 @@ the guard, fzf's scripts print `(eval):1: can't change option: zle` there.
 ## Checks
 
 ```sh
-python3 -m unittest tests.test_zsh_environment
+python3 -m unittest tests.test_zsh_environment tests.test_shell_parity
+shell_parity
 ```
 
 Covers each startup mode in temporary homes, PATH priority and deduplication,

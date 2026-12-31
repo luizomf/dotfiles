@@ -8,4 +8,4 @@ fi
 # eval "$(/opt/homebrew/bin/brew shellenv)"
 
 # Global login profiles may reset/reorder PATH after .zshenv.
-source "$HOME/dotfiles/zsh/config/path" --refresh
+source "$HOME/dotfiles/zsh/config/path"

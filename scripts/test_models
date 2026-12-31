@@ -80,7 +80,7 @@ if [[ -n "${LOCAL_MODEL:-}" ]]; then
     printf '\n========== Pi / Ollama / %s ==========\n' "$LOCAL_MODEL"
     printf 'Ollama at %s has no %s. Not an image fault: this shell exports a stale LOCAL_MODEL\n' \
       "${OLLAMA_HOST:-m4128.local:11434}" "$LOCAL_MODEL"
-    printf 'or the default model was removed. Open a new shell (or export the zsh/config/env default) and rerun.\n'
+    printf 'or the default model was removed. Open a new shell (or export the config/shell/env.sh default) and rerun.\n'
     results+=("FAIL: LOCAL_MODEL=$LOCAL_MODEL is not installed in Ollama (stale shell export?); Pi checks skipped")
     failures=$((failures + 1))
   fi

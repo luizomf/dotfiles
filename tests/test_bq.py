@@ -650,11 +650,27 @@ class BqCliTests(unittest.TestCase):
     )
 
   def test_a_bare_question_about_the_queue_is_refused_not_run(self) -> None:
-    for word in ("ls", "cron"):
+    for word in ("ps", "cron"):
       with self.subTest(word=word):
         result = self.run_bq(word)
         self.assertEqual(result.returncode, 2)
         self.assertIn(f"bq -- {word}", result.stderr)
+        self.assertFalse(self.documents.exists())
+
+  def test_a_bare_guess_at_the_list_shows_it(self) -> None:
+    fake = self.home / "omq"
+    fake.write_text('#!/bin/sh\necho "omq $*"\n')
+    fake.chmod(0o755)
+    for word in ("jobs", "list", "ls"):
+      with self.subTest(word=word):
+        result = subprocess.run(  # noqa: S603
+          [sys.executable, str(BQ), word],
+          env={**self.environment(), "BQ_OMQ": str(fake)},
+          capture_output=True,
+          text=True,
+          check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout), (0, "omq ls\n"))
         self.assertFalse(self.documents.exists())
 
   def test_ls_still_runs_with_arguments_or_a_separator(self) -> None:

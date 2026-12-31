@@ -50,7 +50,9 @@ from typing import NoReturn, TextIO, TypedDict, TypeGuard  # noqa: E402
 CONFIG_PATH = Path.home() / ".config" / "bq" / "config.json"
 # Bare words typed to ask about the queue that are also programs: `bq ls` ran ls
 # and `bq cron` ran /usr/sbin/cron, whose failure became an alert (2026-12-22).
-QUEUE_QUESTIONS = frozenset({"at", "cron", "jobs", "list", "ls", "ps", "status", "top"})
+QUEUE_QUESTIONS = frozenset({"at", "cron", "ps", "status", "top"})
+# These can only mean the list of jobs, so they show it: `omq ls`.
+LIST_WORDS = frozenset({"jobs", "list", "ls"})
 # What config.json must say: {"engine": "omq"}.
 ENGINE = "omq"
 INTERNAL_RUN = "--internal-run"
@@ -875,7 +877,7 @@ def internal_run() -> NoReturn:
   scripts_directory = str(Path(__file__).resolve().parent)
   preferred_path = [
     scripts_directory,
-    # nvm's default Node (link kept by zsh/config/path), ahead of brew/system.
+    # nvm's default Node (link kept by config/shell/path.sh), ahead of brew/system.
     str(Path.home() / ".local" / "share" / "nvm-default" / "bin"),
     str(Path.home() / ".local" / "bin"),
     "/opt/homebrew/bin",
@@ -935,7 +937,10 @@ def main() -> None:
   if not arguments:
     usage(sys.stderr)
     raise SystemExit(2)
-  if len(arguments) == 1 and arguments[0] in QUEUE_QUESTIONS:
+  if len(arguments) == 1 and arguments[0] in LIST_WORDS and queue_configured():
+    omq = omq_executable()
+    os.execv(omq, [omq, "ls"])  # noqa: S606 - our own queue's list, no shell
+  if len(arguments) == 1 and arguments[0] in QUEUE_QUESTIONS | LIST_WORDS:
     fail(
       f"bq only submits commands, so {arguments[0]!r} would run as a job. To see"
       f" the queue: omq ls or omq schedules. To run the program: bq -- {arguments[0]}",

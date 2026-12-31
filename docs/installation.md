@@ -173,8 +173,8 @@ host.
 
 ## UTF-8 locale
 
-On every platform, `zsh/config/env` sets `LANG` only when `LANG`, `LC_ALL`, and
-`LC_CTYPE` are all unset or empty. It picks an installed `C.UTF-8`, then
+On every platform, `config/shell/env.sh` sets `LANG` only when `LANG`, `LC_ALL`,
+and `LC_CTYPE` are all unset or empty. It picks an installed `C.UTF-8`, then
 `en_US.UTF-8`, and keeps it only if Zsh itself counts a UTF-8 character
 correctly (`locale -a` and a packaged Zsh can disagree). `LC_ALL` is never set,
 and explicit choices are preserved.

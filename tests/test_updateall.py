@@ -13,7 +13,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ZSH = shutil.which("zsh")
 TOOLS = ("brew", "uv", "npm", "tmux", "sudo", "python3", "dnf")
-HELPERS = ("cleanNeovimLogs", "docker-noprompt", "npm_global_upgrade", "vuln_check")
+HELPERS = (
+  "cleanNeovimLogs",
+  "docker-noprompt",
+  "npm_global_upgrade",
+  "shell_parity",
+  "vuln_check",
+)
 
 
 @unittest.skipUnless(ZSH, "zsh not found")
@@ -83,6 +89,32 @@ class UpdateAllTests(unittest.TestCase):
     calls = self.calls()
     for later in ("brew cleanup", "uv self update", "sudo dnf upgrade -y --refresh"):
       self.assertIn(later, calls)
+
+  def test_python_gets_its_modules_and_a_distros_is_left_alone(self) -> None:
+    """User site for uv's managed Python alone: elsewhere it shadows the distro's."""
+    marker, purelib = self.home / "EXTERNALLY-MANAGED", self.home / "site-packages"
+    python = self.bin / "python3"
+    python.write_text(f'#!/bin/sh\nprintf "%s\\n" "{marker}" "{purelib}" /user/site\n')
+    install = "uv pip install --quiet --upgrade --only-binary :all: --python python3"
+    for case, expected in (
+      ("distro", []),
+      ("own", [f"{install} pillow pyyaml"]),
+      ("managed", [f"{install} --target /user/site pillow pyyaml"]),
+    ):
+      with self.subTest(case=case):
+        if case == "own":
+          purelib.mkdir()
+        elif case == "managed":
+          marker.touch()
+        self.log.unlink(missing_ok=True)
+        self.assertEqual(self.run_script().returncode, 0)
+        pips = [call for call in self.calls() if call.startswith("uv pip")]
+        self.assertEqual(pips, expected)
+
+  def test_a_drift_between_shells_is_a_failed_step(self) -> None:
+    result = self.run_script(fail="shell_parity")
+    self.assertEqual(result.returncode, 1)
+    self.assertIn("shell_parity (exit 7)", result.stderr)
 
   def test_a_missing_tool_is_skipped(self) -> None:
     (self.bin / "brew").unlink()

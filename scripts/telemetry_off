@@ -7,7 +7,7 @@
 
 A tool that isn't installed is skipped, so run it again after installing one.
 macOS's own switches are in config/macos-settings.list (mac_settings), bun's in
-config/release-cooldown/bunfig.toml and Hugging Face's in zsh/config/env.
+config/release-cooldown/bunfig.toml and Hugging Face's in config/shell/env.sh.
 
 Two on purpose:
 - No DO_NOT_TRACK, and Claude Code only stops its error reports. Claude Code

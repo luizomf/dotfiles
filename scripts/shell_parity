@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Luiz Otávio Miranda
+"""shell_parity: do commands get the same environment as your terminal?
+
+  shell_parity          compare this host's shells; exit 1 when they drifted
+  shell_parity HOST     also `ssh HOST CMD` with HOST's own terminal
+
+It starts a terminal's zsh (interactive login, on a pty) and `zsh -c`, which is
+also what `ssh HOST CMD` runs, and compares:
+
+- every command on PATH: the same name must reach the same file;
+- the names of the exported variables. Values are never read: some are keys.
+
+What differs on purpose is listed below, with the reason. The rest is a
+directory or a variable set only for the prompt (zsh/config/exports): move it to
+config/shell, which every shell reads.
+
+Test: python3 -m unittest tests.test_shell_parity
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import NoReturn, TypedDict
+
+# Exported by a terminal alone, on purpose:
+TERMINAL_ONLY = (
+  r"EDITOR|VISUAL|KEYTIMEOUT|GPG_TTY|SSH_TERM",  # a person types there
+  r"PAGER|LESS|LSCOLORS|LS_COLORS|ZSH|FPATH|INFOPATH|FZF_\w+",  # looks, completion
+  r"NVM_\w+|PYENV_SHELL",  # nvm and pyenv as shell functions
+)
+# And by a connection or a session, whatever our files say.
+SESSION = r"SSH_\w+|XDG_\w+|DBUS_\w+|SELINUX_\w+|MOTD_SHOWN|TMPDIR|COLORTERM|SHLVL|_"
+# What launchd and sshd give a bare shell; sshd's is shorter on Fedora.
+BARE_PATHS = ("/usr/bin:/bin:/usr/sbin:/sbin",) + (
+  ("/usr/local/bin:/usr/bin",) if sys.platform == "linux" else ()
+)
+# ~/.env holds private settings and keys: only a terminal's session has them.
+PRIVATE = (
+  "[[ ! -f ~/.env ]] || source ~/.env; "
+  'for f in ~/.env/.env.*(N); do [[ "${${f:t}#.env.}" == *[.~]* ]] || source $f; done; '
+)
+MARK = "@@shell_parity"
+PROBE = (
+  f'print -r -- "{MARK} path ${{(j.:.)path}}"; '
+  f'print -r -- "{MARK} names ${{(kj.,.)parameters[(R)*export*]}}"'
+)
+TIMEOUT = 60
+
+
+class Shell(TypedDict):
+  path: list[str]
+  names: set[str]
+
+
+class Snapshot(TypedDict):
+  commands: dict[str, str]
+  names: list[str]
+  allowed: list[str]  # names only the terminal has, on purpose
+
+
+def give_up(why: str) -> NoReturn:
+  sys.exit(f"shell_parity: {why}")
+
+
+def parse(output: str) -> Shell:
+  found = dict(re.findall(rf"{MARK} (path|names) ([^\r\n]*)", output))
+  if set(found) != {"path", "names"}:
+    give_up(f"a shell didn't answer: {output[-300:]!r}")
+  return {"path": found["path"].split(":"), "names": set(found["names"].split(","))}
+
+
+def zsh() -> str:
+  found = shutil.which("zsh", path="/bin:/usr/bin:/usr/local/bin")
+  if found is None:
+    give_up("no zsh here")
+  return found
+
+
+def bare(path: str) -> dict[str, str]:
+  keep = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
+  return {**keep, "SHELL": zsh(), "TERM": "xterm-256color", "PATH": path}
+
+
+def on_a_terminal(argv: list[str], env: dict[str, str]) -> str:
+  """What it prints with a terminal on every side, as a window gives it."""
+  pid, master = pty.fork()
+  if pid == 0:
+    os.execve(argv[0], argv, env)  # noqa: S606 - a fixed argv, no shell
+  output, end = b"", time.monotonic() + TIMEOUT
+  while time.monotonic() < end:
+    if not select.select([master], [], [], 1)[0]:
+      continue
+    try:
+      piece = os.read(master, 65536)
+    except OSError:  # Linux: the other side closed
+      break
+    if not piece:
+      break
+    output += piece
+  else:
+    os.kill(pid, 9)
+  os.close(master)
+  os.waitpid(pid, 0)
+  return output.decode(errors="replace")
+
+
+def command(script: str, *flags: str, path: str = BARE_PATHS[0]) -> Shell:
+  result = subprocess.run(  # noqa: S603 - our own probe
+    [zsh(), *(flags or ("-c",)), script],
+    env=bare(path),
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    timeout=TIMEOUT,
+    check=False,
+  )
+  return parse(result.stdout)
+
+
+def commands(path: list[str]) -> dict[str, str]:
+  """Each command's name and the file the first match on PATH leads to."""
+  found: dict[str, str] = {}
+  for directory in path:
+    try:
+      entries = sorted(os.scandir(directory), key=lambda e: e.name)
+    except OSError:
+      continue
+    for entry in entries:
+      if entry.name not in found and os.access(entry.path, os.X_OK):
+        found[entry.name] = os.path.realpath(entry.path)
+  return found
+
+
+def differences(
+  terminal: dict[str, str], other: dict[str, str], names: set[str], allowed: set[str]
+) -> list[str]:
+  """Lines for what `other` lacks or reaches elsewhere; `names` are the
+  variables only the terminal has."""
+  lines: list[str] = []
+  by_directory: dict[str, list[str]] = {}
+  for name, target in terminal.items():
+    if other.get(name) != target:
+      why = "missing" if name not in other else f"is {other[name]}, not {target}"
+      where = why if name in other else f"missing, in {Path(target).parent}"
+      by_directory.setdefault(where, []).append(name)
+  for where, missing in sorted(by_directory.items()):
+    more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""  # noqa: PLR2004
+    lines.append(f"command {', '.join(missing[:5])}{more}: {where}")
+  known = re.compile("|".join((*TERMINAL_ONLY, SESSION)))
+  lines += [
+    f"variable {name}: only a terminal has it"
+    for name in sorted(names - allowed)
+    if not known.fullmatch(name)
+  ]
+  return lines
+
+
+def snapshot() -> Snapshot:
+  """This host's terminal: its commands, its variables' names, and which of
+  those are the system's login profile or private."""
+  # -li as a terminal opens it; -c only carries the question.
+  terminal = parse(on_a_terminal([zsh(), "-lic", PROBE], bare(BARE_PATHS[0])))
+  allowed = command(PROBE, "-lc")["names"] | command(PRIVATE + PROBE)["names"]
+  return {
+    "commands": commands(terminal["path"]),
+    "names": sorted(terminal["names"]),
+    "allowed": sorted(allowed),
+  }
+
+
+def ask(host: str, flag: str) -> Snapshot:
+  result = subprocess.run(  # noqa: S603
+    ["ssh", "-n", "-o", "BatchMode=yes", host, f"shell_parity {flag}"],  # noqa: S607
+    capture_output=True,
+    text=True,
+    timeout=2 * TIMEOUT,
+    check=True,
+  )
+  return json.loads(result.stdout)
+
+
+def report(title: str, lines: list[str]) -> int:
+  for line in lines:
+    print(f"shell_parity: {title}: {line}")
+  return len(lines)
+
+
+def main() -> int:
+  arguments = sys.argv[1:]
+  if arguments in (["-h"], ["--help"]):
+    print((__doc__ or "").split("\nTest:")[0].strip())
+    return 0
+  if arguments == ["--snapshot"]:  # what a HOST's own terminal is, for the caller
+    print(json.dumps(snapshot()))
+    return 0
+  if arguments == ["--plain"]:  # what this very shell got
+    path = os.environ.get("PATH", "").split(":")
+    plain = Snapshot(commands=commands(path), names=sorted(os.environ), allowed=[])
+    print(json.dumps(plain))
+    return 0
+  if len(arguments) > 1 or (arguments and arguments[0].startswith("-")):
+    print("shell_parity: takes one HOST at most (see --help)", file=sys.stderr)
+    return 2
+  here = snapshot()
+  names, allowed = set(here["names"]), set(here["allowed"])
+  wrong = 0
+  for path in BARE_PATHS:
+    other = command(PROBE, path=path)
+    lines = differences(
+      here["commands"], commands(other["path"]), names - other["names"], allowed
+    )
+    wrong += report(f"zsh -c from PATH={path}", lines)
+  if arguments:
+    host = arguments[0]
+    there, plain = ask(host, "--snapshot"), ask(host, "--plain")
+    lines = differences(
+      there["commands"],
+      plain["commands"],
+      set(there["names"]) - set(plain["names"]),
+      set(there["allowed"]),
+    )
+    wrong += report(f"ssh {host}", lines)
+  if wrong == 0:
+    print("shell_parity: commands and terminal get the same environment")
+  return 1 if wrong else 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())
