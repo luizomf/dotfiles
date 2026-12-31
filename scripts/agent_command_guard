@@ -1057,7 +1057,7 @@ def leak_of(  # noqa: C901, PLR0911, PLR0912
   elif name == "docker-compose":
     return docker_leak("docker", ["compose", *args], cwd, ctx)
   elif name == "ssh":
-    return ssh_leak(args, cwd, ctx)
+    return ssh_leak(args, ctx)
   elif name in P.SHELLS:
     script = P.shell_script(words, ctx)
     return nested(script, cwd, pure=pure) if script else None
@@ -1202,16 +1202,54 @@ def ssh_scripts(args: list[str], ctx: Any) -> list[str]:  # noqa: ANN401
   return [*bodies, " ".join(remote)]
 
 
-def ssh_leak(args: list[str], cwd: Path | None, ctx: Any) -> Leak | None:  # noqa: ANN401
+def ssh_leak(args: list[str], ctx: Any) -> Leak | None:  # noqa: ANN401
   """A leak in the remote command reaches this command's output."""
-  del cwd
   scripts = ssh_scripts(args, ctx)
   for script in scripts:
     if leak := nested(script, None):
-      host = plain_host(args)
-      cleared = leak.unchecked and ctx.pure and host and host_clears(host, *scripts)
-      return None if cleared else leak
+      host = plain_host(args) if ctx.ask and leak.unchecked and ctx.pure else None
+      return None if host and host_clears(host, *scripts) else leak
   return None
+
+
+SHELL_PIECE_RE = re.compile(r"(?s)\\.|<<|<\(|\$[('{]|>&|&>|.")
+
+
+def verbatim_ssh(command: str) -> bool:
+  """Whether this shell passes every `ssh` command's words on as written.
+
+  The parser drops the quotes, so afterwards nobody can tell `'cat $HOME/x.env'`,
+  the host's to expand, from `"cat $HOME/x.env"`, already expanded here. What
+  this small scan can't follow for sure (a here-document, a substitution inside
+  double quotes) counts as rewritten.
+  """
+  at, quoted, part, rewritten = 0, False, "", False
+  while at < len(command):
+    if command[at] == "'" and not quoted:
+      end = command.find("'", at + 1)
+      if end < 0:
+        return False
+      part, at = part + command[at : end + 1], end + 1
+      continue
+    match = SHELL_PIECE_RE.match(command, at)
+    piece = match[0] if match else command[at]
+    at += len(piece)
+    if piece in {"<<", "$'"} or (quoted and piece in {"$(", "`"}):
+      return False
+    if piece == "#" and not quoted and part[-1:] in {"", " ", "\t", "("}:
+      at = command.find("\n", at) % (len(command) + 1)  # none: to the end
+      continue
+    if piece == '"':
+      quoted = not quoted
+    elif piece[0] in "$`\\" or (not quoted and piece[0] in "~*?[{<"):
+      rewritten = True
+    if not quoted and piece in {";", "|", "&", "\n"}:
+      if rewritten and "ssh" in part:
+        return False
+      part, rewritten = "", False
+    else:
+      part += piece
+  return not quoted and not (rewritten and "ssh" in part)
 
 
 def plain_host(args: list[str]) -> str | None:
@@ -1258,9 +1296,11 @@ def host_clears(host: str, *scripts: str) -> bool:
 
 def judge_for_caller() -> int:
   """The other end of host_clears: scripts on stdin, the answer on stdout."""
-  scripts = json.load(sys.stdin)
   # As one: what the first changes, the next can't vouch for.
-  if P is not None and scripts and judge_secrets("\n".join(scripts), HOME) is None:
+  script = "\n".join(json.load(sys.stdin))
+  # Another user's `~` and working directory aren't the ones read here.
+  other_user = re.search(r"\b(?:sudo|su|doas|runuser|machinectl)\b", script)
+  if P and script and not other_user and judge_secrets(script, HOME) is None:
     print(CLEARED)
   return 0
 
@@ -1311,16 +1351,19 @@ def closers(raw: list[str]) -> tuple[int, list[str]]:
 
 
 def judge_secrets(  # noqa: C901, PLR0912, PLR0915
-  command: str, cwd: Path | None, *, pure: bool = True
+  command: str, cwd: Path | None, *, pure: bool = True, ask: bool = False
 ) -> Leak | None:
   """The first secret that would reach the screen, by pipeline.
 
   What a `{ ...; }` or `( ... )` group prints is judged where it closes: a
   redirection or a pipe into `wc` there hides it. `pure` stays True while
   every earlier command only read or moved around: after anything else an
-  env file may have changed, so its content can't vouch for it.
+  env file may have changed, so its content can't vouch for it. `ask` allows a
+  question to the host of an `ssh`: only for the command as the agent wrote it,
+  not for one that runs somewhere else.
   """
   ctx = P.Scan()
+  ctx.ask = False
   ctx.pure = pure
   commands: list[tuple[list[str], str]] = P.split_commands(command, ctx)
   queue = top_level_subs(ctx.subs)
@@ -1356,6 +1399,8 @@ def judge_secrets(  # noqa: C901, PLR0912, PLR0915
     members = [words for words, _ in pipeline]
     for n, (member, member_subs) in enumerate(pipeline):
       ctx.member_subs = member_subs
+      # Behind `sudo`, `docker exec` or an assignment it's another user's ssh.
+      ctx.ask = ask and member[0] == "ssh"
       leak = leak_of(member, shell.cwd, ctx)
       if leak is None:
         continue
@@ -2002,15 +2047,23 @@ KILL_WAY = (
   ' `ps -o pgid= -p "$pgid"` shows that group. If the wider kill is really'
   " meant, it's for the user to run."
 )
-# A `$(...)` whose pids are known to be the agent's, or judged elsewhere: it reads
-# one pid file (`cat run.pid`, `cat "$d/a.pid" 2>/dev/null`), or is a `pgrep`, which
+# A `$(...)` whose pids are the agent's as far as anybody can tell, or judged
+# elsewhere: it reads one pid file outside the system's directories (`cat run.pid`,
+# `cat "$d/a.pid" 2>/dev/null`), or is a `pgrep` that prints only pids, which
 # note_pgrep judges as the pkill it amounts to.
 OWN_PIDS_RE = re.compile(
-  r"\s*(?:(?:sudo\s+)?(?:cat|head\s+-n?\s*1)\s+(?:--\s+)?"
-  r"[\"']?[\w./~@%+${}-]*pid[\w./@%+${}-]*[\"']?|"
-  r"pgrep\s[^;&|`]*(?:\|\s*(?:head|tail)\s+-n?\s*1)?)\s*(?:2>\s*/dev/null\s*)?",
+  r"\s*(?:(?:cat|head\s+-n?\s*1)\s+(?:--\s+)?[\"']?"
+  r"(?!(?:/private)?/(?:run|proc|etc|var/(?!folders/|tmp/)))"
+  r"(?:[\w./~@%+${}-]*[./_-])?pid[\"']?|"
+  r"pgrep\s(?!(?:[^;&|`]*\s)?-(?:[A-Za-z]*[acl]|-list|-count|-delim))[^;&|`]*"
+  r"(?:\|\s*(?:head|tail)\s+-n?\s*1)?)\s*(?:2>\s*/dev/null\s*)?",
   re.IGNORECASE,
 )
+# Set by the shell itself and never empty: a parent's pid, or any number.
+SHELL_NUMBERS = {
+  "PPID", "UID", "EUID", "GID", "EGID", "GROUPS", "RANDOM", "SECONDS", "LINENO",
+  "OPTIND", "SHLVL",
+}  # fmt: skip
 SIMPLE_VAR_RE = re.compile(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})")
 # The shell fills these in: never empty, never 1 in the agent's shell.
 SHELL_PIDS = {"!", "$", "BASHPID"}
@@ -2133,8 +2186,10 @@ class KillScan:
   kills: bool = False  # it really signals something (not `kill -0`)
   kill_vars: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
   loops: dict[str, set[str]] = field(default_factory=lambda: {})  # noqa: PIE807
-  # Variables set from a command that isn't reading a pid file (`ps | awk`).
+  # Variables set from a command that isn't reading a pid file (`ps | awk`), and
+  # those set from a `pgrep`, judged on its own as long as nothing copies them.
   found: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
+  from_pgrep: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
   # Whether this may run on macOS: here, or on whatever host `ssh` reaches.
   macos: bool = field(default_factory=lambda: sys.platform != "linux")
   order_only: bool = False  # judge only the order of pkill's and pgrep's options
@@ -2207,7 +2262,7 @@ def harmless_if_empty(
     return False  # `${pid:-1}`, `$1`
   if word.count(P.SUBST) and not all(map(OWN_PIDS_RE.fullmatch, subs or [""])):
     return False
-  return not names & (scan.found | shell.risky)
+  return not names & (scan.found | shell.risky | SHELL_NUMBERS)
 
 
 def kill_call(args: list[str]) -> tuple[str | None, list[str]] | None:
@@ -2742,11 +2797,14 @@ def track_found(words: list[str], subs: list[str], scan: KillScan) -> None:
   and copies of those. Never forgotten: which assignment came last isn't worth
   a mistake here."""
   inner = words[1:] if words[0] in P.ASSIGNERS else words
-  pairs = [w.split("=", 1) for w in inner if P.ASSIGNMENT_RE.match(w)]
-  text = " ".join(value for _, value in pairs)
+  sets = [m for w in inner if (m := re.match(r"(?s)([A-Za-z_]\w*)\+?=(.*)", w))]
+  names = {m[1] for m in sets}
+  text = " ".join(m[2] for m in sets)
   looked_up = P.SUBST in text and not all(map(OWN_PIDS_RE.fullmatch, subs or [""]))
-  if looked_up or P.var_names(text) & scan.found:
-    scan.found |= {name.rstrip("+") for name, _ in pairs}
+  if looked_up or P.var_names(text) & (scan.found | scan.from_pgrep):
+    scan.found |= names
+  elif any(sub.split()[:1] == ["pgrep"] for sub in subs):
+    scan.from_pgrep |= names
 
 
 def note_pgrep(
@@ -2944,7 +3002,7 @@ def judge_rules(command: str, cwd: Path | None) -> str | None:  # noqa: C901
 
 def judge(command: str, cwd: Path | None) -> str | None:
   try:
-    leak = judge_secrets(command, cwd)
+    leak = judge_secrets(command, cwd, ask=verbatim_ssh(command))
     reason = leak.reason if leak else judge_rules(command, cwd)
   except Exception:  # noqa: BLE001 - unreadable: let it run
     reason = None

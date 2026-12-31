@@ -1219,7 +1219,7 @@ class RemoteEnvFileTests(unittest.TestCase):
       "ssh box cat plain.env",
       "ssh -n -o ConnectTimeout=5 -o BatchMode=yes box 'cat ~/plain.env'",
       "cd /tmp && ssh box 'systemctl --user cat x; grep PORT plain.env | head -3'",
-      "ssh box bash <<'EOF'\ncat plain.env\nEOF",
+      "cd ~/ && ls *.md; ssh box 'cat $HOME/plain.env' 2>&1 | head -3  # it's \"it",
     ):
       with self.subTest(command=command):
         self.assertEqual(self.decide(command), "")
@@ -1235,7 +1235,7 @@ class RemoteEnvFileTests(unittest.TestCase):
       "ssh box 'cp keys.env plain.env; cat plain.env'",
       "ssh box 'systemctl --user restart app; cat plain.env'",
       "ssh box 'cd /srv && cat plain.env'",
-      "ssh box bash <<'EOF'\ncp keys.env plain.env\ncat plain.env\nEOF",
+      "ssh box 'sudo -u app cat plain.env'",
     ):
       with self.subTest(command=command):
         self.assertIn("Blocked", self.decide(command))
@@ -1252,10 +1252,36 @@ class RemoteEnvFileTests(unittest.TestCase):
       "scp keys.env box:plain.env; ssh box cat plain.env",
       "ssh box printenv API_TOKEN",
       "ssh box uptime",
+      # Another machine's, or another user's, ssh:
+      "sudo ssh box cat plain.env",
+      "HOME=/x ssh box cat plain.env",
+      "docker exec c ssh box cat plain.env",
+      "bash -c 'ssh box cat plain.env'",
+      'echo "$(ssh box cat plain.env)"',
+      # Rewritten here before it goes:
+      'ssh box "cd $PWD && cat plain.env"',
+      'ssh box "cat $HOME/plain.env"',
+      "ssh box \"cat '$HOME/plain.env'\"",
+      'ssh box "cat \\$HOME/plain.env"',
+      "ssh box cat ~/plain.env",
+      "ssh box cat {plain,keys}.env",
+      "ssh box 2>&1 cat ~/plain.env",
+      "ssh box ca't' ~/plain.env",
+      "true # it's\nssh box \"cat $HOME/plain.env\" # it's",
+      'echo "$(echo "x")"; ssh box "cat $HOME/plain.env"',
+      "echo \\'; ssh box \"cat '$HOME/plain.env'\"; echo \\'",
+      "echo $'\\''; ssh box cat ~/plain.env; echo $'\\''",
+      "ssh box bash <<EOF\ncat $HOME/plain.env\nEOF",
     ):
       with self.subTest(command=command):
         self.decide(command)
     self.assertEqual(self.asked(), 0)
+
+  def test_an_ssh_inside_the_remote_command_is_not_followed(self) -> None:
+    """Asked is the outer host, whose own guard refuses what it can't read."""
+    self.assertIn("Blocked", self.decide("ssh outer 'ssh inner cat plain.env'"))
+    asked = (self.host / "asked").read_text().splitlines()
+    self.assertEqual([" outer " in line for line in asked], [True])
 
   def test_no_clear_answer_is_a_refusal(self) -> None:
     (self.host / "dotfiles").unlink()
@@ -1559,7 +1585,7 @@ class ProcessKillTests(KillTestCase):
       "kill -TERM $PID ${OTHER}",
       "kill `cat run.pid`",
       'kill -9 $(cat "$TMP/server.pid" 2>/dev/null) 2>/dev/null',
-      "kill $(sudo cat /run/app/app.pid) $(cat b.pid)",
+      'kill $(cat /tmp/lab/app.pid) $(cat "$TMP/b_pid")',
       'pid=$(cat run.pid); kill "$pid"',
       "for p in $(cat a.pid); do kill $p; done",
       "eval 'kill -9 $pid'",
@@ -1585,6 +1611,17 @@ class ProcessKillTests(KillTestCase):
       "kill $(cat run.pid | head -1 || echo 1)",
       "kill $(cat run.pid || echo 1)",
       "kill $(cat list.txt)",
+      "kill $(cat spider.log)",
+      "kill $(cat /run/sshd.pid)",
+      "kill $(sudo cat /var/run/x.pid)",
+      "kill $(cat /proc/$PPID/pid)",
+      "kill $PPID",
+      "kill $(pgrep -lf scripts/keepwarm)",
+      "kill $(pgrep -f scripts/keepwarm -c)",
+      "kill $(pgrep --list-full -f scripts/keepwarm)",
+      "p=$(pgrep node); q=$p; kill $q",
+      "pids=$(pgrep node); first=${pids%% *}; kill $first",
+      "PIDS+=$(lsof -ti :3000); kill $PIDS",
       "kill $(pgrep node)",
       "p=$(pgrep -f server | head -1); kill $p",
       "kill $(pgrep -P $ppid)",
