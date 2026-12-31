@@ -63,6 +63,24 @@ def load_guard() -> Any:  # noqa: ANN401
   return module
 
 
+def setUpModule() -> None:
+  """An `ssh` that reaches nothing. Under FAKE_HOST it is a host whose home is
+  that directory: it runs the command there."""
+  temporary = tempfile.TemporaryDirectory(prefix="agent guard ssh ")
+  unittest.addModuleCleanup(temporary.cleanup)
+  ssh = Path(temporary.name) / "ssh"
+  ssh.write_text(
+    '#!/bin/sh\n[ -n "$FAKE_HOST" ] || exit 255\n'
+    'echo "$@" >>"$FAKE_HOST/asked"\n'
+    'for last; do :; done; cd "$FAKE_HOST" && HOME=$FAKE_HOST exec sh -c "$last"\n'
+  )
+  ssh.chmod(0o755)
+  path = os.pathsep.join((temporary.name, os.environ["PATH"]))
+  patch = mock.patch.dict(os.environ, PATH=path)
+  patch.start()
+  unittest.addModuleCleanup(patch.stop)
+
+
 class KillTestCase(unittest.TestCase):
   def judge(self, command: str, platform: str = "darwin") -> str:
     """The deny reason if this ran on `platform`, or ""."""
@@ -1178,6 +1196,80 @@ class UnpushedMergeTests(unittest.TestCase):
         self.assertEqual(self.decide("gh pr merge 5 -sd"), "")
 
 
+class RemoteEnvFileTests(unittest.TestCase):
+  """`ssh HOST 'cat x.env'`: HOST's own guard says whether it holds secrets."""
+
+  def setUp(self) -> None:
+    temporary = tempfile.TemporaryDirectory(prefix="agent guard host ")
+    self.addCleanup(temporary.cleanup)
+    self.host = Path(temporary.name)
+    (self.host / "dotfiles").symlink_to(REPOSITORY)
+    (self.host / "plain.env").write_text("PORT=8080\nLOG_LEVEL=info\n")
+    (self.host / "keys.env").write_text("API_TOKEN=abc123def456\n")
+
+  def decide(self, command: str) -> str:
+    return decide(command, env={"FAKE_HOST": str(self.host)})
+
+  def asked(self) -> int:
+    log = self.host / "asked"
+    return len(log.read_text().splitlines()) if log.exists() else 0
+
+  def test_a_file_the_host_finds_harmless_passes(self) -> None:
+    for command in (
+      "ssh box cat plain.env",
+      "ssh -n -o ConnectTimeout=5 -o BatchMode=yes box 'cat ~/plain.env'",
+      "cd /tmp && ssh box 'systemctl --user cat x; grep PORT plain.env | head -3'",
+      "ssh box bash <<'EOF'\ncat plain.env\nEOF",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.decide(command), "")
+    self.assertEqual(self.asked(), 4)
+
+  def test_anything_else_is_refused_as_before(self) -> None:
+    for command in (
+      "ssh box cat keys.env",
+      "ssh box 'cat plain.env keys.env'",
+      "ssh box 'cat plain.env; printenv API_TOKEN'",
+      "ssh box cat missing.env",
+      "ssh box 'cat *.env'",
+      "ssh box 'cp keys.env plain.env; cat plain.env'",
+      "ssh box 'systemctl --user restart app; cat plain.env'",
+      "ssh box 'cd /srv && cat plain.env'",
+      "ssh box bash <<'EOF'\ncp keys.env plain.env\ncat plain.env\nEOF",
+    ):
+      with self.subTest(command=command):
+        self.assertIn("Blocked", self.decide(command))
+
+  def test_only_a_plain_host_after_harmless_commands_is_asked(self) -> None:
+    for command in (
+      "ssh -p 2222 box cat plain.env",
+      "ssh -J jump box cat plain.env",
+      "ssh -o ProxyCommand=evil box cat plain.env",
+      "ssh -F other box cat plain.env",
+      "ssh user@box cat plain.env",
+      "ssh $HOST cat plain.env",
+      "ssh box -p 2222 cat plain.env",
+      "scp keys.env box:plain.env; ssh box cat plain.env",
+      "ssh box printenv API_TOKEN",
+      "ssh box uptime",
+    ):
+      with self.subTest(command=command):
+        self.decide(command)
+    self.assertEqual(self.asked(), 0)
+
+  def test_no_clear_answer_is_a_refusal(self) -> None:
+    (self.host / "dotfiles").unlink()
+    guard = self.host / "dotfiles/scripts/agent_command_guard"
+    guard.parent.mkdir(parents=True)
+    for answer in ("exit 0", "echo ok", "exit 1", "sleep 30"):
+      with self.subTest(answer=answer):
+        guard.write_text(f"#!/bin/sh\n{answer}\n")
+        guard.chmod(0o755)
+        started = time.monotonic()
+        self.assertIn("Blocked", self.decide("ssh box cat plain.env"))
+        self.assertLess(time.monotonic() - started, 8)
+
+
 class ProcessKillTests(KillTestCase):
   # The case that took a Mac's GUI apps and tmux server down: the runner was
   # gone, so the substitution fell back to 1 and -P 1 matched launchd's children.
@@ -1216,20 +1308,12 @@ class ProcessKillTests(KillTestCase):
       "pkill -P 0",
       "pkill -g 1",
       # a pid that may come out empty or as 1
-      "kill $(pgrep -f server.py)",
       "kill -9 $(pgrep x || echo 1)",
-      "kill `cat run.pid`",
-      'kill "$pid"',
-      "kill -TERM $PID",
       'kill -- -"$pgid"',
       'kill -9 -"$(ps -o pgid= -p 123)"',
-      'pid=$(cat run.pid); kill "$pid"',
       'pkill -P "$parent"',
       "pkill -P $(pgrep -f run.sh)",
       "X=$(kill $(pgrep foo))",
-      "bash -c 'kill $(pgrep foo)'",
-      "eval 'kill -9 $pid'",
-      "timeout 5 kill $PID",
       # killall, every user's process, the default tmux server
       "killall node",
       "killall -9 python3",
@@ -1273,7 +1357,6 @@ class ProcessKillTests(KillTestCase):
       ),
       'ppid=$(ps -o ppid= -p 4321); pkill -P "${ppid:?}"',
       "ssh box \"pkill -f '^just check$' -P \\$(pgrep -f run.sh || echo 1)\"",
-      'ssh box "kill \\$(cat run.pid)"',
       'bash -c "pkill -P \\$(pgrep -f run.sh || echo 1)"',
       "pgrep -P 1 | xargs kill",
       "for pid in $(pgrep -P 1); do kill $pid; done",
@@ -1470,11 +1553,67 @@ class ProcessKillTests(KillTestCase):
         self.assert_allowed(command)
     self.assertIn("pid 1", self.judge("eval bash <<'EOF'\npkill -P 1\nEOF"))
 
+  def test_a_pid_that_does_no_harm_when_empty_passes(self):
+    for command in (
+      'kill "$pid"',
+      "kill -TERM $PID ${OTHER}",
+      "kill `cat run.pid`",
+      'kill -9 $(cat "$TMP/server.pid" 2>/dev/null) 2>/dev/null',
+      "kill $(sudo cat /run/app/app.pid) $(cat b.pid)",
+      'pid=$(cat run.pid); kill "$pid"',
+      "for p in $(cat a.pid); do kill $p; done",
+      "eval 'kill -9 $pid'",
+      "timeout 5 kill $PID",
+      "kill $(pgrep -f server.py)",  # as `pkill -f server.py`
+      "bash -c 'kill $(pgrep foo)'",
+      "pid=$(pgrep -f scripts/keepwarm | head -1); kill $pid",
+      'ssh box "kill \\$(cat run.pid)"',
+      "ssh box 'cd /srv && kill $(cat run.pid) && rm run.pid'",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(self.judge(command), "")
+        self.assert_judged_whole(command)
+
+  def test_a_pid_some_command_found_or_computed_does_not(self):
+    """Not the agent's for sure, or able to come out as 0 or 1."""
+    lookup = "ps aux | grep node | awk '{print $2}'"
+    for command in (
+      f"kill $({lookup})",
+      "kill $(lsof -ti :3000)",
+      "kill $(cat run.pid) $(lsof -ti :3000)",
+      "kill $(cat run.pid; pgrep node)",
+      "kill $(cat run.pid | head -1 || echo 1)",
+      "kill $(cat run.pid || echo 1)",
+      "kill $(cat list.txt)",
+      "kill $(pgrep node)",
+      "p=$(pgrep -f server | head -1); kill $p",
+      "kill $(pgrep -P $ppid)",
+      "kill $(pgrep -f scripts/keepwarm || echo 1)",
+      "kill $(pgrep -f scripts/keepwarm; lsof -t x)",
+      "kill $(echo 1)",
+      f"p=$({lookup}); kill $p",
+      f"p=$({lookup}); q=$p; kill $q",
+      f"export p=$({lookup}); bash -c 'kill $p'",
+      f'p=$({lookup}); ssh box "kill $p"',
+      "p=$(cat run.pid || echo 1); kill $p",
+      "kill ${pid:-1}",
+      "kill 1$pid",
+      "kill $1",
+      "kill -- -$pgid",
+      "kill -TERM -$(cat run.pid)",
+      'pkill -P "$pid"',
+      "pkill -P $(cat run.pid)",
+      "kill $pid 1",
+      "kill -9 $pid -1",
+    ):
+      with self.subTest(command=command):
+        self.assertIn("Blocked", self.judge(command))
+
   def test_the_message_names_the_unknown_value(self):
-    reason = decide("kill $(pgrep -f server.py)")
+    reason = decide("kill $(lsof -t server.log)")
     self.assertIn("$(...) is empty or unknown", reason)
     self.assertIn("`kill $(...)`", reason)
-    self.assertIn("$pid is empty or unknown", decide('kill "$pid"'))
+    self.assertIn("$pid is empty or unknown", decide('kill -- "-$pid"'))
     self.assertIn("pid 1", decide("kill -9 1"))
     self.assertIn("children of pid 1", decide("pkill -P 1"))
     self.assertIn("may print 1", decide("p=$(pgrep x || echo 1); kill ${p:?}"))

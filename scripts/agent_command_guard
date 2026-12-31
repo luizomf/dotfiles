@@ -10,11 +10,12 @@ to run instead:
 - secrets: output that would put a secret value in the transcript (`printenv
   KEY`, bare `env`, `security ... -w`, `systemd-creds decrypt`, `tmux
   show-environment`, `docker inspect`, `gh auth token`, reading `auth.json`, or
-  an env file whose settings look secret or can't be checked). Output that
-  never reaches the screen
-  passes: `X=$(security ... -w)`, `> file`, `| grep -oE '^[A-Za-z_]+='`,
-  `| wc`. `cut -d= -f1` and its sed and awk forms don't: they print whole every
-  line without `=`, such as those of a multi-line PEM key.
+  an env file whose settings look secret or can't be checked). When `ssh HOST`
+  would read the env file, HOST's own copy of this guard is asked. Output that
+  never reaches the screen passes: `X=$(security ... -w)`, `> file`,
+  `| grep -oE '^[A-Za-z_]+='`, `| wc`. `cut -d= -f1` and its sed and awk forms
+  don't: they print whole every line without `=`, such as those of a multi-line
+  PEM key.
 - shared checkouts (SHARED_CHECKOUTS): `git add -A`/`.`, `git commit -a`, a
   `git commit` without `-- <files>`, and `git stash`/`reset --hard`/`clean`/
   `restore .`/`pull|rebase|merge --autostash`, which sweep in, throw away or
@@ -25,9 +26,11 @@ to run instead:
   first. The refusal prints the recipe's command. Also a merge that would
   delete a local branch whose commits are on no remote.
 - processes: kills that reach past what the agent started: `kill` of pid 1 or
-  -1, or of a `$pid`/`$(...)` that could come out empty or as 1 (`${pid:?}`
-  passes, unless the value came from an `|| echo 1` fallback or a parent
-  pid); `pkill -P 1` (or an unknown parent), `-u`/`-U` with no pattern, `-v`,
+  -1, or of a `$(...)` or `$pid` that some command looked up (`${pid:?}`
+  passes, unless the value came from an `|| echo 1` fallback or a parent pid;
+  so do a pid file's content and a variable the guard knows nothing about,
+  since an empty pid kills nothing), or of a process group that could come out
+  empty; `pkill -P 1` (or an unknown parent), `-u`/`-U` with no pattern, `-v`,
   an empty pattern, a `-f` pattern that names no script, path or port, or a
   name pattern matching a session process (`tmux`, `node`, `python`...); a
   `pgrep` with those arguments feeding a kill; any `killall`; `tmux
@@ -543,6 +546,7 @@ def safe_jq(query: str) -> bool:
 class Leak:
   reason: str
   stream: str = "stdout"  # where the value goes
+  unchecked: bool = False  # an env file this hook couldn't read
 
 
 # A plain setting: `NAME=VALUE`, `export NAME=VALUE`, or one commented out.
@@ -815,7 +819,10 @@ def file_leak(  # noqa: C901
       what = f"an env file {env_message(word, cwd if checkable else None)}"
     else:
       what = "a credential file into the transcript"
-    return Leak(f"Blocked: `{name} {word}` prints {what}." + FILE_WAYS[kind])
+    return Leak(
+      f"Blocked: `{name} {word}` prints {what}." + FILE_WAYS[kind],
+      unchecked=kind == "env" and "can't check" in what,
+    )
   return None
 
 
@@ -873,6 +880,7 @@ READ_ONLY_COMMANDS = {
   "file", "diff", "tr", "column", "nl", "basename", "dirname", "realpath",
   "readlink", "date", "whoami", "hostname", "id", "uname", "which", "type",
   "command", "export", "set", "tree", "find", "sleep", "mkdir", "time",
+  "ps", "pgrep", "df", "du", "free", "uptime", "lsblk",
 }  # fmt: skip
 # Shell keywords: what follows them is the command.
 CONTROL_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until",
@@ -881,6 +889,8 @@ READ_ONLY_SUBCOMMANDS = {
   "git": {"status", "log", "diff", "show", "rev-parse", "ls-files", "remote",
           "describe", "blame", "grep", "shortlog"},
   "docker": {"ps", "images", "logs", "version", "info"},
+  "systemctl": {"cat", "status", "show", "is-active", "is-enabled", "is-failed",
+                "list-timers", "list-units", "list-unit-files"},
 }  # fmt: skip
 
 
@@ -909,6 +919,8 @@ def only_reads(words: list[str]) -> bool:  # noqa: PLR0911
   if not command or command[0] in {"for", "case", "select", "in"}:
     return True  # assignments, a loop header
   name, args = Path(command[0]).name, command[1:]
+  if name == "systemctl":  # `systemctl --user --no-pager cat x`
+    args = [w for w in args if w not in {"--user", "--no-pager"}]
   if name in READ_ONLY_SUBCOMMANDS:
     return bool(args) and args[0] in READ_ONLY_SUBCOMMANDS[name]
   if name not in READ_ONLY_COMMANDS:
@@ -1148,6 +1160,17 @@ def docker_leak(
   return None
 
 
+# `ssh` options that leave the host and the output alone.
+SSH_PLAIN_RE = re.compile(
+  r"-[nqTtx46]+|-o ?(?:ConnectTimeout|BatchMode|LogLevel|ServerAlive\w+)=\w+"
+)
+HOST_RE = re.compile(r"[A-Za-z0-9][\w.-]*")
+REMOTE_JUDGE = "~/dotfiles/scripts/agent_command_guard --judge-secrets"
+CLEARED = "agent_command_guard: no secret"
+ASK_TIMEOUT = 4  # seconds, of the hook's ten
+ASKED: list[str] = []
+
+
 def ssh_scripts(args: list[str], ctx: Any) -> list[str]:  # noqa: ANN401
   """What `ssh [options] host [options] command...` runs on the host.
 
@@ -1182,10 +1205,64 @@ def ssh_scripts(args: list[str], ctx: Any) -> list[str]:  # noqa: ANN401
 def ssh_leak(args: list[str], cwd: Path | None, ctx: Any) -> Leak | None:  # noqa: ANN401
   """A leak in the remote command reaches this command's output."""
   del cwd
-  for script in ssh_scripts(args, ctx):
+  scripts = ssh_scripts(args, ctx)
+  for script in scripts:
     if leak := nested(script, None):
-      return leak
+      host = plain_host(args)
+      cleared = leak.unchecked and ctx.pure and host and host_clears(host, *scripts)
+      return None if cleared else leak
   return None
+
+
+def plain_host(args: list[str]) -> str | None:
+  """HOST of an `ssh` whose options change neither where it goes nor how."""
+  rest = list(args)
+  while rest and rest[0].startswith("-"):
+    word, rest = rest[0], rest[1:]
+    if word == "-o" and rest:
+      word, rest = f"-o{rest[0]}", rest[1:]
+    if not SSH_PLAIN_RE.fullmatch(word):
+      return None
+  host = rest[0] if rest else ""
+  after = rest[1] if len(rest) > 1 else ""
+  return host if HOST_RE.fullmatch(host) and not after.startswith("-") else None
+
+
+@functools.cache
+def host_clears(host: str, *scripts: str) -> bool:
+  """Ask HOST's own copy of this guard about an env file only it can read.
+
+  It judges the scripts by these same rules, with its files. Only its explicit
+  answer counts: no guard there, an old one, an error or no reply in time all
+  leave the refusal standing. One question a command, since a hook that runs
+  out of time stops nothing.
+  """
+  if ASKED:
+    return False
+  ASKED.append(host)
+  ask = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2"]
+  ask += ["-o", "ClearAllForwardings=yes", "--", host, REMOTE_JUDGE]
+  try:
+    result = subprocess.run(  # noqa: S603
+      ask,
+      input=json.dumps(scripts),
+      capture_output=True,
+      text=True,
+      timeout=ASK_TIMEOUT,
+      check=False,
+    )
+  except (OSError, subprocess.SubprocessError, UnicodeError):
+    return False
+  return result.returncode == 0 and result.stdout.strip() == CLEARED
+
+
+def judge_for_caller() -> int:
+  """The other end of host_clears: scripts on stdin, the answer on stdout."""
+  scripts = json.load(sys.stdin)
+  # As one: what the first changes, the next can't vouch for.
+  if P is not None and scripts and judge_secrets("\n".join(scripts), HOME) is None:
+    print(CLEARED)
+  return 0
 
 
 def nested(script: str, cwd: Path | None, *, pure: bool = True) -> Leak | None:
@@ -1925,6 +2002,16 @@ KILL_WAY = (
   ' `ps -o pgid= -p "$pgid"` shows that group. If the wider kill is really'
   " meant, it's for the user to run."
 )
+# A `$(...)` whose pids are known to be the agent's, or judged elsewhere: it reads
+# one pid file (`cat run.pid`, `cat "$d/a.pid" 2>/dev/null`), or is a `pgrep`, which
+# note_pgrep judges as the pkill it amounts to.
+OWN_PIDS_RE = re.compile(
+  r"\s*(?:(?:sudo\s+)?(?:cat|head\s+-n?\s*1)\s+(?:--\s+)?"
+  r"[\"']?[\w./~@%+${}-]*pid[\w./@%+${}-]*[\"']?|"
+  r"pgrep\s[^;&|`]*(?:\|\s*(?:head|tail)\s+-n?\s*1)?)\s*(?:2>\s*/dev/null\s*)?",
+  re.IGNORECASE,
+)
+SIMPLE_VAR_RE = re.compile(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})")
 # The shell fills these in: never empty, never 1 in the agent's shell.
 SHELL_PIDS = {"!", "$", "BASHPID"}
 # A substitution that may print 0 or 1: an `|| echo 1` fallback, a parent pid
@@ -2046,6 +2133,8 @@ class KillScan:
   kills: bool = False  # it really signals something (not `kill -0`)
   kill_vars: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
   loops: dict[str, set[str]] = field(default_factory=lambda: {})  # noqa: PIE807
+  # Variables set from a command that isn't reading a pid file (`ps | awk`).
+  found: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
   # Whether this may run on macOS: here, or on whatever host `ssh` reaches.
   macos: bool = field(default_factory=lambda: sys.platform != "linux")
   order_only: bool = False  # judge only the order of pkill's and pgrep's options
@@ -2066,6 +2155,7 @@ def pid_value(
   bad: dict[str, str],
   *,
   plain: bool = False,
+  unknown_ok: bool = False,
 ) -> str | None:
   """What a pid (or `-P` value) may reach beyond the agent's own, or None.
 
@@ -2074,6 +2164,7 @@ def pid_value(
   come out empty or as 1. `${pid:?}` stops the shell on empty; `$!` and `$$`
   are always filled in. A variable set from a substitution that may print 1
   stays dangerous under `${pid:?}`, until `[ "$pid" -gt 1 ]` checks it.
+  `unknown_ok` is for a pid that does no harm when empty (harmless_if_empty).
   """
   risky = P.var_names(word) & shell.risky - shell.above_one()
   if risky:
@@ -2083,7 +2174,9 @@ def pid_value(
     )
   value, names = expand(word, shell)
   later = (shell.functions or shell.deferred) and "$(...)" not in names
-  if names and not (plain and later):  # a function or trap sets it first
+  if (
+    names and not unknown_ok and not (plain and later)
+  ):  # a function or trap sets it first
     return (
       f"{names} is empty or unknown here: if it comes out empty or as 1 (a run"
       " already gone, a `|| echo 1` fallback), the kill reaches far past what"
@@ -2093,6 +2186,28 @@ def pid_value(
   numbers = [str(int(p)) if re.fullmatch(r"-?\d+", p) else p for p in parts]
   hit = next((bad[p] for p in numbers if p in bad), None)
   return f"that's {hit}." if hit else None
+
+
+def harmless_if_empty(
+  word: str,
+  subs: list[str],
+  shell: Any,  # noqa: ANN401
+  scan: KillScan,
+) -> bool:
+  """Whether a pid the hook can't resolve can only miss, not reach further.
+
+  `kill` with an empty pid prints an error and signals nothing: tested in zsh,
+  bash, dash, ksh, busybox and the `kill` of macOS, procps and util-linux. (Not
+  so `kill -- -$pgid` or `pkill -P $pid`.) So a pid that is a plain variable or
+  a pid file's content passes, as `${pid:?}` does. One that some other command
+  looked up (`ps | awk`, `lsof -t`) may be anybody's, and stays refused.
+  """
+  names = P.var_names(word)
+  if re.search(r"[$`]", SIMPLE_VAR_RE.sub("", word.replace(P.SUBST, ""))):
+    return False  # `${pid:-1}`, `$1`
+  if word.count(P.SUBST) and not all(map(OWN_PIDS_RE.fullmatch, subs or [""])):
+    return False
+  return not names & (scan.found | shell.risky)
 
 
 def kill_call(args: list[str]) -> tuple[str | None, list[str]] | None:
@@ -2129,7 +2244,13 @@ def no_signal(signal: str | None) -> bool:
   return signal is not None and signal.upper() in {"0", "SIG0"}
 
 
-def kill_rule(args: list[str], shell: Any, sep: str) -> str | None:  # noqa: ANN401
+def kill_rule(
+  args: list[str],
+  shell: Any,  # noqa: ANN401
+  sep: str,
+  subs: list[str],
+  scan: KillScan,
+) -> str | None:
   call = kill_call(args)
   if call is None:
     return None
@@ -2141,7 +2262,9 @@ def kill_rule(args: list[str], shell: Any, sep: str) -> str | None:  # noqa: ANN
   for target in targets:
     if target.startswith("%"):
       continue  # a job of this shell
-    why = pid_value(target, shell, PID_TARGETS, plain=not target.startswith("-"))
+    plain = not target.startswith("-")
+    unknown_ok = plain and harmless_if_empty(target, subs, shell, scan)
+    why = pid_value(target, shell, PID_TARGETS, plain=plain, unknown_ok=unknown_ok)
     if why:
       return f"Blocked: `kill {show(args)}`: {why}" + KILL_WAY
   return None
@@ -2448,10 +2571,12 @@ def remote_env(shell: Any) -> dict[str, str]:  # noqa: ANN401
   return {**REMOTE_ENV, **own}
 
 
-def kill_words(  # noqa: C901, PLR0911, PLR0912
+def kill_words(  # noqa: C901, PLR0911, PLR0912, PLR0913
   words: list[str],
+  subs: list[str],
   shell: Any,  # noqa: ANN401
   ctx: Any,  # noqa: ANN401
+  *,
   sep: str,
   scan: KillScan,
 ) -> str | None:
@@ -2477,7 +2602,7 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     scan.kills = True
     scan.kill_vars |= {n for w in args for n in P.var_names(w)}
   if name == "kill":
-    return kill_rule(args, shell, sep)
+    return kill_rule(args, shell, sep, subs, scan)
   if name == "pkill":
     return pkill_rule(args, shell)
   if name in {"killall", "killall5"}:
@@ -2496,7 +2621,9 @@ def kill_words(  # noqa: C901, PLR0911, PLR0912
     name, args = "ssh", args[1:]
   if name == "sshpass":
     rest = skip_options(args, {"-p", "-f", "-d", "-P"})
-    return kill_words(rest, shell, ctx, sep, scan) if rest else None
+    if not rest:
+      return None
+    return kill_words(rest, subs, shell, ctx, sep=sep, scan=scan)
   if name == "ssh":
     here, scan.macos = scan.macos, True
     for script in ssh_scripts(args, ctx):
@@ -2608,6 +2735,18 @@ def track_risky(words: list[str], subs: list[str], shell: Any) -> None:  # noqa:
       shell.above.discard(name)
     else:
       shell.risky.discard(name)
+
+
+def track_found(words: list[str], subs: list[str], scan: KillScan) -> None:
+  """Note the variables that hold what some command found (`p=$(lsof -t x)`),
+  and copies of those. Never forgotten: which assignment came last isn't worth
+  a mistake here."""
+  inner = words[1:] if words[0] in P.ASSIGNERS else words
+  pairs = [w.split("=", 1) for w in inner if P.ASSIGNMENT_RE.match(w)]
+  text = " ".join(value for _, value in pairs)
+  looked_up = P.SUBST in text and not all(map(OWN_PIDS_RE.fullmatch, subs or [""]))
+  if looked_up or P.var_names(text) & scan.found:
+    scan.found |= {name.rstrip("+") for name, _ in pairs}
 
 
 def note_pgrep(
@@ -2740,7 +2879,8 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
       track_kill_test(shell, commands, n, part)
     elif words:
       track_risky(words, subs, shell)
-      if reason := kill_words(words, shell, ctx, sep, scan):
+      track_found(words, subs, scan)
+      if reason := kill_words(words, subs, shell, ctx, sep=sep, scan=scan):
         return reason
     if sep != "&&" and not (is_test and sep == "||"):
       shell.chain_guards = set()
@@ -2872,6 +3012,8 @@ def decide(data: dict[str, Any]) -> str | None:
 
 
 def main() -> int:
+  if sys.argv[1:] == ["--judge-secrets"]:
+    return judge_for_caller()
   try:
     payload: object = json.load(sys.stdin)
   except (json.JSONDecodeError, OSError, UnicodeDecodeError):
