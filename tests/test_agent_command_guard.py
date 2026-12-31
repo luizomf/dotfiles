@@ -1616,6 +1616,7 @@ class ProcessKillTests(KillTestCase):
       "kill $(sudo cat /var/run/x.pid)",
       "kill $(cat /proc/$PPID/pid)",
       "kill $PPID",
+      "p=$PPID; kill $p",
       "kill $(pgrep -lf scripts/keepwarm)",
       "kill $(pgrep -f scripts/keepwarm -c)",
       "kill $(pgrep --list-full -f scripts/keepwarm)",

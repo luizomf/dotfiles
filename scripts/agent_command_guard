@@ -2801,7 +2801,8 @@ def track_found(words: list[str], subs: list[str], scan: KillScan) -> None:
   names = {m[1] for m in sets}
   text = " ".join(m[2] for m in sets)
   looked_up = P.SUBST in text and not all(map(OWN_PIDS_RE.fullmatch, subs or [""]))
-  if looked_up or P.var_names(text) & (scan.found | scan.from_pgrep):
+  sources = scan.found | scan.from_pgrep | SHELL_NUMBERS
+  if looked_up or P.var_names(text) & sources:
     scan.found |= names
   elif any(sub.split()[:1] == ["pgrep"] for sub in subs):
     scan.from_pgrep |= names
