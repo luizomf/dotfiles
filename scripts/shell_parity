@@ -20,7 +20,6 @@ Test: python3 -m unittest tests.test_shell_parity
 
 from __future__ import annotations
 
-import json
 import os
 import pty
 import re
@@ -55,17 +54,12 @@ PROBE = (
   f'print -r -- "{MARK} names ${{(kj.,.)parameters[(R)*export*]}}"'
 )
 TIMEOUT = 60
+ASKED = "--compare"  # PATH NAMES: what a command got here, from another host
 
 
 class Shell(TypedDict):
   path: list[str]
   names: set[str]
-
-
-class Snapshot(TypedDict):
-  commands: dict[str, str]
-  names: list[str]
-  allowed: list[str]  # names only the terminal has, on purpose
 
 
 def give_up(why: str) -> NoReturn:
@@ -165,34 +159,18 @@ def differences(
   return lines
 
 
-def snapshot() -> Snapshot:
-  """This host's terminal: its commands, its variables' names, and which of
-  those are the system's login profile or private."""
+def drift(shells: dict[str, Shell]) -> int:
+  """How many differences each shell has from this host's terminal, printed."""
   # -li as a terminal opens it; -c only carries the question.
   terminal = parse(on_a_terminal([zsh(), "-lic", PROBE], bare(BARE_PATHS[0])))
   allowed = command(PROBE, "-lc")["names"] | command(PRIVATE + PROBE)["names"]
-  return {
-    "commands": commands(terminal["path"]),
-    "names": sorted(terminal["names"]),
-    "allowed": sorted(allowed),
-  }
-
-
-def ask(host: str, flag: str) -> Snapshot:
-  result = subprocess.run(  # noqa: S603
-    ["ssh", "-n", "-o", "BatchMode=yes", host, f"shell_parity {flag}"],  # noqa: S607
-    capture_output=True,
-    text=True,
-    timeout=2 * TIMEOUT,
-    check=True,
-  )
-  return json.loads(result.stdout)
-
-
-def report(title: str, lines: list[str]) -> int:
-  for line in lines:
-    print(f"shell_parity: {title}: {line}")
-  return len(lines)
+  mine, wrong = commands(terminal["path"]), 0
+  for title, other in shells.items():
+    names = terminal["names"] - other["names"]
+    for line in differences(mine, commands(other["path"]), names, allowed):
+      print(f"shell_parity: {title}: {line}")
+      wrong += 1
+  return wrong
 
 
 def main() -> int:
@@ -200,36 +178,22 @@ def main() -> int:
   if arguments in (["-h"], ["--help"]):
     print((__doc__ or "").split("\nTest:")[0].strip())
     return 0
-  if arguments == ["--snapshot"]:  # what a HOST's own terminal is, for the caller
-    print(json.dumps(snapshot()))
-    return 0
-  if arguments == ["--plain"]:  # what this very shell got
-    path = os.environ.get("PATH", "").split(":")
-    plain = Snapshot(commands=commands(path), names=sorted(os.environ), allowed=[])
-    print(json.dumps(plain))
-    return 0
+  if arguments[:1] == [ASKED] and len(arguments) == 3:  # noqa: PLR2004
+    path, names = arguments[1:]
+    asked = Shell(path=path.split(":"), names=set(names.split(",")))
+    return 1 if drift({"ssh to here": asked}) else 0
   if len(arguments) > 1 or (arguments and arguments[0].startswith("-")):
     print("shell_parity: takes one HOST at most (see --help)", file=sys.stderr)
     return 2
-  here = snapshot()
-  names, allowed = set(here["names"]), set(here["allowed"])
-  wrong = 0
-  for path in BARE_PATHS:
-    other = command(PROBE, path=path)
-    lines = differences(
-      here["commands"], commands(other["path"]), names - other["names"], allowed
-    )
-    wrong += report(f"zsh -c from PATH={path}", lines)
+  wrong = drift({f"zsh -c from PATH={p}": command(PROBE, path=p) for p in BARE_PATHS})
   if arguments:
-    host = arguments[0]
-    there, plain = ask(host, "--snapshot"), ask(host, "--plain")
-    lines = differences(
-      there["commands"],
-      plain["commands"],
-      set(there["names"]) - set(plain["names"]),
-      set(there["allowed"]),
-    )
-    wrong += report(f"ssh {host}", lines)
+    # The host's shell says what it got before anything (a pyenv shim) adds to it.
+    question = f'shell_parity {ASKED} "$PATH" "${{(kj.,.)parameters[(R)*export*]}}"'
+    ssh = ["ssh", "-n", "-o", "BatchMode=yes", "--", arguments[0], question]
+    result = subprocess.run(ssh, timeout=2 * TIMEOUT, check=False)  # noqa: S603
+    if result.returncode not in {0, 1}:
+      give_up(f"{arguments[0]} didn't answer")
+    wrong += result.returncode
   if wrong == 0:
     print("shell_parity: commands and terminal get the same environment")
   return 1 if wrong else 0
