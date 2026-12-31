@@ -45,7 +45,7 @@ main() {
   setopt nounset pipefail
 
   # shellcheck disable=SC1091
-  . "${HOME}/dotfiles/zsh/config/aliases"
+  . "${HOME}/dotfiles/config/shell/aliases.sh"
 
   local model="${MODEL:?'Variable $MODEL not found'}"
   local prompt=""

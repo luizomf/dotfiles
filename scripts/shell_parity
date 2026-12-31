@@ -12,8 +12,8 @@ also what `ssh HOST CMD` runs, and compares:
 - the names of the exported variables. Values are never read: some are keys.
 
 What differs on purpose is listed below, with the reason. The rest is a
-directory or a variable set only for the prompt (zsh/config/exports): move it to
-config/shell, which every shell reads.
+directory or a variable set only for the prompt (zsh/config/exports, or
+config/shell/exports.sh): move it to config/shell/env.sh, which every shell reads.
 
 Test: python3 -m unittest tests.test_shell_parity
 """

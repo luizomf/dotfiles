@@ -1,0 +1,13 @@
+# shellcheck shell=bash
+# vim: set filetype=bash :
+# shellcheck disable=SC2016 # expanded at each prompt, not now
+
+# Sofya learns from these where a command begins and how it ended, as in its server/src/bashenv, also inside another shell
+if [[ ${PROMPT_COMMAND[*]}$PS0 != *'133;'* ]]; then
+  PS0+='\e]133;C\a'
+  mark='(\builtin printf "\e]133;D;%s\a\e]133;A;redraw=last\a" "$?"; if [[ $- == *H* && ${histchars-!} == !* ]]; then'
+  mark+=' \builtin printf "\e]7501;state=clear:id=sofya/expands\a"; fi) >&2'
+  PROMPT_COMMAND+=()
+  if [[ ${#PROMPT_COMMAND[@]} == 0 ]]; then PROMPT_COMMAND[1]=$mark; else PROMPT_COMMAND+=("$mark"); fi
+  unset mark
+fi

@@ -1,0 +1,11 @@
+# shellcheck shell=bash
+# vim: set filetype=bash :
+
+# Everything about bash's history is here. ~/.bashrc.local (this host's own, not
+# in git) may point it somewhere else.
+HISTSIZE=100000 HISTFILESIZE=100000 HISTCONTROL=ignoreboth
+shopt -s histappend
+# shellcheck disable=SC1090,SC1091
+[[ ! -r $HOME/.bashrc.local ]] || . "$HOME/.bashrc.local"
+# All the windows share it. Kept when this is read again, with what was added since.
+[[ ${PROMPT_COMMAND[*]} == *'history -a'* ]] || PROMPT_COMMAND=('history -a; history -n')

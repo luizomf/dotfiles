@@ -229,7 +229,8 @@ else
     require_new_toolchain_dir "$NVM_DIR"
     # nvm requires an explicit non-default install directory to exist first.
     mkdir -p "$NVM_DIR"
-    run_remote_script /bin/bash \
+    # PROFILE: nvm would append to the shell files, which the shared ones replace.
+    PROFILE=/dev/null run_remote_script /bin/bash \
       https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh
   fi
 
@@ -263,6 +264,8 @@ mkdir -p "$HOME/.config"
 backup_and_link "$REPO_DIR/zsh/.zshrc" "$HOME/.zshrc"
 backup_and_link "$REPO_DIR/zsh/.zprofile" "$HOME/.zprofile"
 backup_and_link "$REPO_DIR/zsh/.zshenv" "$HOME/.zshenv"
+backup_and_link "$REPO_DIR/bash/.bashrc" "$HOME/.bashrc"
+backup_and_link "$REPO_DIR/bash/.bash_profile" "$HOME/.bash_profile"
 backup_and_link "$REPO_DIR/zsh/config/omtheme.zsh-theme" \
   "$ZSH_CUSTOM/themes/omtheme.zsh-theme"
 
@@ -375,6 +378,8 @@ required_links=(
   "$HOME/.zshrc"
   "$HOME/.zprofile"
   "$HOME/.zshenv"
+  "$HOME/.bashrc"
+  "$HOME/.bash_profile"
   "$HOME/.gitconfig"
   "$HOME/.tmux.conf"
   "$HOME/.vimrc"
@@ -425,7 +430,7 @@ fi
 
 printf '\n%s\n' \
   "Instalação automática concluída." \
-  "Abra um novo terminal para carregar o Zsh e os novos caminhos."
+  "Abra um novo terminal para carregar o shell e os novos caminhos."
 
 if [[ -d "$BACKUP_DIR" ]]; then
   loginfo "Backups salvos em $BACKUP_DIR"

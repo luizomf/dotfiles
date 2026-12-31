@@ -1,0 +1,25 @@
+# How bash reads the keys: the vi mode's sign, completion, the arrows. Only bash
+# loads it (bind -f), so other readline programs stay as they were.
+$include /etc/inputrc
+set editing-mode vi
+set show-mode-in-prompt on
+set vi-ins-mode-string "\1\e[32m\2❯ \1\e[0m\e[6 q\2"
+set vi-cmd-mode-string "\1\e[31m\2❮ \1\e[0m\e[2 q\2"
+set keyseq-timeout 300
+
+set show-all-if-ambiguous on
+set completion-ignore-case on
+set colored-stats on
+set colored-completion-prefix on
+set menu-complete-display-prefix on
+set page-completions off
+
+set keymap vi-insert
+"jj": vi-movement-mode
+Tab: menu-complete
+"\e[Z": menu-complete-backward
+"\e[A": history-search-backward
+"\e[B": history-search-forward
+set keymap vi-command
+"\e[A": history-search-backward
+"\e[B": history-search-forward

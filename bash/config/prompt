@@ -1,0 +1,19 @@
+# shellcheck shell=bash
+# vim: set filetype=bash :
+
+# The prompt of zsh/config/omtheme.zsh-theme. The sign of the vi mode, on the
+# second line, comes from bash/inputrc.
+# shellcheck disable=SC2034 # read by a virtualenv's activate
+VIRTUAL_ENV_DISABLE_PROMPT=1
+_om_prompt_git() {
+  local branch dirty=
+  branch=$(git symbolic-ref --quiet --short HEAD 2> /dev/null || git rev-parse --short HEAD 2> /dev/null) || return
+  [[ -z $(git status --porcelain --ignore-submodules=dirty 2> /dev/null | head -1) ]] || dirty=$'\001\e[31m\002 ✱'
+  printf '\001\e[94m\002❴%s%s\001\e[94m\002❵ ' "$branch" "$dirty"
+}
+_om_prompt_end() {
+  local code=$1
+  [[ -z ${VIRTUAL_ENV-} ]] || printf '\001\e[96m\002❴%s❵ ' "${VIRTUAL_ENV##*/}"
+  ((code == 0)) || printf '\001\e[31m\002❴✖ %s❵ ' "$code"
+}
+PS1='${SSH_CONNECTION:+[SSH] }\[\e[34m\]\u\[\e[0m\]@\[\e[34m\]\h\[\e[0m\]:\[\e[95m\]\W\[\e[0m\]\$ $(code=$?; _om_prompt_git; _om_prompt_end $code)\[\e[0m\]\n'

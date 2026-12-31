@@ -1,0 +1,30 @@
+# shellcheck shell=bash
+# vim: set filetype=bash :
+
+# What oh-my-zsh gives zsh.
+export LSCOLORS=Gxfxcxdxbxegedabagacad
+if [[ $OSTYPE == darwin* ]]; then alias ls='ls -G'; else alias ls='ls --color=auto'; fi
+alias l='ls -lah' la='ls -lAh' ll='ls -lh' lsa='ls -lah' md='mkdir -p' ...='cd ../..' ....='cd ../../..'
+alias grep='grep --color=auto --exclude-dir={.bzr,CVS,.git,.hg,.jj,.sl,.svn,.idea,.tox,.venv,venv}'
+
+# A few of its git aliases.
+alias g='git'
+alias ga='git add'
+alias gaa='git add --all'
+alias gst='git status'
+alias gd='git diff'
+alias gds='git diff --staged'
+alias gc='git commit --verbose'
+alias gcmsg='git commit --message'
+alias gco='git checkout'
+alias gcb='git checkout -b'
+alias gsw='git switch'
+alias gl='git pull'
+alias gp='git push'
+alias glo='git log --oneline --decorate'
+alias glog='git log --oneline --decorate --graph'
+alias glol='git log --graph --pretty="%Cred%h%Creset -%C(auto)%d%Creset %s %Cgreen(%ar) %C(bold blue)<%an>%Creset"'
+
+# The bash forms of the shared aliases that name zsh.
+alias zs='. ~/.bashrc'
+alias brewupdate='brew update ; brew upgrade ; brew cleanup'

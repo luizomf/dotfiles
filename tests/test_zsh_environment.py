@@ -207,6 +207,8 @@ class ZshEnvironmentTests(unittest.TestCase):
       config.mkdir(parents=True)
       for name in ("config", "functions", "exports", "aliases", "keybinds"):
         (config / name).write_text("")
+      (home / "dotfiles/config").mkdir()
+      (home / "dotfiles/config/shell").symlink_to(REPO / "config/shell")
       env = home / ".env"
       env.mkdir()
       (env / ".env.proxy").write_text("LOADED=new\n")
@@ -245,6 +247,8 @@ class ZshEnvironmentTests(unittest.TestCase):
         config.mkdir(parents=True)
         for name in ("config", "functions", "exports", "aliases", "keybinds"):
           (config / name).write_text("LOADED_CONFIG=yes\n")
+        (home / "dotfiles/config").mkdir()
+        (home / "dotfiles/config/shell").symlink_to(REPO / "config/shell")
         (home / ".env").write_text("LOADED_ENV=yes\n")
         title = home / "dotfiles/scripts/title"
         title.parent.mkdir()

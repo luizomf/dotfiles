@@ -1,0 +1,23 @@
+# shellcheck shell=bash
+# shellcheck disable=SC1090,SC1091
+# vim: set filetype=bash :
+
+# Shell functions and completions of the toolchains, as zsh/config/exports does.
+for _om_brew in /opt/homebrew /home/linuxbrew/.linuxbrew; do
+  [[ -x $_om_brew/bin/brew ]] || continue
+  eval "$("$_om_brew/bin/brew" shellenv bash)"
+  [[ ! -r $_om_brew/etc/profile.d/bash_completion.sh ]] || . "$_om_brew/etc/profile.d/bash_completion.sh"
+  break
+done
+unset _om_brew
+
+# --no-rehash: many shells opening at once would race for pyenv's lock.
+! command -v pyenv > /dev/null || eval "$(pyenv init - --no-rehash bash)"
+[[ ! -f $HOME/.local/bin/env ]] || . "$HOME/.local/bin/env"
+
+export NVM_DIR="$HOME/.nvm"
+[[ ! -s $NVM_DIR/nvm.sh ]] || . "$NVM_DIR/nvm.sh"
+[[ ! -s $NVM_DIR/bash_completion ]] || . "$NVM_DIR/bash_completion"
+
+# The toolchains put themselves first: back to the shared order.
+. "$HOME/dotfiles/config/shell/path.sh"
