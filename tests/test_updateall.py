@@ -95,7 +95,8 @@ class UpdateAllTests(unittest.TestCase):
     marker, purelib = self.home / "EXTERNALLY-MANAGED", self.home / "site-packages"
     python = self.bin / "python3"
     python.write_text(f'#!/bin/sh\nprintf "%s\\n" "{marker}" "{purelib}" /user/site\n')
-    install = "uv pip install --quiet --upgrade --only-binary :all: --python python3"
+    install = "uv pip install --quiet --upgrade --only-binary :all:"
+    install += f" --python {python}"
     for case, expected in (
       ("distro", []),
       ("own", [f"{install} pillow pyyaml"]),

@@ -66,7 +66,9 @@ print(site.getusersitepackages())')}")
     print -r -- "skipped: python3 here is the system's; use its packages"
     return 0
   fi
-  uv pip install --quiet --upgrade --only-binary :all: --python python3 $target "$@"
+  # By its path: for the bare name uv wants a virtualenv.
+  uv pip install --quiet --upgrade --only-binary :all: \
+    --python "${commands[python3]}" $target "$@"
 }
 
 trap 'print -u2 -r -- "updateall: stopped at: $current. Later steps did not run; run updateall again."; exit 130' INT TERM
