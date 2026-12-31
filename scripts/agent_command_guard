@@ -339,6 +339,11 @@ def try_load() -> Any:  # noqa: ANN401
 
 
 P: Any = try_load()
+# A word that is a variable and nothing else: `$X`, `"${X}"`, `"${X[@]}"`.
+WHOLE_VAR_RE = re.compile(
+  "(?P<quote>\ufdd2)?\\$(?:(?P<name>[A-Za-z_]\\w*)"
+  "|\\{(?P<braced>[A-Za-z_]\\w*)(?P<all>\\[[@*]\\])?\\})\ufdd3?"
+)
 
 
 def show(words: list[str]) -> str:
@@ -362,6 +367,55 @@ def same_path(a: Path, b: Path) -> bool:
     return a.samefile(b)
   except OSError:
     return os.path.normpath(a) == os.path.normpath(b)
+
+
+# --- commands kept in variables -------------------------------------------------
+
+
+def spell_out(  # noqa: C901
+  commands: list[tuple[list[str], str]],
+) -> list[tuple[list[str], str]]:
+  """Read `G="git add"; $G -A` as `git add -A`, `A=(kill 1); "${A[@]}"` as `kill 1`.
+
+  bash splits an unquoted variable into words, so one may hold a command, its
+  options or several files. What goes in is the text of the assignment, never
+  the value: `$KEY` stays `$KEY`, or a refusal could show a secret. Only what
+  is assigned here from plain text counts: `$pid` from a `$(...)` stays.
+  """
+  known: dict[str, list[str]] = {}
+  out: list[tuple[list[str], str]] = []
+  for raw, sep in commands:
+    scripts = any(Path(w).name in {"eval", *P.SHELLS} for w in raw)
+    words: list[str] = []
+    for word in raw:
+      match = WHOLE_VAR_RE.fullmatch(P.marked(word))
+      texts = known.get(match["name"] or match["braced"]) if match else None
+      if match is None or texts is None:
+        words.append(word)
+      elif match["quote"] and not match["all"]:
+        text = f"{P.DQ}{' '.join(map(P.marked, texts))}{P.DQ_END}"
+        words.append(P.Word(text) if scripts else word)
+      elif len(texts) > 1 or texts[0][:1] == "-" or starts_command(words):
+        words += texts
+      else:
+        words.append(word)
+    out.append((words, sep))
+    for n, word in enumerate(raw):
+      if P.ASSIGNMENT_RE.match(word):
+        name, text = P.marked(word).split("=", 1)
+        texts = getattr(word, "items", None)
+        if texts is None:
+          texts = [P.Word(one) for one in P.QUOTE_MARKS_RE.sub("", text).split()]
+        known[name] = texts
+        if not texts or P.SUBST in word or P.MKTEMP in word:
+          del known[name]
+      elif n and raw[0] in {"for", "select", "read", "unset", "mapfile"}:
+        known.pop(word, None)
+  return out
+
+
+def starts_command(before: list[str]) -> bool:
+  return not P.unwrap([w for w in before if w not in P.KEYWORDS | {"("}])
 
 
 # --- where a command's output goes ---------------------------------------------
@@ -1365,7 +1419,7 @@ def judge_secrets(  # noqa: C901, PLR0912, PLR0915
   ctx = P.Scan()
   ctx.ask = False
   ctx.pure = pure
-  commands: list[tuple[list[str], str]] = P.split_commands(command, ctx)
+  commands = spell_out(P.split_commands(command, ctx))
   queue = top_level_subs(ctx.subs)
   shell = P.Shell(cwd)
   pipeline: list[tuple[list[str], list[str]]] = []  # (words, their substitutions)
@@ -1376,8 +1430,7 @@ def judge_secrets(  # noqa: C901, PLR0912, PLR0915
     count = sum(w.count(P.SUBST) for w in raw)
     subs, queue = queue[:count], queue[count:]
     part = P.segment(raw, shell)
-    if part.opens:
-      shell.subshells.append(shell.cwd)
+    shell.subshells += [shell.cwd] * part.opens
     groups += [[] for _ in range(openers(raw))]
     if part.words:
       words = [part.words[0].lstrip("("), *part.words[1:]]
@@ -2020,6 +2073,8 @@ def unpushed_merge_rule(words: list[str], shell: Any, command: str) -> str | Non
   unknown = unknown or target.startswith("-")  # an option, for the gh below
   if "--delete-branch" not in post.names() or unknown or "push" in command:
     return None
+  if "--web" in post.names():
+    return None  # it only opens the browser
   view = ["gh", "pr", "view", *([target] if target else []), "--json"]
   view += ["headRefName,url", "-q", '.headRefName + " " + .url']
   branch, _, url = output_of(view, shell.cwd).partition(" ")
@@ -2064,7 +2119,10 @@ SHELL_NUMBERS = {
   "PPID", "UID", "EUID", "GID", "EGID", "GROUPS", "RANDOM", "SECONDS", "LINENO",
   "OPTIND", "SHLVL",
 }  # fmt: skip
-SIMPLE_VAR_RE = re.compile(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})")
+# `$X`, `${X}`, `${X[@]}`, and zsh's `${(f)X}` and `${=X}`.
+SIMPLE_VAR_RE = re.compile(
+  r"\$(?:[A-Za-z_]\w*|\{(?:\([^()]*\)|[=~]+)?[A-Za-z_]\w*(?:\[[^\]]*\])?\})"
+)
 # The shell fills these in: never empty, never 1 in the agent's shell.
 SHELL_PIDS = {"!", "$", "BASHPID"}
 # A substitution that may print 0 or 1: an `|| echo 1` fallback, a parent pid
@@ -2491,12 +2549,12 @@ def pkill_rule(  # noqa: C901, PLR0911, PLR0912
         continue
       return (
         f"Blocked: {shown}: it matches every command line that contains"
-        f" `{pattern}`, other agents' runs included (anchoring doesn't make it"
+        f" `{word}`, other agents' runs included (anchoring doesn't make it"
         " yours). Name your own script, path or port (`pkill -f"
         " scripts/run-tests.sh`, `pkill -f 'http.server 8765'`), or better:" + KILL_WAY
       )
     if not re.sub(r"[\^$.*+?()\[\]{}\\|]", "", pattern):
-      return f"Blocked: {shown}: `{pattern}` matches every process name." + KILL_WAY
+      return f"Blocked: {shown}: `{word}` matches every process name." + KILL_WAY
     if (name := session_name(pattern, flags)) and "P" not in values:
       return (
         f"Blocked: {shown}: `{pattern}` matches every `{name}` process: the"
@@ -2902,7 +2960,7 @@ def judge_kills(  # noqa: C901, PLR0912, PLR0913
   top = scan is None
   scan = scan or KillScan()
   ctx = P.Scan(bodies=list(bodies or ()))
-  commands = P.split_commands(JOBS_RE.sub("$!", command), ctx)
+  commands = spell_out(P.split_commands(JOBS_RE.sub("$!", command), ctx))
   feeds: dict[int, bool | frozenset[str]] = {}
   indices = top_level_indices(ctx.subs)
   for raw, _ in commands:
@@ -2967,7 +3025,7 @@ def judge_rules(command: str, cwd: Path | None) -> str | None:  # noqa: C901
   """Git and gh rules, command by command, following `cd` and subshells."""
   ctx = P.Scan()
   shell = P.Shell(cwd)
-  commands = P.split_commands(command, ctx)
+  commands = spell_out(P.split_commands(command, ctx))
   queue = top_level_subs(ctx.subs)
   for raw, _sep in commands:
     count = sum(w.count(P.SUBST) for w in raw)
@@ -2976,8 +3034,7 @@ def judge_rules(command: str, cwd: Path | None) -> str | None:  # noqa: C901
       if reason := judge_rules(sub, shell.cwd):
         return reason
     part = P.segment(raw, shell)
-    if part.opens:
-      shell.subshells.append(shell.cwd)
+    shell.subshells += [shell.cwd] * part.opens
     words: list[str] = part.words
     inner: list[str] = P.unwrap(words) if words else []
     name = Path(inner[0]).name if inner else ""

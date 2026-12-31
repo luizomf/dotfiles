@@ -10,11 +10,21 @@ mounted volume, prints a deny decision whose reason tells the agent what to do
 instead. An anti-accident guard, not a sandbox: it reads the command without
 running it, and lets through what it can't tie to a protected path.
 
+It can't know which shell will run the text, so it follows it as bash, where an
+unquoted `$X` splits into words and globs, and as zsh, where it stays one word
+(`World`), and refuses what is dangerous in either. It follows values through
+arrays, `set --`, loops (each turn is judged), `read`, `mapfile`, functions and
+their arguments, `eval`, `bash -c`, `xargs` and the output of `echo`, `printf`
+and a few more. Out of its sight: what `ssh`, `docker` or a script file runs,
+other programs' output, and the branch an `if` would take.
+
 An expansion it can't resolve (an unset `$VAR`, a `$(...)`) is assumed empty,
-the case that turns `"$DIR"/*` into `/*`. `${VAR:?}`, a preceding
-`: "${VAR:?}"`, `[ -n "$VAR" ] &&`, `[ -z "$VAR" ] && exit` or `set -u` make
-the shell stop on an empty value, so those pass. Loop and `read` variables,
-`$(mktemp ...)` and function arguments count as non-empty.
+the case that turns `"$DIR"/*` into `/*`. A `$(...)` it can resolve is judged
+both ways: `$(cd build && pwd)` prints nothing when there's no `build`.
+`${VAR:?}`, a preceding `: "${VAR:?}"`, `[ -n "$VAR" ] &&`,
+`[ -z "$VAR" ] && exit` or `set -u` make the shell stop on an empty value, so
+those pass. A loop or `read` variable with no known value, `$(mktemp ...)` and
+the arguments of a function nothing here calls count as non-empty.
 """
 
 from __future__ import annotations
@@ -23,10 +33,17 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
+
+if TYPE_CHECKING:
+  from collections.abc import Iterator
+
+Commands = list[tuple[list[str], str]]  # each with the separator that follows it
 
 HOMES = {Path.home(), Path.home().resolve()}
 HOME = Path.home()
@@ -73,11 +90,11 @@ PROTECTED = (
 )
 GLOB_PROTECTED = PROTECTED - TEMP_DIRS
 SEPARATORS = {";", "&&", "||", "|", "&", ";;", "|&", ";&", ";;&"}
-ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(.*)$", re.DOTALL)
 EXPANSION_RE = re.compile(
   r"\$\{((?:[^{}]|\{[^{}]*\})*)\}"  # ${...}
-  r"|\$([A-Za-z_][A-Za-z0-9_]*|[0-9]|[@*#?$!-])"  # $X $1 $@
+  r"|\$=?([A-Za-z_][A-Za-z0-9_]*|[0-9]|[@*#?$!-])"  # $X $1 $@, zsh's $=X
 )
 HEREDOC_RE = re.compile(
   r"<<(-?)[ \t]*\\?(?:'([^'\n]*)'|\"([^\"\n]*)\"|([^\s'\"<>;&|()0-9][^\s'\"<>;&|()]*))"
@@ -88,7 +105,31 @@ GUARDED = "\0guarded\0"  # a value the shell guarantees non-empty, or aborts on
 SUBST = "${__agent_guard_subst__}"  # stands in for $(...) and `...`
 MKTEMP = "${__agent_guard_mktemp__}"  # $(mktemp ...): a fresh path, or set -e stops
 ANSI = "__agent_guard_ansi__"  # stands in for $'...'
+# What shlex drops and an expansion needs: marks around quoted text, the text of
+# a $'...' (in hex), which `ctx.inner` a placeholder stands for, an array's list.
+# They ride in `Word.marked`; the word itself is the plain text without them.
+SQ, SQ_END, DQ, DQ_END, HEX, HEX_END, SUB, SUB_END, LIST, LIST_END = map(
+  chr, range(0xFDD0, 0xFDDA)
+)
+MARK_RE = re.compile("[\ufdd0-\ufdef]")
+QUOTE_MARKS_RE = re.compile(f"[{SQ}{SQ_END}{DQ}{DQ_END}{LIST}{LIST_END}]")
+PLAIN_TEXT_RE = re.compile("[^$\\\\\ufdd0-\ufdef]+")
+PLAIN_WORD_RE = re.compile(r"[\w./:@%+=,-]+")  # nothing in it to expand
+QUOTED_RE = re.compile(f"{SQ}[^{SQ_END}]*{SQ_END}|{DQ}[^{DQ_END}]*{DQ_END}")
+KEY_RE = re.compile(r"\[([^\]\s]+)\]")
+SUB_RE = re.compile(f"{SUB}(\\d+){SUB_END}")
+HEX_RE = re.compile(f"{HEX}([0-9a-f]*){HEX_END}")
+LIST_HEAD_RE = re.compile(r"(?:^|[\s;&|(])[A-Za-z_]\w*\+?=$")
+DEFINES_RE = re.compile(r"[\w-]+\s*\(\)|function\s+[\w-]+(?:\s*\(\))?")
+# What may stand before a command: `then`, `!`, `{`, `f() {`.
+BEFORE_RE = re.compile(
+  r"(?:(?:then|do|else|if|elif|while|until|time|[!{])(?!\S)"
+  rf"|(?:{DEFINES_RE.pattern})\s*\{{(?!\S))\s*"
+)
+CLOSES_RE = re.compile(r"\s*\)")
+COMMAND_MAX = 400  # characters of a command `Place` reads: its first and last ones
 FUNCTION_HEAD_RE = re.compile(r"[A-Za-z_][\w-]*\(\)")
+UNSET = "__agent_guard_unset__"  # a name nothing sets
 POSITIONAL = re.compile(r"[0-9]+|[@*#]")
 DELETERS = {
   "rm": "rm",
@@ -97,6 +138,11 @@ DELETERS = {
   "rimraf": "rimraf",
   "find": "find",
   "gfind": "find",
+}
+# Commands whose output `printed` can work out.
+PRINTERS = {
+  *("echo", "print", "printf", "cat", "tee", "sort", "uniq", "tr", "ls"),
+  *("find", "gfind", "pwd", "realpath", "readlink", "dirname"),
 }
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 # Commands run elsewhere, or whose arguments are text: not ours to judge.
@@ -138,6 +184,7 @@ WRAPPERS: dict[str, set[str]] = {
   "nice": {"-n"},
   "ionice": {"-c", "-n"},
   "timeout": {"-s", "-k", "--signal", "--kill-after"},
+  "gtimeout": {"-s", "-k", "--signal", "--kill-after"},
   "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-i", "--max-args"},
   "caffeinate": {"-t", "-w"},
   "exec": {"-a"},
@@ -171,6 +218,15 @@ KEYWORDS = {
   "}",
   "fi",
   "done",
+}
+BLOCKS = {
+  "for": "done",
+  "select": "done",
+  "while": "done",
+  "until": "done",
+  "if": "fi",
+  "case": "esac",
+  "{": "}",
 }
 ASSIGNERS = {"export", "local", "declare", "typeset", "readonly"}
 FIND_FILTERS = {
@@ -210,14 +266,26 @@ FIND_PATTERN_FILTERS = {
   "-iwholename",
 }
 REDIRECT_RE = re.compile(r"^\d*(?:>>?|<<<|<|>&|&>>?)(.*)$")
+STDOUT_AWAY_RE = re.compile(r"^[^\ufdd0-\ufdef]*(?<![\d<=-])1?>(?!\()")  # `>&2`, `> f`
 UNARY_TESTS = {"-n", "-z", "-d", "-e", "-f", "-L", "-h", "-s", "-r", "-w", "-x"}
 DELETE_HINT_RE = re.compile(r"(?:^|[\s;&|(`$])(?:g?rm|trash|g?find)\b")
+DELETER_RE = re.compile(r"\b(?:g?rm|trash|rimraf)\b|-delete\b")  # else nothing to judge
 RECURSIVE_HINT_RE = re.compile(r"\s-[a-zA-Z]*[rR]|--rec|-delete|trash")
+TRIM_MAX = 4096  # characters of a value worth trimming with `${X%...}`
+DEPTH_MAX = 6  # nested `eval`, `bash -c`, `$(...)` and function calls
+BRACES_MAX = 10  # `{a,b}` lists in one word: each may double what there is to read
+TURNS_MAX = 200  # loop turns judged, in each shell
+STEPS_MAX = 20_000  # commands followed: past it no turn starts, and one turn gives up
+SECONDS_MAX = 6  # then a recursive delete is refused unread: at 10 the hook times out
 MIN_LITERAL = 3  # `*.log`, `build-*`: a glob with this much literal text filters
 
 
 class UnparsableError(Exception):
   pass
+
+
+def give_up(*_: object) -> None:
+  raise UnparsableError
 
 
 # --- reading the command text --------------------------------------------------
@@ -227,6 +295,55 @@ class UnparsableError(Exception):
 class Scan:
   subs: list[str] = field(default_factory=lambda: [])  # noqa: PIE807
   bodies: list[str] = field(default_factory=lambda: [])  # noqa: PIE807
+  # `subs` again, where a nested `$(...)` still says which one it is.
+  inner: list[str] = field(default_factory=lambda: [])  # noqa: PIE807
+  parsed: dict[str, Commands] = field(default_factory=lambda: {})  # noqa: PIE807
+  sorted: dict[tuple[Path | str | None, ...], list[str]] = field(  # by `worst_first`
+    default_factory=lambda: {}  # noqa: PIE807
+  )
+  live: set[int] = field(default_factory=lambda: set())  # noqa: PLW0108 - bodies under <<EOF, not <<'EOF'
+
+
+def splits_in_zsh(word: str) -> bool:
+  """zsh keeps an unquoted `$X` whole, but not `$(...)`, `${=X}` or `${(s: :)X}`."""
+  return SUBST in word or bool(re.search(r"\$(?:\{?=|\{\()", word))
+
+
+class Word(str):
+  """A word as shlex gives it, that also remembers its quotes (see SQ)."""
+
+  __slots__ = ("items", "marked")
+  marked: str
+  items: list[Word] | None  # of `A=(...)`
+
+  def __new__(cls, marked: str, items: list[Word] | None = None) -> Word:  # noqa: PYI034
+    plain = SUB_RE.sub("", HEX_RE.sub(ANSI, marked))
+    word = super().__new__(cls, QUOTE_MARKS_RE.sub("", plain))
+    word.marked, word.items = marked, items
+    return word
+
+  @classmethod
+  def literal(cls, text: str) -> Word:
+    return cls(SQ + text + SQ_END)
+
+
+def marked(word: str) -> str:
+  return word.marked if isinstance(word, Word) else word
+
+
+def unescape(text: str) -> str:
+  """The backslash escapes of `$'...'`, `printf` and `echo -e`."""
+  names = {"n": "\n", "t": "\t", "r": "\r", "e": "\x1b", "a": "\a", "0": "\0"}
+
+  def replace(match: re.Match[str]) -> str:
+    code = match.group(1)
+    if code[0] == "x" and len(code) > 1:
+      return chr(int(code[1:], 16))
+    if code[0] in "01234567" and len(code) > 1:
+      return chr(int(code, 8) % 256)
+    return names.get(code, code)
+
+  return re.sub(r"\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)", replace, text, flags=re.DOTALL)
 
 
 def read_heredocs(
@@ -251,6 +368,70 @@ def literal_glob_text(pattern: str) -> int:
   return max(map(len, literal.split()), default=0)
 
 
+@dataclass
+class Place:
+  """Where `scan` is: how far into a command, and inside which `case`s."""
+
+  begin: int = 0  # where in the output this command starts
+  # Each open `case`: "head" until its `in`, then "label" and "body" in turns.
+  cases: list[str] = field(default_factory=lambda: [])  # noqa: PIE807
+
+  def words(self, out: list[str]) -> list[str]:
+    """The command so far, without what may stand before it."""
+    parts = out[self.begin :]
+    if len(parts) > COMMAND_MAX:
+      half = COMMAND_MAX // 2
+      parts = [*parts[:half], " . ", *parts[-half:]]
+    text = QUOTED_RE.sub("q", "".join(parts)).lstrip(" \t;&|()")
+    while before := BEFORE_RE.match(text):
+      text = text[before.end() :]
+    return text.split()
+
+  def end(self, out: list[str]) -> None:
+    """The command ends here; it may have opened or closed a `case`."""
+    words = self.words(out)
+    first = words[0] if words else ""
+    if first == "case" and "esac" not in words[3:]:  # `case x in esac` is empty
+      self.cases.append("label" if "in" in words[2:] else "head")
+    elif self.cases and first == "in" and self.cases[-1] == "head":
+      self.cases[-1] = "label"
+    elif self.cases and first == "esac":
+      self.cases.pop()
+    self.begin = len(out)
+
+  def paren(self, out: list[str], *, empty: bool) -> str:
+    """What a `(` opens: a case's "label", a "subshell", or "" for the rest."""
+    words = self.words(out)
+    state = self.cases[-1] if self.cases else ""
+    if (
+      (state == "label" and not words)
+      or (state == "head" and words == ["in"])
+      or (words[:1] == ["case"] and words[2:] and words[-1] == "in")
+    ):
+      self.end(out)
+      return "label"
+    if out[-1:] == ["!"] or (words and (empty or not self.defines(out))):
+      return ""  # `!(keep)`, `*(N)`, `f()`, `<(`
+    self.end(out)
+    return "subshell"
+
+  def defines(self, out: list[str]) -> bool:
+    """Whether the command so far is the `f()` or `function f` before a body."""
+    return bool(DEFINES_RE.fullmatch(" ".join(self.words(out))))
+
+  def closes_label(self, out: list[str], parens: list[str]) -> bool:
+    """Whether a `)` here ends the `a)` or `(a)` of a case."""
+    if parens[-1:] == [""]:
+      return False
+    if parens[-1:] == ["label"]:
+      parens.pop()
+    self.end(out)
+    if not self.cases or self.cases[-1] != "label":
+      return False
+    self.cases[-1] = "body"
+    return True
+
+
 def scan(  # noqa: C901, PLR0912, PLR0915
   text: str, i: int, ctx: Scan, *, until_paren: bool = False
 ) -> tuple[str, int]:
@@ -259,30 +440,39 @@ def scan(  # noqa: C901, PLR0912, PLR0915
   Comments go; here-document bodies go to `ctx.bodies` (a token marks where);
   `$(pwd)` becomes `$PWD` and any other `$(...)` or backquote a placeholder,
   its text kept in `ctx.subs` to be judged on its own; newlines outside quotes
-  become `;`. With `until_paren`, stop after the `)` that closes a `$(`.
+  become `;`. With `until_paren`, stop after the `)` that closes a `$(`. Marks
+  keep what shlex will drop: see `Word`.
   """
   out: list[str] = []
   quote = ""
-  arith = 0
+  arith = params = array = 0  # open `((`, `${`, and the `(` of an `A=(`
+  parens: list[str] = []  # what each other open `(` is: see `Place.paren`
+  place = Place()
   pending: list[tuple[int, str, bool]] = []
   n = len(text)
   while i < n:
     char = text[i]
     if quote == "'":
-      out.append(char)
+      out.append(SQ_END + char if char == "'" else char)
       quote = "" if char == "'" else quote
       i += 1
       continue
     if char == "\\" and i + 1 < n:
-      if text[i + 1] != "\n":  # a backslash-newline joins lines
-        out.append(text[i : i + 2])
+      pair = text[i : i + 2]
+      if pair[1] != "\n":  # a backslash-newline joins lines
+        if quote:  # `"\$X"` keeps its backslash for `Shell.walk`
+          pair = DQ_END + SQ + pair + SQ_END + DQ if pair[1] == "\\" else pair
+        else:
+          pair = SQ + pair + SQ_END
+        out.append(pair)
       i += 2
       continue
     if not quote and text.startswith("$'", i):  # ANSI-C quoting
       end = i + 2
       while end < n and text[end] != "'":
         end += 2 if text[end] == "\\" else 1
-      out.append(ANSI)
+      decoded = unescape(text[i + 2 : end]).encode(errors="surrogatepass")
+      out.append(HEX + decoded.hex() + HEX_END)
       i = end + 1
       continue
     if text.startswith("$((", i) or (not quote and text.startswith("((", i)):
@@ -303,20 +493,44 @@ def scan(  # noqa: C901, PLR0912, PLR0915
         inner, i = text[i + 1 : end], end + 1
       else:
         inner, i = scan(text, i + 2, ctx, until_paren=True)
-      ctx.subs.append(inner)
+      inner = QUOTE_MARKS_RE.sub("", inner)
+      ctx.inner.append(inner)
+      ctx.subs.append(str(Word(inner)))
       if inner.strip() in {"pwd", "pwd -P", "pwd -L"}:
         out.append("$PWD")
       else:
-        out.append(MKTEMP if inner.split()[:1] == ["mktemp"] else SUBST)
+        placeholder = MKTEMP if inner.split()[:1] == ["mktemp"] else SUBST
+        out.append(f"{placeholder}{SUB}{len(ctx.inner) - 1}{SUB_END}")
       continue
     if quote == '"':
-      out.append(char)
+      out.append(DQ_END + char if char == '"' else char)
       quote = "" if char == '"' else quote
       i += 1
       continue
     # Unquoted from here on.
     if char in "'\"":
       quote = char
+      char += SQ if char == "'" else DQ
+    elif text.startswith("${", i):
+      params += 1
+      char = "${"
+      i += 1
+    elif params and char in "} \t;&|":  # `${X:-a b}` is one word
+      params -= char == "}"
+      char = char if char == "}" else "\\" + char
+    elif array and char in "()\n":
+      array += {"(": 1, ")": -1, "\n": 0}[char]
+      char = " " if char == "\n" else char if array else LIST_END + char
+    elif char == "(" and not arith and LIST_HEAD_RE.search("".join(out[-80:])):
+      array = 1
+      char += LIST
+    elif char == "(" and not arith:
+      parens.append(place.paren(out, empty=bool(CLOSES_RE.match(text, i + 1))))
+      char = " ( " if parens[-1] == "subshell" else char
+    elif char == ")" and not arith and place.closes_label(out, parens):
+      pass
+    elif char == ")" and not arith and parens:
+      char = " ) " if parens.pop() == "subshell" else char
     elif until_paren and char == ")" and not arith:
       return "".join(out), i + 1
     elif char == "#" and not arith and (not out or out[-1][-1:] in " \t\n;&|("):
@@ -340,15 +554,26 @@ def scan(  # noqa: C901, PLR0912, PLR0915
       if match:
         delimiter = match.group(2) or match.group(3) or match.group(4) or ""
         pending.append((len(ctx.bodies), delimiter, match.group(1) == "-"))
+        if match.group(4) and "\\" not in match.group(0):
+          ctx.live.add(len(ctx.bodies))
         out.append(" " + HEREDOC_TOKEN.format(len(ctx.bodies)) + " ")
         ctx.bodies.append("")
         i = match.end()
         continue
     elif char == "\n":
-      out.append(" ; ")
+      params = 0
+      if place.defines(out):  # its `{` is on the next line
+        out.append(" ")
+      else:
+        place.end(out)
+        out.append(" ; ")
       i = read_heredocs(text, i + 1, pending, ctx)
       pending = []
       continue
+    if char in {";", "&", "|"} and not (arith or array or parens[-1:] == [""]):
+      place.end(out)
+      if place.cases and text[i : i + 2] in {";;", ";&"}:
+        place.cases[-1] = "label"
     out.append(char)
     i += 1
   if quote or until_paren:
@@ -356,37 +581,112 @@ def scan(  # noqa: C901, PLR0912, PLR0915
   return "".join(out), i
 
 
-def split_commands(command: str, ctx: Scan) -> list[tuple[list[str], str]]:
+def split_commands(command: str, ctx: Scan) -> Commands:
   """Split into simple commands, each with the separator that follows it."""
+  if command not in ctx.parsed:
+    ctx.parsed[command] = parse(command, ctx)
+  return ctx.parsed[command]
+
+
+def parse(command: str, ctx: Scan) -> Commands:
   text, _ = scan(command, 0, ctx)
   lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|")
   lexer.whitespace_split = True
   lexer.commenters = ""
-  commands: list[tuple[list[str], str]] = []
+  commands: Commands = []
   current: list[str] = []
+  array: list[str] = []
   try:
     for token in lexer:
-      if token in SEPARATORS or (token and set(token) <= set(";&|")):
+      if array or (LIST in token and LIST_END not in token):
+        array.append(token)
+        if LIST_END in token:
+          current.append(array_word(" ".join(array), array))
+          array = []
+      elif token in SEPARATORS or (token and set(token) <= set(";&|")):
         commands.append((current, token))
         current = []
       else:
-        current.append(token)
+        current.append(array_word(token, [token]) if LIST in token else Word(token))
   except ValueError as error:
     raise UnparsableError from error
   commands.append((current, ";"))
   return [(words, sep) for words, sep in commands if words]
 
 
+def array_word(text: str, tokens: list[str]) -> Word:
+  """`A=(a b)` as one word that knows its items."""
+  inside = [token.split(LIST)[-1].split(LIST_END)[0] for token in tokens]
+  # An associative array's `[key]=value` counts as its value.
+  items = [re.sub(r"^\[[^\]]*\]=", "", item) for item in inside if item]
+  return Word(text, list(map(Word, items)))
+
+
 def braces(word: str) -> list[str]:
   """Expand simple `{a,b}` lists, as the shell does before deleting."""
-  match = re.search(r"(?<!\$)\{([^{}]*,[^{}]*)\}", word)
-  if not match:
+  unquoted = QUOTED_RE.sub(lambda match: "." * len(match.group(0)), word)
+  match = re.search(r"(?<!\$)\{([^{}]*,[^{}]*)\}", unquoted)
+  if not match or unquoted.count("{") > BRACES_MAX:
     return [word]
+  cuts = [match.start(1) - 1]
+  cuts += [match.start(1) + n for n, c in enumerate(match.group(1)) if c == ","]
+  cuts += [match.end(1)]
   head, tail = word[: match.start()], word[match.end() :]
-  return [out for alt in match.group(1).split(",") for out in braces(head + alt + tail)]
+  alternatives = [word[a + 1 : b] for a, b in zip(cuts, cuts[1:], strict=False)]
+  return [out for one in alternatives for out in braces(head + one + tail)]
 
 
 # --- the shell state the hook can know -----------------------------------------
+
+
+@dataclass
+class World:
+  """One way the command may run: which shell reads it, which turn a loop is at.
+
+  `verdict` judges a command once per world, so the code below follows a single
+  path: in bash an unquoted `$X` splits into words and globs, in zsh it stays
+  one; `for d in A B` sets `$d` to A in one world and to B in the next.
+  """
+
+  splits: bool = True  # bash; False is zsh
+  only_ifs: bool = False  # split on what IFS says, and not on blanks as well
+  mute: bool = False  # every `$(...)` prints nothing, as when what's in it fails
+  diagonal: bool = False  # too many turns: every loop moves on at once
+  turn: int = 0
+  turns: int = 1  # how many the loops seen so far need
+  longest: int = 1  # the turns of the longest one
+  steps: int = 0
+  outputs: dict[int, str] = field(default_factory=lambda: {})  # noqa: PIE807 - of `ctx.inner`
+
+  def choose(self, values: list[str]) -> str:
+    index = (self.turn if self.diagonal else self.turn // self.turns) % len(values)
+    self.turns *= len(values)
+    self.longest = max(self.longest, len(values))
+    return values[index]
+
+
+class Piece(NamedTuple):
+  """A stretch of a word: literal text, or what one expansion gives."""
+
+  texts: list[str]
+  quoted: bool = False
+  expanded: bool = False
+  apart: bool = False  # "$@": its texts stay separate words even in quotes
+
+
+class Field(str):
+  """A word after expansion, that remembers how it was written."""
+
+  __slots__ = ("empty", "pieces", "word")
+  word: str
+  empty: list[str]  # expansions read as empty
+  pieces: bool  # an unquoted expansion made it one of several
+
+  @classmethod
+  def of(cls, text: str, word: str, empty: list[str], *, pieces: bool) -> Field:
+    made = cls(text)
+    made.word, made.empty, made.pieces = word, empty, pieces
+    return made
 
 
 @dataclass
@@ -395,17 +695,61 @@ class Shell:
   env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
   nounset: bool = False
   functions: int = 0  # inside a function body: $1, $@ are the caller's
-  subshells: list[Path | None] = field(default_factory=lambda: [])  # noqa: PIE807
+  subshells: list[Path | None] = field(default_factory=lambda: [])  # noqa: PIE807 - agent_command_guard's
   dirstack: list[Path | None] = field(default_factory=lambda: [])  # noqa: PIE807
   chain_guards: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108 - this && chain
   if_guards: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108 - this if body
   empty: list[str] = field(default_factory=lambda: [])  # noqa: PIE807 - expansions read as empty
   relative: bool = False
   exported: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
+  arrays: dict[str, list[str]] = field(default_factory=lambda: {})  # noqa: PIE807
+  args: list[str] | None = None  # $1, $2...; None when nothing here sets them
+  locals: set[str] = field(default_factory=lambda: set())  # noqa: PLW0108
+  bodies: dict[str, Commands] = field(default_factory=lambda: {})  # noqa: PIE807 - functions
+  stdin: str | None = None  # what `read` and `xargs` would get, when it's known
+  elsewhere: list[Path | None] = field(default_factory=lambda: [])  # noqa: PIE807 - cwd if a `cd` failed
+  errexit: bool = False
+  said: list[str] = field(default_factory=lambda: [])  # noqa: PIE807 - what it printed, where known
+  traps: list[str] = field(default_factory=lambda: [])  # noqa: PIE807
+  depth: int = 0
+  world: World = field(default_factory=World)
+  ctx: Scan = field(default_factory=Scan)
 
   def __post_init__(self) -> None:
     self.env.pop("PWD", None)
     self.start = self.cwd
+
+  def fork(self) -> Shell:
+    """A subshell: it starts from this state and keeps its changes to itself."""
+    return replace(
+      self,
+      env=dict(self.env),
+      arrays=dict(self.arrays),
+      bodies=dict(self.bodies),
+      exported=set(self.exported),
+      elsewhere=list(self.elsewhere),
+      dirstack=list(self.dirstack),
+      chain_guards=set(self.chain_guards),
+      if_guards=set(self.if_guards),
+      subshells=[],
+      empty=[],
+      said=[],
+    )
+
+  def back_to(self, kept: Shell) -> None:
+    """Undo what a subshell, or the text of a function, did to the state."""
+    for name in (
+      *("env", "arrays", "bodies", "exported", "cwd", "elsewhere", "dirstack"),
+      *("args", "functions", "nounset", "errexit"),
+    ):
+      setattr(self, name, getattr(kept, name))
+
+  def child(self, args: list[str], extra: dict[str, str]) -> Shell:
+    """`bash -c`: it sees only what's exported, or set right before it."""
+    made = Shell(self.cwd, self.known(child=True) | extra, args=args, depth=self.depth)
+    made.elsewhere, made.stdin = list(self.elsewhere), self.stdin
+    made.world, made.ctx = self.world, self.ctx
+    return made
 
   def known(self, *, child: bool = False) -> dict[str, str]:
     """The environment a nested script sees, guards included.
@@ -414,35 +758,124 @@ class Shell:
     in this shell and see everything.
     """
     env = dict(self.env)
-    env.update(dict.fromkeys(self.chain_guards | self.if_guards, GUARDED))
+    for name in self.chain_guards | self.if_guards:
+      env[name] = env.get(name) or GUARDED
     if child:
       env = {k: v for k, v in env.items() if k in os.environ or k in self.exported}
     return env
 
-  def value(self, name: str) -> str:
-    if name in self.chain_guards or name in self.if_guards:
-      return GUARDED
+  def value(self, name: str) -> str:  # noqa: PLR0911
     if self.env.get(name):
       return self.env[name]
-    if self.functions and POSITIONAL.fullmatch(name):
+    if name in self.chain_guards or name in self.if_guards:
+      return GUARDED
+    if self.args is not None and POSITIONAL.fullmatch(name):
+      if name == "#":
+        return str(len(self.args))
+      value = " ".join(self.elements(name, "") or [])
+      if value:
+        return value
+    elif self.functions and POSITIONAL.fullmatch(name):
       return GUARDED
     if self.nounset and name not in self.env:
       return GUARDED
-    self.empty.append(f"${name}")
+    if name != UNSET:
+      self.empty.append(f"${name}")
     return ""
 
-  def parameter(self, inner: str) -> str:  # noqa: PLR0911
+  def put(self, name: str, value: str, items: list[str] | None = None) -> None:
+    """Set a variable, or an array with `items`: what a test proved of it goes."""
+    self.env[name] = value
+    self.chain_guards.discard(name)
+    self.if_guards.discard(name)
+    if items is None:
+      self.arrays.pop(name, None)
+    else:
+      self.arrays[name] = items
+
+  def elements(  # noqa: PLR0911
+    self, name: str, subscript: str
+  ) -> list[str] | None:
+    """The words an array or `$@` holds, or None for a plain variable."""
+    if self.args is not None and name in {"@", "*"}:
+      return self.args
+    if self.args is not None and name.isdigit():
+      return self.args[int(name) - 1 : int(name)] if name != "0" else []
+    if name not in self.arrays:
+      return None
+    items = self.arrays[name]
+    if not subscript:
+      return items[:1] if self.world.splits else items
+    if not re.fullmatch(r"-?\d+", subscript):
+      # A key the hook doesn't know may be any of them: take the worst.
+      return items if subscript in {"@", "*"} else worst_first(items, self)[:1]
+    index = int(subscript)
+    if not self.world.splits and index >= 0:  # zsh counts from 1
+      return items[index - 1 : index] if index else []
+    return items[index:][:1]
+
+  def variable(self, match: re.Match[str]) -> tuple[list[str], bool]:
+    """The words of `$X` or `${X...}`, and whether they stay apart in quotes."""
+    if match.group(0) in {"$PWD", "${PWD}"}:
+      return [str(self.cwd) if self.cwd else GUARDED], False
+    inner = match.group(1) if match.group(2) is None else match.group(2)
+    # zsh's `${=X}`, `${(f)X}`, and `${(P)X}`, its `${!X}`
+    flags = re.match(r"\(([^()]*)\)|[=~]+(?=\w)", inner)
+    if flags:
+      inner = inner[flags.end() :]
+    if inner[:1] == "!" and re.fullmatch(r"!\w+", inner):
+      inner = self.value(inner[1:])
+    elif flags and "P" in (flags.group(1) or ""):
+      inner = self.value(inner)
+    name = NAME_RE.match(inner)
+    rest = name.group(2) if name else ""
+    subscript = re.match(r"\[([^\]]*)\]", rest)
+    key = QUOTE_MARKS_RE.sub("", subscript.group(1)) if subscript else ""
+    items = self.elements(name.group(1), key) if name else None
+    listed = name and (name.group(1) in self.arrays or name.group(1) in {"@", "*"})
+    if name and listed and items is not None and not any(items):
+      self.empty.append(f"${name.group(1)}")
+      return [
+        self.parameter(UNSET + rest[subscript.end() if subscript else 0 :])
+      ], False
+    if name is None or not items or not any(items):
+      value = "" if self.slips(name, key, rest) else self.parameter(inner)
+      if not value and "@" in {name and name.group(1), key}:
+        return [], True  # nothing set: `"$@"` is no word at all
+      return [value], False
+    rest = rest[subscript.end() :] if subscript else rest
+    apart = "@" in (name.group(1), key)
+    if (plus := re.match(r":?\+", rest)) and "@" not in rest:
+      return [self.expand(rest[plus.end() :])], False
+    return [self.trimmed(item, rest) for item in items], apart or bool(plus)
+
+  def slips(self, name: re.Match[str] | None, key: str, rest: str) -> bool:
+    """`set -u` doesn't stop at an empty `"$@"` or `"${A[@]}"`."""
+    if not name or not self.nounset or name.group(1) in self.env:
+      return False
+    listed = {name.group(1), key} & {"@", "*"} and re.fullmatch(r"(?:\[[@*]\])?", rest)
+    if listed:
+      self.empty.append(name.string)
+    return bool(listed)
+
+  def parameter(self, inner: str) -> str:  # noqa: C901, PLR0911
     if inner[:1] in {"#", "!"} and len(inner) > 1:
-      return GUARDED  # ${#x} is a number; ${!x} is indirect
+      return GUARDED  # ${#x} is a number; ${!x*} are names
     match = NAME_RE.match(inner)
     if not match:
       return GUARDED
     name, rest = match.groups()
     operator = re.match(r":?[?=+-]", rest)
     if not operator:  # ${X}, ${X%/}, ${X//a/b}, ${X:0:5}: empty stays empty
-      return self.value(name) if name != "PWD" else str(self.cwd or GUARDED)
+      if name == "PWD":
+        return self.trimmed(str(self.cwd or GUARDED), rest)
+      return self.trimmed(self.value(name), rest)
     op, word = operator.group(0), rest[operator.end() :]
-    current = self.env.get(name, "") if name not in self.chain_guards else GUARDED
+    current = self.env.get(name, "")
+    if not current and self.args is not None and POSITIONAL.fullmatch(name):
+      current = " ".join(self.elements(name, "") or [])
+    if not current and name in self.chain_guards:
+      current = GUARDED
     if op.endswith("?"):
       return current or GUARDED
     if op.endswith("+"):
@@ -454,38 +887,168 @@ class Shell:
       self.env[name] = default
     return default
 
-  def expand(self, value: str) -> str:
-    value = value.replace(MKTEMP, GUARDED).replace(ANSI, "x")
-    if SUBST in value:
+  def trimmed(self, value: str, rest: str) -> str:
+    """Apply `%/*`, `##*/`, `//a/b`; any other operation leaves the whole value."""
+    edit = re.match(r"(%%?|##?|//?)(.*)$", rest, re.DOTALL)
+    if not edit or not value or GUARDED in value or len(value) > TRIM_MAX:
+      return value
+    op, pattern = edit.group(1), self.expand(edit.group(2))
+    new = ""
+    if op[0] == "/":
+      pattern, _, new = re.sub(r"\\/", "\0", pattern).partition("/")
+      pattern, new = pattern.replace("\0", "/"), new.replace("\0", "/")
+    if not pattern or "[" in pattern:
+      return value
+    regex = "".join({"*": ".*", "?": "."}.get(c, re.escape(c)) for c in pattern)
+    if op[0] == "/":
+      return re.sub(regex, lambda _: new, value, count=op == "/", flags=re.DOTALL)
+    cuts = range(len(value) + 1)
+    if op in {"%", "##"}:
+      cuts = reversed(cuts)
+    for at in cuts:
+      gone, kept = (
+        (value[at:], value[:at]) if op[0] == "%" else (value[:at], value[at:])
+      )
+      if re.fullmatch(regex, gone, re.DOTALL):
+        return kept
+    return value
+
+  def walk(self, word: str, *, keep: bool = False) -> Iterator[Piece]:
+    """Read a word piece by piece, expanding what the quotes let expand.
+
+    With `keep`, a `$(...)` stays as its placeholder: the text goes to another
+    shell, which will read it again.
+    """
+    text = re.sub(r"^~(?=/|$)", lambda _: os.path.expanduser("~"), marked(word))  # noqa: PTH111
+    quote = ""
+    i = 0
+    while i < len(text):
+      char = text[i]
+      if char in {SQ, DQ}:
+        quote = char
+        yield Piece([""], quoted=True)  # `""` is a word too
+      elif char in {SQ_END, DQ_END}:
+        quote = ""
+      elif match := HEX_RE.match(text, i):
+        i = match.end()
+        yield Piece([bytes.fromhex(match[1]).decode(errors="replace")], quoted=True)
+        continue
+      elif char == "$" and quote != SQ and (match := EXPANSION_RE.match(text, i)):
+        i, piece = self.expansion(match, quoted=bool(quote), keep=keep)
+        yield piece
+        continue
+      elif quote == DQ and char == "\\" and text[i + 1 : i + 2] in {"$", "`"}:
+        i += 1
+        yield Piece([text[i]], quoted=True)
+      elif char not in {LIST, LIST_END}:
+        run_ = PLAIN_TEXT_RE.match(text, i)
+        end = run_.end() if run_ else i + 1
+        yield Piece([text[i:end]], quoted=bool(quote))
+        i = end
+        continue
+      i += 1
+
+  def expansion(
+    self, match: re.Match[str], *, quoted: bool, keep: bool
+  ) -> tuple[int, Piece]:
+    """What the `$...` at `match` gives, and where the text goes on after it."""
+    whole, bare_name = match.group(0), match.group(2)
+    end = match.end()
+    if whole in {SUBST, MKTEMP}:
+      sub = SUB_RE.match(match.string, end)
+      end = sub.end() if sub else end
+      if keep:
+        known = self.world.outputs.get(int(sub.group(1))) if sub else None
+        return end, Piece([known or match.string[match.start() : end]], quoted=True)
+      text = GUARDED if whole == MKTEMP else self.output(sub)
+      return end, Piece([text], quoted, expanded=True)
+    key = KEY_RE.match(match.string, end)
+    if key and bare_name in self.arrays and not self.world.splits:  # zsh's `$A[2]`
+      texts = self.elements(bare_name, key.group(1)) or []
+      return key.end(), Piece(texts, quoted, expanded=True, apart=key.group(1) == "@")
+    if key and bare_name and not self.world.splits:  # of text, `$X[1]` is a letter
+      at = int(key.group(1)) if key.group(1).isdigit() else 0
+      value = self.value(bare_name)
+      text = value if GUARDED in value or not at else value[at - 1 : at]
+      return key.end(), Piece([text], quoted, expanded=True)
+    texts, apart = self.variable(match)
+    return end, Piece(texts, quoted, expanded=True, apart=apart)
+
+  def expand(self, value: str, *, keep: bool = False) -> str:
+    """The word as one string, as in `X=$Y` or between quotes."""
+    if not isinstance(value, Word):
+      value = value.replace(ANSI, "x")
+    return "".join(" ".join(piece.texts) for piece in self.walk(value, keep=keep))
+
+  def fields(self, word: str) -> list[str]:
+    """The words a command gets from this one, split as this world's shell does."""
+    out: list[str] = []
+    current: str | None = None  # None: no word begun, so `$EMPTY` gives none
+    self.empty = []
+    none = False  # `"$@"` with no arguments is no word, unlike `""`
+    for piece in self.walk(word):
+      none = none or (piece.apart and not piece.texts)
+      if piece.quoted and not piece.apart:
+        parts = [" ".join(piece.texts)]
+      elif piece.quoted or not piece.expanded:
+        parts = piece.texts
+      elif self.world.splits or splits_in_zsh(word):
+        parts = [part for text in piece.texts for part in self.ifs().split(text)]
+      else:
+        parts = piece.texts
+      for n, part in enumerate(parts):
+        if n:
+          out += [current] if current is not None else []
+          current = None
+        if part or piece.quoted:
+          current = (current or "") + part
+    return [*out, current] if current or (current is not None and not none) else out
+
+  def ifs(self) -> re.Pattern[str]:
+    """What separates words. The hook can lose track of IFS, so blanks count
+    whatever it says, except in the world that takes it at its word."""
+    extra = self.env.get("IFS", "").replace(GUARDED, "")
+    if self.world.only_ifs and "IFS" in self.env:
+      return re.compile(f"[{re.escape(extra)}]+" if extra else r"(?!)")
+    return re.compile(f"[\\s{re.escape(extra)}]+")
+
+  def words(self, words: list[str]) -> list[Field]:
+    out: list[Field] = []
+    for word in words:
+      if PLAIN_WORD_RE.fullmatch(marked(word)):
+        out.append(Field.of(str(word), word, [], pieces=False))
+        continue
+      for alternative in braces(marked(word)):
+        texts = self.fields(Word(alternative))
+        split = len(texts) > 1
+        out += [Field.of(text, word, self.empty, pieces=split) for text in texts]
+    return out
+
+  def output(self, sub: re.Match[str] | None) -> str:
+    """What a `$(echo ...)` prints; any other command's output counts as empty."""
+    text = self.world.outputs.get(int(sub.group(1))) if sub else None
+    if not text:
       self.empty.append("$(...)")
-      value = value.replace(SUBST, "")
-
-    def replace(match: re.Match[str]) -> str:
-      if match.group(0) in {"$PWD", "${PWD}"}:
-        return str(self.cwd) if self.cwd else GUARDED
-      if match.group(2):
-        return self.value(match.group(2))
-      return self.parameter(match.group(1))
-
-    return EXPANSION_RE.sub(replace, value)
+    return text or ""
 
   def resolve(self, value: str) -> Path | None:
     """Return the lexical path a word names, or None when it can't be known."""
-    expanded = self.expand(value)
-    if not expanded or GUARDED in expanded:
+    return self.locate(self.expand(value), self.cwd)
+
+  def locate(self, text: str, cwd: Path | None) -> Path | None:
+    if not text or GUARDED in text or "\0" in text:
       return None
-    try:
-      path = Path(os.path.expanduser(expanded))  # noqa: PTH111 - `./~` stays literal
-    except RuntimeError:  # ~nosuchuser
-      return None
+    # A `~` counts as the home even where it's plain text (`X="a ~"; rm $X`):
+    # nobody means a file of that name, and `./~` says so when they do.
+    path = Path(os.path.expanduser(text))  # noqa: PTH111 - `./~` stays literal
     self.relative = not path.is_absolute()
     if self.relative:
-      if self.cwd is None:
+      if cwd is None:
         return None
-      path = self.cwd / path
-    text = re.sub(r"^/+", "/", os.path.normpath(path))
-    text = re.sub(r"^/System/Volumes/Data(?=/|$)", "", text) or "/"
-    return Path(text)
+      path = cwd / path
+    normal = re.sub(r"^/+", "/", os.path.normpath(path))
+    normal = re.sub(r"^/System/Volumes/Data(?=/|$)", "", normal) or "/"
+    return Path(normal)
 
 
 # --- judging one command -------------------------------------------------------
@@ -501,9 +1064,21 @@ def is_mount(path: Path) -> bool:
   return path.parent in MOUNT_ROOTS or path.parent.parent == USER_MOUNT_ROOT
 
 
-def danger(path: Path, verb: str) -> str | None:
+def matches(path: Path, parts: tuple[str, ...]) -> bool:
+  """Whether a glob, given as path parts, catches the path itself."""
+  if len(path.parts) != len(parts) or parts[-1] in {"*", ".*"}:
+    return False  # `/*` has its own message
+  pairs = zip(path.parts, parts, strict=True)
+  return all(fnmatchcase(one.lower(), part.lower()) for one, part in pairs)
+
+
+def danger(path: Path, verb: str) -> str | None:  # noqa: PLR0911
   """Describe what deleting the path would take, or None if it's fine."""
-  parts = path.parts
+  # zsh's `*(N)` and bash's `!(keep)` and zsh's `^keep`: as broad as a `*`.
+  parts = tuple(
+    re.sub(r"[?*+@!]\([^()]*\)$|^\^.+", "*", re.sub(r"(?<=[*?\]])\(\w*\)$", "", part))
+    for part in path.parts
+  )
   glob_at = next((n for n, p in enumerate(parts) if any(c in p for c in "*?[")), None)
   if glob_at is None:
     if verb == "find -delete" and is_in(path, TEMP_DIRS):
@@ -511,6 +1086,9 @@ def danger(path: Path, verb: str) -> str | None:
     if is_in(path, PROTECTED) or is_mount(path):
       return str(path)
     return None
+  caught = next((p for p in PROTECTED if matches(p, parts)), None)
+  if caught or is_mount(path):  # `rm -rf $HOME*`
+    return f"what `{path}` matches, {caught or 'a mounted volume'} included"
   base = Path(*parts[:glob_at])
   if not (is_in(base, GLOB_PROTECTED) or is_mount(base)):
     return None
@@ -523,32 +1101,45 @@ def danger(path: Path, verb: str) -> str | None:
   )
 
 
-def check_target(word: str, shell: Shell, verb: str) -> str | None:
-  for candidate in braces(word):
-    shell.empty = []
-    path = shell.resolve(candidate)
-    if path is None and verb == "find -delete" and not shell.expand(candidate):
-      path = shell.resolve(".")  # GNU find with an empty root searches `.`
-    target = danger(path, verb) if path else None
-    if target:
-      return message(word, shell, verb, target)
+def check_target(target: Field, shell: Shell, verb: str) -> str | None:
+  for cwd in (shell.cwd, *shell.elsewhere):
+    path = shell.locate(target, cwd)
+    if path is None and verb == "find -delete" and not target:
+      path = shell.locate(".", cwd)  # GNU find with an empty root searches `.`
+    danger_ = danger(path, verb) if path else None
+    if danger_:
+      return message(target, shell, verb, danger_, cwd)
   return None
 
 
-def message(word: str, shell: Shell, verb: str, target: str) -> str:
+def message(
+  field_: Field, shell: Shell, verb: str, target: str, cwd: Path | None
+) -> str:
   shown = (
-    word.replace(SUBST, "$(...)").replace(MKTEMP, "$(mktemp)").replace(ANSI, "$'...'")
+    str(field_.word)
+    .replace(SUBST, "$(...)")
+    .replace(MKTEMP, "$(mktemp)")
+    .replace(ANSI, "$'...'")
   )
   where = ""
-  if shell.relative and shell.cwd != shell.start:
+  if shell.relative and cwd != shell.cwd:
+    where = f" (in {cwd}, where the shell still is if the `cd` before it fails)"
+  elif shell.relative and shell.cwd != shell.start:
     where = f" (in {shell.cwd}, after a `cd`)"
   how = ""
-  if shell.empty:
-    names = ", ".join(dict.fromkeys(shell.empty))
+  if shell.relative and cwd != shell.cwd:
+    how = " Write `cd DIR && ...`, so nothing runs when the `cd` fails."
+  elif field_.empty:
+    names = ", ".join(dict.fromkeys(field_.empty))
     how = (
       f" {names} is empty or unknown here, so the path collapses: write"
       " `${VAR:?}` so the shell stops when VAR is empty, and list the expanded"
       " targets first."
+    )
+  elif field_.pieces:
+    how = (
+      f" Without quotes, bash splits `{shown}` on its spaces, and one of the"
+      f' pieces is `{field_}`: write "$VAR", or an array and "${{ARRAY[@]}}".'
     )
   tail = "" if verb == "trash" else ", and prefer `trash` so it can come back"
   return (
@@ -559,6 +1150,28 @@ def message(word: str, shell: Shell, verb: str, target: str) -> str:
 
 
 def find_call(words: list[str]) -> tuple[str, list[str]]:
+  roots, narrowed, rest = find_scope(words)
+  deletes = "-delete" in rest or any(
+    word in {"-exec", "-execdir", "-ok"}
+    and n + 1 < len(rest)
+    and runs_delete(unwrap(rest[n + 1 :]))
+    for n, word in enumerate(rest)
+  )
+  return ("find -delete" if deletes and not narrowed else ""), roots
+
+
+def runs_delete(words: list[str]) -> bool:
+  """Whether what `-exec` starts deletes: `rm`, or `sh -c 'rm -rf "$1"'`."""
+  name = Path(words[0]).name if words else ""
+  text = " ".join(words)
+  return name in {"rm", "trash", "grm"} or (
+    name in SHELLS
+    and bool(DELETE_HINT_RE.search(text) and RECURSIVE_HINT_RE.search(text))
+  )
+
+
+def find_scope(words: list[str]) -> tuple[list[str], bool, list[str]]:
+  """A find's roots, whether a filter narrows what it finds, and what follows."""
   globals_ = {"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x", "--"}
   args = [w for w in words[1:] if w not in globals_]
   roots: list[str] = []
@@ -567,25 +1180,25 @@ def find_call(words: list[str]) -> tuple[str, list[str]]:
       break
     roots.append(word)
   rest = args[len(roots) :]
-  deletes = "-delete" in rest or any(
-    word in {"-exec", "-execdir", "-ok"}
-    and n + 1 < len(rest)
-    and Path(rest[n + 1]).name in {"rm", "trash", "grm"}
-    for n, word in enumerate(rest)
-  )
   narrowed = False
   for n, word in enumerate(rest):
     negated = n > 0 and rest[n - 1] in {"!", "-not"}
     arg = rest[n + 1] if n + 1 < len(rest) else ""
     if negated:
       continue
-    if word in FIND_PATTERN_FILTERS:
-      narrowed = narrowed or literal_glob_text(arg) > 0
+    if word in FIND_PATTERN_FILTERS:  # an empty pattern matches nothing, `.*` a lot
+      narrowed = narrowed or not arg or literal_glob_text(arg.replace(".", "")) > 0
     elif word in FIND_FILTERS or word.startswith("-newer"):
       narrowed = True
     elif word in {"-type", "-xtype"}:
       narrowed = narrowed or arg not in {"f", "d"}
-  return ("find -delete" if deletes and not narrowed else ""), roots or ["."]
+  return roots or [Field.of(".", ".", [], pieces=False)], narrowed, rest
+
+
+def with_text(word: str, text: str) -> str:
+  if isinstance(word, Field):
+    return Field.of(text, word.word, word.empty, pieces=word.pieces)
+  return text
 
 
 def rm_call(name: str, words: list[str]) -> tuple[str, list[str]]:
@@ -604,7 +1217,8 @@ def rm_call(name: str, words: list[str]) -> tuple[str, list[str]]:
     elif redirect := REDIRECT_RE.match(word):  # `rm -rf x 2>/dev/null`, `2> f`
       skip = not redirect.group(1)
     else:
-      targets.append(re.split(r"\d*[<>&]", word, maxsplit=1)[0])
+      path = re.split(r"\d*[<>&]", word, maxsplit=1)[0]
+      targets.append(word if path == word else with_text(word, path))
   if not recursive:
     return "", []
   return ("rm -r" if name == "rm" else name), [t for t in targets if t]
@@ -627,7 +1241,7 @@ def unwrap(words: list[str]) -> list[str]:
       option, words = words[0], words[1:]
       if option in takes_value and words:
         words = words[1:]
-    if name in {"timeout", "flock"} and words:
+    if name in {"timeout", "gtimeout", "flock"} and words:
       words = words[1:]  # the duration, the lock file
     if name == "rtk" and words[:1] == ["proxy"]:
       words = words[1:]
@@ -648,7 +1262,9 @@ def shell_script(words: list[str], ctx: Scan) -> str | None:
 
 
 def var_names(word: str) -> set[str]:
-  return {m.group(1) for m in re.finditer(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", word)}
+  # zsh's `${(f)X}` and `${=X}` are X too.
+  names = re.finditer(r"\$(?:\{(?:\([^()]*\)|[=~]+)?)?([A-Za-z_][A-Za-z0-9_]*)", word)
+  return {m.group(1) for m in names}
 
 
 def tested_names(words: list[str]) -> set[str]:
@@ -670,8 +1286,8 @@ def tested_names(words: list[str]) -> set[str]:
 
 
 def only_name(word: str) -> set[str]:
-  """`$X` or `${X}` alone: `-d "$X/bin"` passes with X empty, so it proves nothing."""
-  match = re.fullmatch(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", word)
+  """`$X`, `${X}` or `${X:-}` alone: `-d "$X/bin"` passes with X empty."""
+  match = re.fullmatch(r"\$(?:([A-Za-z_]\w*|\d)|\{([A-Za-z_]\w*|\d)(?::?-)?\})", word)
   return {match.group(1) or match.group(2)} if match else set()
 
 
@@ -681,9 +1297,7 @@ def whole_condition(words: list[str], before: str) -> bool:
   return before not in {"&&", "||"} and not cut and not {"-a", "-o", "||"} & set(words)
 
 
-def exits_ahead(
-  commands: list[tuple[list[str], str]], start: int, end_word: str, exits: set[str]
-) -> bool:
+def exits_ahead(commands: Commands, start: int, end_word: str, exits: set[str]) -> bool:
   """Whether the `{ ...; }` group or `then ... fi` body from `start` always exits.
 
   Only an `exit` at the body's own level counts: not one after `&&`, `||` or
@@ -728,9 +1342,27 @@ def track_test(
     not negated and following == "||" and exits
   ):
     for name in names:
-      shell.env[name] = GUARDED
+      shell.env[name] = shell.env.get(name) or GUARDED
   elif (not negated and following == "&&") or (negated and following == "||"):
     shell.chain_guards |= names
+
+
+def assign(word: str, shell: Shell) -> None:
+  """`X=v`, `X+=v`, `A=(a b)`, `A+=(c)`, `A[0]=v`."""
+  target, value = marked(word).split("=", 1)
+  adds = target.endswith("+")
+  name, _, key = target.removesuffix("+").partition("[")
+  items = word.items if isinstance(word, Word) else None
+  if items is None:
+    text = shell.expand(Word(value) if isinstance(word, Word) else value)
+    if not key:
+      shell.put(name, shell.env.get(name, "") + text if adds else text)
+      return
+    made, adds = [text], True
+  else:
+    made = [str(one) for one in shell.words(cast("list[str]", items))]
+  made = [*(shell.arrays.get(name, []) if adds else []), *made]
+  shell.put(name, next(iter(made), ""), made)
 
 
 def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
@@ -739,8 +1371,9 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
   if all(ASSIGNMENT_RE.match(w) for w in words) or first in ASSIGNERS:
     for word in words:
       if ASSIGNMENT_RE.match(word):
-        name, value = word.split("=", 1)
-        shell.env[name] = shell.expand(value)
+        assign(word, shell)
+        if first in {"local", "declare", "typeset"}:
+          shell.locals.add(re.split(r"[+=[]", word, maxsplit=1)[0])
       if first == "export" and word != first:
         shell.exported.add(word.split("=", 1)[0])
     return True
@@ -754,11 +1387,13 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
     shell.nounset = shell.nounset or any(
       re.fullmatch(r"-[a-zA-Z]*u[a-zA-Z]*", w) or w == "nounset" for w in words[1:]
     )
+    if any(re.fullmatch(r"\+[a-zA-Z]*u[a-zA-Z]*", w) for w in words[1:]):
+      shell.nounset = False
   elif first == ":":
     for word in words[1:]:
       shell.expand(word)  # ${X:=d} assigns
       for match in re.finditer(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?\?", word):
-        shell.env[match.group(1)] = GUARDED
+        shell.env[match.group(1)] = shell.env.get(match.group(1)) or GUARDED
   elif first in {"cd", "pushd"}:
     args = [w for w in words[1:] if not w.startswith("-") or w == "-"]
     target = args[0] if args else "~"
@@ -768,11 +1403,14 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
       shell.dirstack.append(shell.cwd)
     shell.empty = []
     new = None if target == "-" else shell.resolve(target)
-    if new is None and shell.empty and "$(...)" not in shell.empty:
+    if new is None and "$(...)" in shell.empty:
+      # `cd $(git ...)` goes home when that prints nothing; quoted, it stays put.
+      new = shell.cwd if QUOTED_RE.search(marked(target)) else HOME
+    elif new is None and shell.empty:
       new = HOME  # `cd $UNSET` goes home (bash and zsh)
     shell.cwd = new
   elif first == "popd":
-    shell.cwd = shell.dirstack.pop() if shell.dirstack else None
+    shell.cwd = shell.dirstack.pop() if shell.dirstack else shell.cwd
   else:
     return False
   return True
@@ -781,35 +1419,31 @@ def track(words: list[str], shell: Shell) -> bool:  # noqa: C901, PLR0912
 @dataclass
 class Segment:
   words: list[str]
-  opens: bool
+  opens: int
   closes: int
   starts_if: bool
   ends_if: bool
 
 
+def same_kind(word: str, text: str) -> str:
+  return Word(text, word.items) if isinstance(word, Word) else text
+
+
 def segment(raw: list[str], shell: Shell) -> Segment:
   """Drop keywords, subshell parens, function heads and case labels."""
-  opens = raw[0] == "(" or (
-    raw[0].startswith("(") and not raw[0].startswith(("$(", "(("))
-  )
-  closes = sum(1 for w in raw if w == ")")
-  words = list(raw)
-  if opens and words[0] != "(":
-    words[0] = words[0].lstrip("(")
-  last = words[-1]
-  while last.endswith(")") and last != ")" and last.count(")") > last.count("("):
-    last, closes = last[:-1], closes + 1
-  words[-1] = last
+  opens, closes = (sum(marked(w) == paren for w in raw) for paren in "()")
   for n, word in enumerate(raw):
     if (
       word == "()"
-      or FUNCTION_HEAD_RE.fullmatch(word)
+      or FUNCTION_HEAD_RE.fullmatch(marked(word))
       or (n == 0 and word == "function")
     ):
       shell.functions += 1
     elif word == "}" and shell.functions:
       shell.functions -= 1
-  words = [w for w in words if w != ")"]  # keep "": `[ "$X" != "" ]`
+  words = [w for w in raw if marked(w) != ")"]  # keep "": `[ "$X" != "" ]`
+  if words[:2] == ["time", "("]:
+    words = words[1:]
   while words:
     if words[0] == "case":  # `case $x in a) rm ...`: skip to the label
       words = words[words.index("in") + 1 :] if "in" in words else []
@@ -838,89 +1472,577 @@ def segment(raw: list[str], shell: Shell) -> Segment:
   )
 
 
-def judge_words(words: list[str], shell: Shell, ctx: Scan) -> str | None:  # noqa: C901, PLR0911
-  if not all(ASSIGNMENT_RE.match(w) for w in words):
-    words = unwrap(words)
-  if not words or track(words, shell):
+def bare(words: list[str]) -> list[str]:
+  """The words without their redirections."""
+  out: list[str] = []
+  skip = False
+  for word in words:
+    redirect = REDIRECT_RE.match(word)
+    if skip or redirect or HEREDOC_TOKEN_RE.fullmatch(word):
+      skip = bool(not skip and redirect and not redirect.group(1))
+    else:
+      out.append(word)
+  return out
+
+
+def printed(raw: list[str], shell: Shell) -> str | None:  # noqa: C901, PLR0911, PLR0912
+  """What a command prints, for the few whose output the hook can work out."""
+  words = unwrap(segment(raw, shell.fork()).words)
+  if not words:
     return None
   name = Path(words[0]).name
+  fed, text = redirected(raw, shell)
+  stdin = text if fed else shell.stdin
+  if name not in PRINTERS or any(map(STDOUT_AWAY_RE.search, map(marked, raw))):
+    return None
+  args: list[str] = [*shell.words(bare(words[1:]))]
+  options = [w for w in args if w.startswith("-") and len(w) > 1]
+  operands = [w for w in args if w not in options]
+  if name in {"echo", "print"}:
+    while args and re.fullmatch(r"-[neErl]+|--", args[0]):
+      args = args[1:]
+    line = ("\n" if "-l" in options else " ").join(args) + "\n"
+    return unescape(line) if "-e" in options or not shell.world.splits else line
+  if name == "printf" and args:
+    return formatted(args[1:] if args[0] == "--" else args)
+  if name in {"cat", "tee", "sort", "uniq"}:
+    return stdin if name == "tee" or not operands else None
+  if name == "tr" and stdin is not None and len(operands) == len(args) == 2:  # noqa: PLR2004
+    old, new = map(unescape, operands)
+    return stdin.translate(dict.fromkeys(map(ord, old), new[-1:]))
+  if name == "ls" and not any("l" in w for w in options):
+    if any("d" in w for w in options) or any(c in w for w in operands for c in "*?"):
+      return "\n".join(operands)
+    return "*" if operands in ([], ["."], ["./"]) else None
+  if name in {"find", "gfind"}:
+    roots, narrowed, rest = find_scope([name, *args])
+    if narrowed or "-delete" in rest or "-exec" in rest:
+      return None
+    end = "\0" if "-print0" in rest else "\n"
+    return end.join(path for root in roots for path in (root, f"{root}/*"))
+  if name == "pwd":
+    return str(shell.cwd or "")
+  known = operands and all(operands) and not any(GUARDED in w for w in operands)
+  if name in {"realpath", "readlink"} and known:
+    return "\n".join(operands)
+  if name == "dirname" and known:
+    return "\n".join(os.path.dirname(w.rstrip("/")) or "." for w in operands)  # noqa: PTH120
+  return None
+
+
+def formatted(args: list[str]) -> str:
+  """`printf FORMAT ARG...`, the format again while there are arguments."""
+  shape, rest = unescape(args[0]), args[1:]
+  slots = len(re.findall(r"%[-+ #0-9.*]*[a-zA-Z]", shape.replace("%%", "")))
+  out = ""
+  while True:
+    values = iter(rest[:slots])
+    out += re.sub(
+      r"%%|%[-+ #0-9.*]*[a-zA-Z]",
+      lambda m, v=values: "%" if m[0] == "%%" else next(v, ""),
+      shape,
+    )
+    rest = rest[slots:]
+    if not rest or not slots:
+      return out
+
+
+def redirected(raw: list[str], shell: Shell) -> tuple[bool, str | None]:
+  """(whether the command's input is redirected, its text if that's known)."""
+  for n, word in enumerate(raw):
+    after = raw[n + 1] if n + 1 < len(raw) else ""
+    token = HEREDOC_TOKEN_RE.fullmatch(word)
+    if token:
+      return True, body(int(token.group(1)), shell)
+    if word == "<<<":
+      return True, shell.expand(after) + "\n"
+    if word == "<" and after.startswith("<("):  # `< <(echo a b)`
+      inside = [same_kind(after, marked(after)[2:]), *raw[n + 2 :]]
+      last = marked(inside[-1])
+      inside[-1] = same_kind(inside[-1], last.removesuffix(")"))
+      return True, printed(inside, shell) if last.endswith(")") else None
+    if word.startswith("<") and not word.startswith("<("):
+      return True, None
+  return False, None
+
+
+def body(index: int, shell: Shell) -> str:
+  """A here-document's text: `<<EOF` expands it, `<<'EOF'` doesn't."""
+  text = shell.ctx.bodies[index] + "\n"
+  return shell.expand(Word(DQ + text + DQ_END)) if index in shell.ctx.live else text
+
+
+def read_names(  # noqa: C901
+  words: list[str], shell: Shell, ifs: str | None, *, loop: bool
+) -> None:
+  """`read X Y`, `read -a A`, `mapfile A`, from an input the hook may know."""
+  names: list[str] = []
+  options = ""
+  skip = False
+  for word in bare(words[1:]):
+    if skip:
+      skip = False
+    elif word.startswith("-"):
+      options += word[1:]
+      skip = word[-1] in "dinNptuOsCc" and word[-1] != "s" and word != "-t"
+    elif re.fullmatch(r"[A-Za-z_]\w*", word):
+      names.append(word)
+  every = words[0] in {"mapfile", "readarray"}
+  lines = re.split(r"[\n\0]", re.sub(r"[\n\0]\Z", "", shell.stdin or ""))
+  if shell.stdin is None or (loop and not shell.stdin):
+    lines = [GUARDED]  # not known, or no turn at all; `<<< ""` gives one
+  elif loop:  # each turn reads the next line
+    lines = [shell.world.choose(worst_first(lines, shell))]
+  elif not every:
+    shell.stdin = "\n".join(lines[1:])
+  cutter = re.compile(f"[{re.escape(ifs)}]+") if ifs else shell.ifs()
+  if every or set("aA") & set(options):
+    items = lines if every else [w for w in shell.ifs().split(lines[0]) if w]
+    for name in names or ["MAPFILE"]:
+      shell.put(name, items[0] if items else "", items)
+    return
+  rest = lines[0] if ifs == "" else lines[0].strip()
+  for n, name in enumerate(names):
+    if n + 1 < len(names) and ifs != "":
+      first, _, rest = cutter.sub("\n", rest, count=1).partition("\n")
+    else:
+      first, rest = rest, "" if n + 1 == len(names) else rest
+    shell.put(name, first or (GUARDED if GUARDED in lines[0] else ""))
+
+
+def bind(  # noqa: C901, PLR0912
+  words: list[str], shell: Shell, ifs: str | None, *, loop: bool
+) -> bool:
+  """Give names the values the hook can follow; True if nothing else to do."""
+  first = words[0]
+  if first in {"for", "select"} and len(words) > 1:
+    if words[2:3] == ["in"]:
+      made = shell.words(words[3:])
+      values = [str(one) for one in made]
+      if any("$(...)" in one.empty for one in made) or not values:
+        values = [one for one in values if one] + [GUARDED]
+    else:
+      values = shell.args or [GUARDED]
+    shell.put(words[1], shell.world.choose(worst_first(values, shell)))
+    return True
+  if first in {"read", "mapfile", "readarray"}:
+    read_names(words, shell, ifs, loop=loop)
+    return True
+  if first == "set":
+    shell.errexit = shell.errexit or any(
+      re.fullmatch(r"-[a-zA-Z]*e[a-zA-Z]*", w) or w == "errexit" for w in words[1:]
+    )
+    plain = len(words) > 1 and not words[1].startswith(("-", "+"))
+    if "--" in words or plain:
+      start = words.index("--") + 1 if "--" in words else 1
+      shell.args = [str(one) for one in shell.words(words[start:])]
+  elif first == "unset":
+    for name in words[1:]:
+      shell.env.pop(name, None)
+      shell.arrays.pop(name, None)
+  elif first == "shift" and shell.args:
+    count = int(words[1]) if len(words) > 1 and words[1].isdigit() else 1
+    shell.args = shell.args[count:]
+  elif first in ASSIGNERS and "-n" in words:  # `declare -n ref=HOME`
+    for word in words[1:]:
+      if ASSIGNMENT_RE.match(word):
+        name, _, target = word.partition("=")
+        shell.put(name, shell.value(target))
+    return True
+  elif first == "printf" and words[1:2] == ["-v"] and len(words) > 3:  # noqa: PLR2004
+    shell.put(words[2], formatted([*shell.words(words[3:])]))
+  return False
+
+
+def worst_first(values: list[str], shell: Shell) -> list[str]:
+  """Without repeats, and a protected path first: TURNS_MAX may stop the rest."""
+
+  def rank(value: str) -> int:
+    path = shell.locate(value, shell.cwd)
+    if not value or (path and danger(path, "rm -r")):
+      return 0
+    return 1 if value[0] in "~/" or ".." in value or not value.strip("./*") else 2
+
+  key = (shell.cwd, *values)
+  if key not in shell.ctx.sorted:
+    shell.ctx.sorted[key] = sorted(dict.fromkeys(values), key=rank)[:TURNS_MAX]
+  return shell.ctx.sorted[key]
+
+
+def fed_by_xargs(prefix: list[str], words: list[str], shell: Shell) -> list[str]:
+  """`echo a b | xargs rm`: the command with the words xargs would add."""
+  if not shell.stdin:
+    return words
+  options = prefix[[Path(w).name for w in prefix].index("xargs") + 1 :]
+  mark = next(
+    (
+      w[2:] or (options[n + 1] if w != "-i" and n + 1 < len(options) else "{}")
+      for n, w in enumerate(options)
+      if w[:2] in {"-I", "-i", "-J"}
+    ),
+    None,
+  )
+  whole = any(re.match(r"-\w*[0d]", w) for w in options)
+  stdin = shell.stdin if whole else re.sub(r"[\"'\\]", "", shell.stdin)
+  lines = [one.strip() for one in re.split(r"[\n\0]", stdin) if one.strip()]
+  if mark is None or not lines:
+    items = lines if whole else stdin.split()
+    return [*words, *map(Word.literal, items)]
+  line = shell.world.choose(worst_first(lines, shell))
+  return [Word(marked(word).replace(mark, line)) for word in words]
+
+
+def judge_words(  # noqa: C901, PLR0911, PLR0912
+  words: list[str], shell: Shell, *, loop: bool = False
+) -> str | None:
+  own: dict[str, str] = {}  # `X=1 bash -c ...`: set for that command alone
+  if not all(ASSIGNMENT_RE.match(w) for w in words):
+    inner = unwrap(words)
+    prefix = words[: len(words) - len(inner)]
+    for word in filter(ASSIGNMENT_RE.match, prefix):
+      own[word.split("=", 1)[0]] = shell.expand(
+        Word(marked(word).split("=", 1)[1]) if isinstance(word, Word) else word
+      )
+    if inner and "$" in inner[0]:  # `$SUDO rm -rf x`, `CMD="rm -rf"; $CMD x`
+      start = [Word.literal(one) for one in shell.words(inner[:1])]
+      inner = unwrap([*start, *inner[1:]])
+    if inner and any(Path(w).name == "xargs" for w in prefix):
+      inner = fed_by_xargs(prefix, inner, shell)
+    words = inner
+  if not words or bind(words, shell, own.get("IFS"), loop=loop) or track(words, shell):
+    return None
+  name = Path(words[0]).name
+  if name in shell.bodies:
+    return call(name, [str(one) for one in shell.words(bare(words[1:]))], shell)
   if name in REMOTE_COMMANDS or name in TEXT_COMMANDS:
     return None
   if name in SHELLS:
-    script = shell_script(words, ctx)
-    return inspect(script, shell.cwd, shell.known(child=True)) if script else None
+    return judge_shell(words, shell, own)
   if name == "eval":
-    return inspect(" ".join(words[1:]), shell.cwd, shell.known())
+    text = " ".join(shell.expand(word, keep=True) for word in bare(words[1:]))
+    return inspect(text, shell)
   if name == "trap" and len(words) > 1:
     script = words[2] if words[1] == "--" and len(words) > 2 else words[1]  # noqa: PLR2004
-    return inspect(script, shell.cwd, shell.known())
+    script = shell.expand(script, keep=True)
+    shell.traps.append(script)  # it runs at the end, with what's set by then
+    return inspect(script, shell.fork())
   if name == "gio" and words[1:2] == ["trash"]:
-    verb, targets = "trash", words[2:]
-  elif name in DELETERS:
-    kind = DELETERS[name]
-    verb, targets = find_call(words) if kind == "find" else rm_call(kind, words[1:])
-  else:
+    name, words = "trash", words[1:]
+  if name not in DELETERS:
     return None
+  kind = DELETERS[name]
+  args: list[str] = [*shell.words(words[1:])]
+  verb, targets = find_call([name, *args]) if kind == "find" else rm_call(kind, args)
   for target in targets if verb else []:
-    reason = check_target(target, shell, verb)
+    reason = check_target(cast("Field", target), shell, verb)
     if reason:
       return reason
   return None
 
 
-def inspect(  # noqa: C901, PLR0912
-  command: str, cwd: Path | None, env: dict[str, str] | None = None
-) -> str | None:
-  shell = Shell(cwd) if env is None else Shell(cwd, dict(env))
-  ctx = Scan()
-  commands = split_commands(command, ctx)
-  for sub in ctx.subs:  # `x=$(rm -rf "$D"/*)` still runs the delete
-    reason = inspect(sub, cwd, env)
-    if reason:
-      return reason
-  for n, (raw, sep) in enumerate(commands):
-    part = segment(raw, shell)
-    if part.opens:
-      shell.subshells.append(shell.cwd)
-    words = part.words
-    is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
-    if is_test:
-      stops = {"exit", "return"} if shell.functions else {"exit"}
-      following, after = commands[n + 1] if n + 1 < len(commands) else ([], ";")
-      exits = (following[:1] and following[0] in stops and after not in {"|", "&"}) or (
-        following[:1] == ["{"] and exits_ahead(commands, n + 1, "}", stops)
-      )
-      prefix = raw[: raw.index(words[0])] if words[0] in raw else []
-      negated = (("!" in words) != ("-z" in words)) != ("!" in prefix)
-      before = commands[n - 1][1] if n else ";"
-      whole = whole_condition(words, before)
-      exits = exits and whole and sep in {"&&", "||"} and not shell.functions
-      if_body = part.starts_if and sep not in {"&&", "||"} and whole
-      fails_fast = if_body and negated and not shell.functions
-      if fails_fast and exits_ahead(commands, n + 1, "fi", stops):
-        for name in tested_names(words):
-          shell.env[name] = GUARDED
-      if before != "||":  # `[ -n A ] || [ -n B ] && rm`: B may still be empty
-        track_test(shell, words, sep, exits=bool(exits), negated=negated)
-      if if_body and not negated:
-        shell.if_guards |= tested_names(words)
-    elif words:
-      reason = judge_words(words, shell, ctx)
+def judge_shell(words: list[str], shell: Shell, own: dict[str, str]) -> str | None:
+  """Judge a child shell's script, split as that shell does: bash inside zsh too."""
+  splits = shell.world.splits
+  script, args = child_script(words, shell, own)
+  shell.world.splits = Path(words[0]).name != "zsh"
+  try:
+    return inspect(script, shell.child(args, own)) if script else None
+  finally:
+    shell.world.splits = splits
+
+
+def child_script(
+  words: list[str], shell: Shell, own: dict[str, str]
+) -> tuple[str | None, list[str]]:
+  """`bash -c S a b`, `bash <<EOF`, `bash <<< S`, `echo S | bash`."""
+  script = shell_script(words, shell.ctx)
+  args: list[str] = []
+  if script is not None and script in words:
+    script = shell.expand(script, keep=True)
+    after = words[[*map(str, words)].index(str(shell_script(words, shell.ctx))) + 1 :]
+    args = [str(one) for one in shell.words(bare(after))]
+    own |= {"0": args[0]} if args else {}
+    args = args[1:]
+  else:
+    operands = bare(words[1:])
+    if "-s" in operands:  # `bash -s -- a b <<EOF`
+      after = [w for w in operands[operands.index("-s") + 1 :] if w != "--"]
+      args = [str(one) for one in shell.words(after)]
+      operands = []
+    if script is not None:
+      script = redirected(words, shell)[1]
+    elif all(word.startswith("-") for word in operands):
+      script = shell.stdin
+  return script, args
+
+
+def call(name: str, args: list[str], shell: Shell) -> str | None:
+  """Judge a function's body with the arguments this call gives it."""
+  if shell.depth >= DEPTH_MAX:
+    return None
+  before = shell.fork()
+  shell.args, shell.functions, shell.locals = args, 1, set()
+  shell.depth += 1
+  reason = run(shell.bodies[name], shell, called=True)
+  shell.depth -= 1
+  for key, value in list(shell.env.items()):
+    if key in shell.locals or value == GUARDED:  # a `return` guarded it in there only
+      shell.env[key] = before.env.get(key, "")
+  for key in shell.locals:
+    shell.arrays.pop(key, None)
+    shell.arrays |= {k: v for k, v in before.arrays.items() if k == key}
+  shell.args, shell.functions, shell.locals = (
+    before.args,
+    before.functions,
+    before.locals,
+  )
+  return reason
+
+
+def openings(raw: list[str]) -> list[str]:
+  """The words that open or close a block where this command starts."""
+  out: list[str] = []
+  skip = False
+  for n, word in enumerate(raw):
+    if skip or word in {"()", "("} or FUNCTION_HEAD_RE.fullmatch(word):
+      skip = False
+    elif re.fullmatch(r"\(?[^\s()]+\)", word):  # `label) if ...`
+      continue
+    elif word == "function":
+      skip = True
+    elif word in KEYWORDS | BLOCKS.keys() | {"esac"}:
+      out.append(word)
+      if word in {"for", "select", "case"}:
+        break
+    elif raw[n + 1 : n + 2] != ["()"]:
+      break
+  return out
+
+
+def block_ends(commands: Commands, start: int) -> list[int]:
+  """The commands that close the blocks `start` opens, the inner one first."""
+  opened: list[bool] = []  # whether each block still open is one of `start`'s
+  ends: list[int] = []
+  for n in range(start, len(commands)):
+    raw = commands[n][0]
+    words = openings(raw)
+    if raw[-1] == "}" and raw[0] != "}":  # zsh's `{ cmd }`
+      words.append("}")
+    for word in words:
+      if word in BLOCKS:
+        opened.append(n == start)
+      elif word in BLOCKS.values() and opened and opened.pop():
+        ends.append(n)
+    if not any(opened):
+      break
+  return ends
+
+
+def define(commands: Commands, n: int, shell: Shell) -> int | None:
+  """Keep a function's body, to judge again with what each call gives it.
+
+  Returns the command that closes it, when `n` starts one.
+  """
+  raw, sep = commands[n]
+  at = next((n for n, word in enumerate(raw) if word not in KEYWORDS | {"("}), 0)
+  if raw[at] == "function" and len(raw) > at + 1:
+    name = raw[at + 1].removesuffix("()")
+  elif FUNCTION_HEAD_RE.fullmatch(raw[at]):
+    name = raw[at][:-2]
+  else:
+    name = raw[at] if raw[at + 1 : at + 2] == ["()"] else ""
+  opener = next((n for n in range(at, len(raw)) if raw[n] in {"{", "("}), None)
+  if not name or opener is None:
+    return None
+  if raw[opener] == "(":  # `f() ( cd "$1" && ... )`
+    end = subshell_end([(raw[opener:], sep), *commands[n + 1 :]]) + n
+    shell.bodies[name] = [(raw[opener:], sep), *commands[n + 1 : end + 1]]
+    return end
+  start = opener + 1
+  end = body_end(commands, n, start)
+  inside: Commands = [(raw[start:], sep)] if raw[start:] else []
+  shell.bodies[name] = inside + commands[n + 1 : end]
+  return end
+
+
+def body_end(commands: Commands, n: int, start: int) -> int:
+  """Where a body ends whose `{` is the word before `start` of command `n`."""
+  first, sep = commands[n]
+  ends = block_ends([(["{", *first[start:]], sep), *commands[n + 1 :]], 0)
+  return n + (ends[-1] if ends else 0)
+
+
+def subshell_end(commands: Commands) -> int:
+  """The command with the `)` that closes the `(` these start with."""
+  depth = 0
+  for n, (raw, _) in enumerate(commands):
+    depth += sum({"(": 1, ")": -1}.get(marked(word), 0) for word in raw)
+    if depth <= 0:
+      return n
+  return len(commands) - 1
+
+
+def stops_next(commands: Commands, n: int, stops: set[str]) -> bool:
+  """Whether what follows command `n` is an `exit`, or a `{ ...; exit; }`."""
+  following, after = commands[n + 1] if n + 1 < len(commands) else ([], ";")
+  return (
+    following[:1] != [] and following[0] in stops and after not in {"|", "&"}
+  ) or (following[:1] == ["{"] and exits_ahead(commands, n + 1, "}", stops))
+
+
+def inspect(command: str, shell: Shell) -> str | None:
+  if shell.depth >= DEPTH_MAX:
+    return None
+  shell.depth += 1
+  reason = run(split_commands(command, shell.ctx), shell)
+  shell.depth -= 1
+  return reason
+
+
+def judge_substitutions(raw: list[str], shell: Shell) -> str | None:
+  """`x=$(rm -rf "$D"/*)` still runs the delete; keep what the others print."""
+  for word in raw:
+    for match in SUB_RE.finditer(marked(word)):
+      index = int(match.group(1))
+      inside = shell.fork()
+      reason = inspect(shell.ctx.inner[index], inside)
       if reason:
         return reason
+      said = "" if shell.world.mute else "".join(inside.said)
+      shell.world.outputs[index] = said.rstrip("\n")
+  return None
+
+
+def judge_test(
+  commands: Commands, n: int, part: Segment, shell: Shell, *, called: bool
+) -> None:
+  """What a `[ ... ]` proves for the commands after it."""
+  raw, sep = commands[n]
+  words = part.words
+  outside = not shell.functions or called
+  stops = {"exit", "return"} if shell.functions else {"exit"}
+  prefix = raw[: raw.index(words[0])] if words[0] in raw else []
+  negated = (("!" in words) != ("-z" in words)) != ("!" in prefix)
+  before = commands[n - 1][1] if n else ";"
+  whole = whole_condition(words, before)
+  exits = stops_next(commands, n, stops) and whole and sep in {"&&", "||"} and outside
+  if_body = part.starts_if and sep not in {"&&", "||"} and whole
+  if if_body and negated and outside and exits_ahead(commands, n + 1, "fi", stops):
+    for name in tested_names(words):
+      shell.env[name] = shell.env.get(name) or GUARDED
+  # `[ -n A ] || [ -n B ] && rm`, `cd x && [ -z B ] || rm`: B may still be empty
+  if before != "||" and (before, sep) != ("&&", "||"):
+    track_test(shell, words, sep, exits=exits, negated=negated)
+  if if_body and not negated:
+    shell.if_guards |= tested_names(words)
+
+
+def run(  # noqa: C901, PLR0912, PLR0915
+  commands: Commands, shell: Shell, *, called: bool = False
+) -> str | None:
+  """Follow the commands in order; the reason to refuse the first bad delete."""
+  subshells: list[Shell] = []  # the state each open one started from
+  left: list[Path | None] = []  # the folders this && chain's `cd`s came from
+  fed_until = -1  # the last command that gets shell.stdin
+  piped: str | None = None
+  outside: dict[int, Shell] = {}  # by a function's last command: the state before it
+  opened: dict[int, int] = {}  # by a block's last command: what was said before it
+  before = ";"
+  for n, (raw, sep) in enumerate(commands):
+    shell.world.steps += 1
+    if shell.world.steps > STEPS_MAX:
+      raise UnparsableError
+    reason = judge_substitutions(raw, shell)
+    if reason:
+      return reason
+    loop = bool({"while", "until"} & set(openings(raw)))
+    ends = [end for end in block_ends(commands, n) if end > n]
+    end = ends[-1] if ends else n
+    opened |= dict.fromkeys(ends, len(shell.said))
+    if loop and shell.args and any("shift" in words for words, _ in commands[n:end]):
+      turn = shell.world.choose([str(at) for at in range(len(shell.args))])
+      shell.args = shell.args[int(turn) :]
+    fed, text = redirected(raw, shell)
+    for closing in ends:  # `while read X; do ...; done <<< "$(...)"`
+      if not fed:
+        judge_substitutions(commands[closing][0], shell)
+        fed, text = redirected(commands[closing][0], shell)
+        end = closing if fed else end
+    if fed or before in {"|", "|&"}:
+      shell.stdin, fed_until = text if fed else piped, max(end, fed_until)
+    elif n > fed_until and not called:
+      shell.stdin = None
+    if (body_ends := define(commands, n, shell)) is not None:
+      outside[body_ends] = shell.fork()
+    part = segment(raw, shell)
+    subshells += [shell.fork() for _ in range(part.opens)]
+    words = part.words
+    is_test = bool(words) and Path(words[0]).name in {"[", "[[", "test"}
+    cwd = shell.cwd
+    if is_test:
+      judge_test(commands, n, part, shell, called=called)
+    elif words:
+      reason = judge_words(words, shell, loop=loop)
+      if reason:
+        return reason
+    text = printed(raw, shell) if words else None
+    if sep in {"|", "|&"}:
+      block = shell.said[opened[n] :] if n in opened else []
+      piped = "".join(block) or text
+      del shell.said[len(shell.said) - len(block) :]
+    elif text:
+      shell.said.append(text)
+    if shell.cwd != cwd and words[0] != "popd" and not part.starts_if:
+      left.append(cwd)
+    if sep == "||" and stops_next(commands, n, {"exit", "return"}):
+      left = []
     for _ in range(part.closes):
-      if shell.subshells:
-        shell.cwd = shell.subshells.pop()
+      if subshells:
+        shell.back_to(subshells.pop())
+        left = []
+    if sep != "&&":
+      if not shell.errexit:
+        shell.elsewhere += left
+      left = []
     if sep != "&&" and not (is_test and sep == "||"):
       shell.chain_guards = set()
     if part.ends_if:
       shell.if_guards = set()
+    before = sep
+    if n in outside:  # defining a function changes nothing: its calls do
+      shell.back_to(outside[n])
+      shell.said = []
+  return None
+
+
+def verdict(command: str, cwd: Path) -> str | None:
+  """Judge the command as bash and as zsh would run it, at every loop turn."""
+  ctx = Scan()
+  worlds = [(True, False), (False, False)] + [(True, True)] * ("IFS" in command)
+  for splits, only_ifs, mute in [(*w, mute) for mute in (False, True) for w in worlds]:
+    if mute and not ctx.inner:
+      break
+    turn, turns, steps, diagonal = 0, 1, 0, False
+    while turn < min(turns, TURNS_MAX) and steps < STEPS_MAX:
+      world = World(splits, only_ifs, mute, diagonal, turn)
+      shell = Shell(cwd, world=world, ctx=ctx)
+      reason = inspect(command, shell)
+      for script in shell.traps:
+        reason = reason or inspect(script, shell)
+      if reason:
+        return reason
+      # Past the limit, each value of each loop still gets its turn.
+      diagonal = world.turns > TURNS_MAX
+      turns = world.longest if diagonal else world.turns
+      turn, steps = turn + 1, steps + world.steps
   return None
 
 
 def judge(command: str, cwd: Path) -> str | None:
+  if not DELETER_RE.search(command):
+    return None
   try:
-    return inspect(command, cwd)
+    return verdict(MARK_RE.sub("?", command), cwd)
   except Exception:  # noqa: BLE001 - an unreadable delete is denied, anything else passes
     if DELETE_HINT_RE.search(command) and RECURSIVE_HINT_RE.search(command):
       return (
@@ -964,7 +2086,10 @@ def main() -> int:
     command = argv[2] if is_script else shlex.join(argv)
   if not isinstance(command, str) or not command:
     return 0
+  signal.signal(signal.SIGALRM, give_up)
+  signal.alarm(SECONDS_MAX)
   reason = judge(command, Path(str(data.get("cwd") or Path.cwd())))
+  signal.alarm(0)
   if reason:
     deny(reason)
   return 0

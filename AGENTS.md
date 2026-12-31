@@ -17,9 +17,10 @@ Ubuntu, and Fedora/Asahi: not a unified application or framework.
 - `config/paths.sh` owns shared host paths (`OM_PATHS_FILE` overrides it). Use
   `$HOME` and those variables, not machine-specific absolute paths.
 - `scripts/agent_delete_guard`: the agent-harness PreToolUse hook that blocks
-  recursive deletes reaching `/` or a home directory. The user's harness
-  settings wire it in, so edits take effect immediately; `sannux_ephemeral`
-  copies it into every Sannux `claude-code` run.
+  recursive deletes reaching `/` or a home directory, reading the command as
+  bash and as zsh would. The user's harness settings wire it in, so edits take
+  effect immediately; `sannux_ephemeral` copies it, one file, into every Sannux
+  `claude-code` run.
 - `scripts/agent_command_guard`: its sibling hook, wired the same way (not into
   Sannux runs): blocks commands that print secret values, broad `git add` or
   `git commit` in shared checkouts, `gh` writes outside the owner's repos or

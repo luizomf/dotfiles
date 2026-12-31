@@ -425,6 +425,50 @@ NOISE = "".join(
 )
 
 
+class VariableCommandTests(unittest.TestCase):
+  """bash splits an unquoted variable, so one can hold a whole command."""
+
+  def test_reads_the_command_a_variable_holds(self):
+    for command in (
+      'C="printenv FAKE_API_KEY"; $C',
+      "C=printenv; $C FAKE_API_KEY",
+      'C="printenv FAKE_API_KEY"; eval "$C"',
+      'C="printenv FAKE_API_KEY"; bash -c "$C"',
+      'A=(printenv FAKE_API_KEY); "${A[@]}"',
+      'case "$1" in\n  (a) echo hi ;;\n  (b) printenv FAKE_API_KEY ;;\nesac',
+      "echo usage: function NAME\nprintenv FAKE_API_KEY",
+      'F="notes.md auth.json"; cat $F',
+      'F=(notes.md auth.json); cat "${F[@]}"',
+      'K="kill -9 1"; $K',
+      'K="kill -9"; sudo $K 1',
+      "K=(kill -9 1)\n${K[@]}",
+      'X="-f node"; pkill $X',
+      "if true; then K=killall; $K node; fi",
+    ):
+      with self.subTest(command=command):
+        self.assertIn("Blocked:", decide(command))
+
+  def test_shows_names_and_never_a_value(self):
+    with mock.patch.dict(os.environ, {"FAKE_API_KEY": "hunter2"}):
+      reason = decide('X="$FAKE_API_KEY x"; C="echo $FAKE_API_KEY"; $C $X')
+    self.assertIn("Blocked:", reason)
+    self.assertNotIn("hunter2", reason)
+
+  def test_allows_ordinary_variables(self):
+    for command in (
+      'G="git status"; $G --short',
+      'F="a.py b.py"; cat $F',
+      'M="kill -9 1"; echo "$M"',
+      'M="use printenv FAKE_API_KEY"; git commit -m "$M" -- a.py',
+      "P=4242; kill $P",
+      'P=$(pgrep -f "scripts/drill -F"); kill ${(f)P}',
+      'P=($(pgrep -f "scripts/drill -F")); kill "${P[@]}"',
+      "for K in a b; do $K 1; done",
+    ):
+      with self.subTest(command=command):
+        self.assertEqual(decide(command), "")
+
+
 class EnvFileContentTests(unittest.TestCase):
   """Env files are judged by their settings, read in-process, never printed."""
 
@@ -641,6 +685,16 @@ class SharedCheckoutTests(unittest.TestCase):
 
   def decide(self, command: str, cwd: Path | None = None) -> str:
     return decide(command, cwd or self.shared, self.env)
+
+  def test_blocks_a_broad_add_kept_in_a_variable(self):
+    for command in (
+      'G="git add"; $G -A',
+      'O="-q -A"; git add $O',
+      'G=(git add -A); "${G[@]}"',
+      f'G="git -C {self.shared}"; $G add -A',
+    ):
+      with self.subTest(command=command):
+        self.assertIn("Blocked:", self.decide(command))
 
   def test_blocks_commands_that_sweep_in_other_agents_edits(self):
     for command in (
@@ -1184,6 +1238,7 @@ class UnpushedMergeTests(unittest.TestCase):
       f"git push && {merge}",
       "for n in 5 6; do gh pr merge $n -sd; done",
       "X=--web; gh pr merge $X -sd",
+      "gh pr merge --web -sd",
     ):
       with self.subTest(command=command):
         self.assertEqual(self.decide(command), "")
@@ -1655,6 +1710,13 @@ class ProcessKillTests(KillTestCase):
     self.assertIn("pid 1", decide("kill -9 1"))
     self.assertIn("children of pid 1", decide("pkill -P 1"))
     self.assertIn("may print 1", decide("p=$(pgrep x || echo 1); kill ${p:?}"))
+
+  def test_the_message_shows_the_pattern_as_written(self):
+    # It goes to the transcript, and the pattern may hold a key.
+    for command in ('pkill -f "$TOKEN"', 'X="-f $TOKEN"; pkill $X', "pkill $TOKEN"):
+      with self.subTest(command=command):
+        self.assertNotIn("zzfake", decide(f"TOKEN=.*zzfake; {command}").lower())
+    self.assertIn("contains `$TOKEN`", decide('TOKEN=zzfake; pkill -f "$TOKEN"'))
 
   def test_a_number_in_the_agents_directory_names_no_program(self):
     with tempfile.TemporaryDirectory(prefix="job-20261224-") as tmp:
