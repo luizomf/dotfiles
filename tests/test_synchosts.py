@@ -878,7 +878,7 @@ class SyncHostsTests(unittest.TestCase):
     os.utime(path, (mtime, mtime))
 
   def test_peer_with_a_plaintext_token_keeps_its_sannux_files_and_the_rest_syncs(self):
-    # After restore-env on fedoraair: its .env is real and the newest.
+    # The real token is in one host's .env, and that file is the newest.
     for host in ("m132", "m4128"):
       self.write_env(host, self.PLACEHOLDER_LINE, 1_000_000)
     self.write_env("fedoraair", self.REAL_LINE, 2_000_000)
@@ -889,7 +889,7 @@ class SyncHostsTests(unittest.TestCase):
     self.assertNotIn("Ab1Ab1", result.stdout + result.stderr)
     self.assertIn("BLOCKED: Sannux files from fedoraair", result.stdout)
     self.assertNotIn("BLOCKED: data publication", result.stdout)
-    # The real token stays on fedoraair only, and the rollback there survives.
+    # The real token stays on that host only, and its file is left as it was.
     for host in ("m132", "m4128"):
       self.assertEqual(self.sannux_env(host).read_text(), self.PLACEHOLDER_LINE)
     self.assertEqual(self.sannux_env("fedoraair").read_text(), self.REAL_LINE)
@@ -897,7 +897,7 @@ class SyncHostsTests(unittest.TestCase):
     for host in ("m132", "m4128"):
       project = self.root / "homes" / host / "Desktop/tutoriais_e_cursos/project"
       self.assertEqual((project / "fedoraair.txt").read_text(), "fedoraair")
-    # A deliberate rollback syncs everything on purpose.
+    # The override syncs everything on purpose.
     result = self.run_sync(extra_env={"SANNUX_TOKEN_GUARD": "allow"})
     self.assertIn("sannux_token_guard WARN", result.stderr)
     self.assertNotIn("BLOCKED: Sannux", result.stdout)

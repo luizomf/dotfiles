@@ -2,13 +2,14 @@
 # shellcheck disable=SC2016,SC2329 # Markdown backticks; functions run via step.
 #
 # Daily Sannux update: `sannux setup` + `sannux rebuild` for each template,
-# then `test_models`, then the Daily Paper Queue smoke test on the host that
-# runs the Daily Paper (the one with ~/.config/daily-paper/host.env).
+# then `test_models`.
 #
 # Usage: sannux_update [--checks-only] [TEMPLATE...]
 #
-#   TEMPLATE       Templates to update (default: agy pi claude-code).
-#   --checks-only  Skip setup/rebuild; only run test_models and the smoke.
+#   TEMPLATE       Templates to update (default: agy pi claude-code; on Linux,
+#                  where bwrap can replace Sannux, those of the three this host
+#                  has an image of).
+#   --checks-only  Skip setup/rebuild; only run test_models.
 #
 # Before the first rebuild of an update, each `sannux/<t>:latest` is tagged
 # `sannux/<t>:rollback`. That tag stays pinned until a run passes every check,
@@ -30,11 +31,7 @@
 #
 # Any failure posts one high alert to the local inbox with the rollback command
 # and the log path; nothing is rolled back automatically. Success stays quiet.
-# One exception: when the only failure is Omnews being down (a dependency
-# outside the images), the alert says so, gives the start hint, and offers no
-# rollback. It is detected twice: a cheap probe before the expensive smoke is
-# queued, and the smoke report afterwards (`probe.omnews` the only FAIL).
-# Docker not running is the other exception, checked before any step: the
+# Docker not running is the one exception, checked before any step: the
 # script waits for the daemon, then posts one alert (images unchanged, no
 # rollback, pins untouched) and exits 1. After a power cut, Docker Desktop on
 # macOS comes up only after the GUI login, so this can happen right at boot.
@@ -43,11 +40,7 @@
 # Environment:
 #   SANNUX_UPDATE_INBOX         Inbox URL (default $INBOX_URL, else http://fedoraair:3788);
 #                               "none" skips posting.
-#   SANNUX_UPDATE_SMOKE_RUNNER  Replace the smoke runner, e.g. /usr/bin/false to test the alert path.
-#   SANNUX_UPDATE_OMNEWS_URL    Omnews URL for the pre-smoke probe (no probe when unset).
 #   SANNUX_UPDATE_DOCKER_WAIT   Seconds to wait for the Docker daemon (default 300).
-#   SANNUX_UPDATE_OMNEWS_START  Text telling how to start Omnews, shown in its alert.
-# Both Omnews settings may also live in the Daily Paper host.env.
 
 set -uo pipefail
 
@@ -71,11 +64,9 @@ for arg in "$@"; do
     *) templates+=("$arg") ;;
   esac
 done
-[[ ${#templates[@]} -gt 0 ]] || templates=(agy pi claude-code)
 
 host="$(hostname -s | tr '[:upper:]' '[:lower:]')"
 inbox="${SANNUX_UPDATE_INBOX:-${INBOX_URL:-http://fedoraair:3788}}"
-daily_env="$HOME/.config/daily-paper/host.env"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sannux-update"
 mkdir -p "$state_dir/logs" "$state_dir/pinned"
 log="$state_dir/logs/$(date +%Y%m%d-%H%M%S).log"
@@ -85,18 +76,6 @@ exec > >(tee -a "$log") 2>&1
 
 failures=()
 details=""
-omnews_marker="$work/omnews-down" # smoke runs in a pipeline subshell; a file crosses it
-omnews_exit=69
-
-# Take the Omnews settings from the environment, else from the Daily Paper host.env.
-omnews_url="${SANNUX_UPDATE_OMNEWS_URL:-}"
-omnews_start="${SANNUX_UPDATE_OMNEWS_START:-}"
-if [[ -z "$omnews_url" && -f "$daily_env" ]]; then
-  # shellcheck disable=SC1090
-  omnews_url="$(. "$daily_env" > /dev/null 2>&1; printf '%s' "${SANNUX_UPDATE_OMNEWS_URL:-}")"
-  # shellcheck disable=SC1090
-  omnews_start="${omnews_start:-$(. "$daily_env" > /dev/null 2>&1; printf '%s' "${SANNUX_UPDATE_OMNEWS_START:-}")}"
-fi
 
 # Run one step, keep its output for the alert, and record a failure.
 step() {
@@ -109,7 +88,7 @@ step() {
   [[ "$status" -eq 0 ]] && return 0
   failures+=("$name (exit $status)")
   details+="$(printf '== %s (exit %s)\n%s' "$name" "$status" \
-    "$(grep -E '^(FAIL|Smoke|Site|Report)' "$out" || tail -n 15 "$out")")"$'\n'
+    "$(grep '^FAIL' "$out" || tail -n 15 "$out")")"$'\n'
   return "$status"
 }
 
@@ -150,75 +129,6 @@ cache_under_1gb() {
 
 image_id() { docker image inspect --format '{{.Id}}' "$1" 2> /dev/null; }
 
-job_field() {
-  omq show "$1" --json | python3 -I -c '
-import json, sys
-job = json.load(sys.stdin)
-print(job["state"], (job["outcome"] or {}).get("exitCode"))'
-}
-
-# Omnews answers when the probe gets any HTTP status below 500; Caddy answers
-# 502 while the app behind it is stopped, and curl prints 000 when nothing is
-# listening. Only reachability matters here, so the local CA is not checked.
-omnews_status() {
-  curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 15 "$omnews_url" || true
-}
-
-omnews_down() {
-  printf 'Omnews is down (%s); %s\n' "$1" "${omnews_start:-start it}"
-  : > "$omnews_marker"
-  return "$omnews_exit"
-}
-
-# True when the smoke report names probe.omnews as its only FAIL: the images
-# are fine and Omnews, outside them, is not.
-only_omnews_failed() {
-  local report="$1"
-  [[ -f "$report" ]] || return 1
-  [[ "$(grep -c '^probe\.[a-z]*: FAIL' "$report")" -eq 1 ]] &&
-    grep -q '^probe\.omnews: FAIL' "$report"
-}
-
-# Submit the smoke through the Queue (bash: host-paths.sh is bash-only), wait
-# for the Job to end, and pass only on a succeeded Job with the PASS line.
-smoke() {
-  local accepted job state exit_code out="$work/smoke.out" status report
-  if [[ -n "$omnews_url" ]]; then
-    status="$(omnews_status)"
-    if [[ ! "$status" =~ ^[1-4][0-9][0-9]$ ]]; then
-      omnews_down "HTTP ${status:-000} at $omnews_url"
-      return
-    fi
-  fi
-  accepted="$(
-    export OM_PATHS_FILE="$daily_env"
-    # shellcheck disable=SC1091
-    source "$PROJECTS_DIR/daily-paper/lib/host-paths.sh" || exit 1
-    runner="${SANNUX_UPDATE_SMOKE_RUNNER:-$AUTOMATION_ROOT/runners/queue-automatic-daily-paper-live.sh}"
-    bq --json --concurrency-key daily-paper-automation --label sannux-update-smoke \
-      --cwd "$SITE_ROOT" -- /usr/bin/env "OM_PATHS_FILE=$OM_PATHS_FILE" "$runner" --smoke-test
-  )" || return 1
-  job="$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["jobId"])' "$accepted")" || return 1
-  echo "Smoke job: $job (queued behind any Daily Paper work)"
-  omq logs "$job" -f 2>&1 | tee "$out"
-  while :; do
-    read -r state exit_code < <(job_field "$job") || state=""
-    case "$state" in succeeded | failed | cancelled | unknown | "") break ;; esac
-    sleep 15
-  done
-  echo "Smoke job $job: state=${state:-unreadable} exit=${exit_code:-?}"
-  if [[ "${exit_code:-}" == 75 ]]; then
-    echo "Site precondition failed (exit 75): the site checkout must be clean and equal origin/main; not an image problem."
-  fi
-  [[ "${state:-}" == succeeded ]] && grep -q '^PASS: Daily Paper smoke test' "$out" && return 0
-  report="$(sed -n 's/^FAIL: Daily Paper smoke test; report=//p' "$out" | tail -n 1)"
-  if only_omnews_failed "$report"; then
-    omnews_down "smoke probe.omnews failed; report $report"
-    return
-  fi
-  return 1
-}
-
 rollback_command() {
   local t cmd=""
   for t in "${templates[@]}"; do
@@ -249,7 +159,7 @@ print(json.dumps({"author": sys.argv[1], "host": sys.argv[2], "project": "sannux
     echo "Could not post the alert to $inbox; see $log." >&2
 }
 
-echo "sannux_update on $host: ${templates[*]}; log: $log"
+echo "sannux_update on $host; log: $log"
 
 # Wait up to $1 seconds for the Docker daemon; 0 tries once.
 wait_for_docker() {
@@ -270,6 +180,17 @@ Start Docker Desktop (log in to the GUI session if needed), then run \`sannux_up
 Log: \`less $log\`"
   exit 1
 fi
+
+if [[ ${#templates[@]} -eq 0 ]]; then
+  for t in agy pi claude-code; do
+    [[ "$(uname -s)" == Linux && -z "$(image_id "sannux/$t:latest")" ]] || templates+=("$t")
+  done
+  if [[ ${#templates[@]} -eq 0 ]]; then
+    echo "No Sannux image on $host: nothing to update. To start using one here: sannux_update TEMPLATE"
+    exit 0
+  fi
+fi
+echo "Templates: ${templates[*]}"
 
 if [[ "$checks_only" == false ]]; then
   recipe=rebuild
@@ -293,15 +214,8 @@ if [[ "$checks_only" == false ]]; then
 fi
 
 step "test_models" test_models
-if [[ -f "$daily_env" ]]; then
-  step "Daily Paper smoke" smoke
-else
-  echo "No $daily_env here; skipping the Daily Paper smoke."
-fi
 
 rollback="$(rollback_command)"
-omnews_only=false
-[[ ${#failures[@]} -eq 1 && -e "$omnews_marker" ]] && omnews_only=true
 if [[ ${#failures[@]} -eq 0 ]]; then
   for t in "${templates[@]}"; do rm -f "$state_dir/pinned/$t"; done
   printf '\n========== Docker prune ==========\n'
@@ -313,9 +227,7 @@ fi
 
 printf '\nsannux_update on %s FAILED:\n' "$host"
 printf '  %s\n' "${failures[@]}"
-if [[ "$omnews_only" == true ]]; then
-  rollback_text="The images are fine: no rollback. Omnews, which they don't contain, is down. ${omnews_start:-Start it}, then run \`sannux_update --checks-only\`."
-elif [[ -n "$rollback" ]]; then
+if [[ -n "$rollback" ]]; then
   rollback_text="Roll back to the images from before the last update (nothing was rolled back automatically):
 
 \`\`\`sh
@@ -325,7 +237,6 @@ else
   rollback_text="No \`:rollback\` image differs from \`:latest\`, so there is nothing to roll back; fix the cause and run \`sannux_update --checks-only\`."
 fi
 why="nothing retries it, and the current \`:latest\` images stay in use by every Sannux session"
-[[ ! -f "$daily_env" ]] || why+=" and by the next Daily Paper run (05:15)"
 [[ -z "$rollback" ]] || why+="; \`:rollback\` stays pinned until a run passes"
 body="$(printf '%s\n' "${failures[@]/#/- }")
 
@@ -335,7 +246,6 @@ $rollback_text
 
 Log: \`less $log\` (the failing steps' output is in \`context.step_output\`)"
 title="sannux_update failed on $host: ${failures[0]}"
-[[ "$omnews_only" == false ]] || title="sannux_update on $host: Omnews is down, images are fine (no rollback)"
 post_alert "$title" "$body"
 printf '%s\n' "$rollback_text"
 exit 1

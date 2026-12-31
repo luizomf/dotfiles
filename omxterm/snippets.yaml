@@ -72,8 +72,8 @@ snippets:
     body: |2-
        sannux_update
     description:
-      Rebuild selected Sannux Templates, run test_models and the Daily Paper
-      smoke; alerts the inbox with a rollback command on failure
+      Rebuild the Sannux Templates this host uses and run test_models; alerts
+      the inbox with a rollback command on failure
     execute: false
 
   - name: Change tmux popup size (temp)

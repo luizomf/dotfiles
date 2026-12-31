@@ -388,8 +388,7 @@ sync_auth_home() {
 # peer and its backups, and a peer's copy would land here first. So each peer
 # runs the guard before anything is pulled from it; a finding there (or no
 # answer) leaves its sannux/ checkout and agent-homes/ where they are, and
-# the rest still syncs. After a deliberate rollback (infra
-# fedoraair/claude-token) sync with SANNUX_TOKEN_GUARD=allow.
+# the rest still syncs. SANNUX_TOKEN_GUARD=allow syncs them on purpose.
 for host in "${main_peers[@]}"; do
   if "$host_runner" --host "$host" --no-tty \
     "SANNUX_TOKEN_GUARD=${(qq)SANNUX_TOKEN_GUARD:-} PROJECTS_DIR=~/$projects_directory ~/dotfiles/scripts/sannux_token_guard"; then

@@ -7,7 +7,7 @@
 #   installs_sandbox_smoke run [SANDBOX [IMAGE]]
 #       `npm install` of a package whose postinstall tries to get out, in a
 #       container with no network but SANDBOX's proxy socket (default
-#       installs; IMAGE needs npm and curl, default sannux/pi:latest).
+#       installs; IMAGE needs npm and curl, default a pinned node:24-trixie).
 #   installs_sandbox_smoke build
 #       The same probes as a RUN step of an image build through the Sannux
 #       build sandbox (lib/sannux-build-proxy.sh, SANNUX_BUILD_SANDBOX).
@@ -75,7 +75,7 @@ verdict() {
 
 if [[ "$mode" == run ]]; then
   sandbox="${2:-installs}"
-  image="${3:-sannux/pi:latest}"
+  image="${3:-node:24-trixie@sha256:d1ad65ef0c4244223de9fb5fb5752cf756231585484fd1de67e1d66e156ca4c5}"
   bin="$(readlink -f -- "$HOME/.local/bin/secret-proxy")"
   dir="${SANNUX_PROXY_RUN_DIR:-/run/user/$(id -u)/secret-proxy}/$sandbox"
   [[ -S "$dir/proxy.sock" ]] || {

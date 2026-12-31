@@ -3,7 +3,6 @@
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,8 +27,6 @@ class TestModelsTests(unittest.TestCase):
       scripts = root / "scripts"
       scripts.mkdir()
       projects = root / "projects"
-      daily = projects / "daily-paper/runners/run-pi-ephemeral.sh"
-      daily.parent.mkdir(parents=True)
       launcher = scripts / "test_models"
       shutil.copyfile(REPOSITORY / "scripts/test_models", launcher)
       paths = root / "paths.sh"
@@ -46,12 +43,17 @@ class TestModelsTests(unittest.TestCase):
         "printf 'OK\\n'\n"
       )
       write_fake_curl(scripts)
-      for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
+      for name in (
+        "claude",
+        "pi",
+        "docker",
+        "sannux",
+        "sannux_ephemeral",
+        "sannux_agy_stdin",
+      ):
         executable = scripts / name
         executable.write_text(fake_agent, encoding="utf-8")
         executable.chmod(0o755)
-      daily.write_text(fake_agent, encoding="utf-8")
-      daily.chmod(0o755)
       for system in ("Linux", "Darwin"):
         with self.subTest(system=system):
           uname = scripts / "uname"
@@ -74,7 +76,6 @@ class TestModelsTests(unittest.TestCase):
           self.assertNotEqual(result.returncode, 0)
           self.assertIn("FAIL: Pi persistent home /", result.stdout)
           self.assertIn("(exit 23)", result.stdout)
-          self.assertIn("PASS: Daily Pi ephemeral home /", result.stdout)
           self.assertIn("PASS: Claude host / opus", result.stdout)
           self.assertIn("Failures: 1", result.stdout)
           # macOS has no secret-proxy sandbox for Sannux Claude: skipped.
@@ -102,7 +103,14 @@ class TestModelsTests(unittest.TestCase):
         encoding="utf-8",
       )
       write_fake_curl(scripts)
-      for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
+      for name in (
+        "claude",
+        "pi",
+        "docker",
+        "sannux",
+        "sannux_ephemeral",
+        "sannux_agy_stdin",
+      ):
         executable = scripts / name
         executable.write_text("#!/bin/sh\nprintf 'OK\\n'\n", encoding="utf-8")
         executable.chmod(0o755)
@@ -131,44 +139,52 @@ class TestModelsTests(unittest.TestCase):
       self.assertIn("PASS: Claude host / opus", result.stdout)
       self.assertIn("Failures: 1", result.stdout)
 
-  @unittest.skipIf(sys.platform.startswith("linux"), "Linux hosts always use host.env")
-  def test_daily_smoke_is_skipped_without_host_config(self):
+  def test_a_host_without_sannux_images_skips_their_checks_only(self):
     with tempfile.TemporaryDirectory() as temporary:
       root = Path(temporary)
       home = root / "home"
       home.mkdir()
       scripts = root / "scripts"
       scripts.mkdir()
-      (root / "config").mkdir()
-      projects = root / "projects"
-      daily = projects / "daily-paper/runners/run-pi-ephemeral.sh"
-      daily.parent.mkdir(parents=True)
       launcher = scripts / "test_models"
       shutil.copyfile(REPOSITORY / "scripts/test_models", launcher)
-      (root / "config/paths.sh").write_text(
-        f"export PROJECTS_DIR='{projects}'\nexport LOCAL_MODEL=fixture-local\n",
+      paths = root / "paths.sh"
+      paths.write_text(
+        f"export PROJECTS_DIR='{root}'\nexport LOCAL_MODEL=fixture-local\n",
         encoding="utf-8",
       )
-      fake_agent = "#!/bin/sh\nprintf 'OK\\n'\n"
       write_fake_curl(scripts)
-      for name in ("claude", "pi", "sannux", "sannux_ephemeral", "sannux_agy_stdin"):
+      bodies = {
+        "claude": "echo OK",
+        "pi": "echo OK",
+        "docker": '[ "$1" = info ]',  # up, with no image
+        "uname": "echo Linux",
+      }
+      for name in ("sannux", "sannux_ephemeral", "sannux_agy_stdin"):
+        bodies[name] = f"touch '{root}/sannux-ran'; exit 1"
+      for name, body in bodies.items():
         executable = scripts / name
-        executable.write_text(fake_agent, encoding="utf-8")
+        executable.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
         executable.chmod(0o755)
-      daily.write_text("#!/bin/sh\nexit 66\n", encoding="utf-8")
-      daily.chmod(0o755)
-      env = {k: v for k, v in os.environ.items() if k != "OM_PATHS_FILE"}
-      # Safe: copied launcher, synthetic HOME (no host.env), all runners fake.
+      # Safe: copied launcher, synthetic HOME/config, all runners fake.
       result = subprocess.run(  # noqa: S603
         ["/bin/bash", str(launcher)],
-        env={**env, "HOME": str(home), "PATH": f"{scripts}{os.pathsep}{env['PATH']}"},
+        env={
+          **os.environ,
+          "HOME": str(home),
+          "OM_PATHS_FILE": str(paths),
+          "PATH": f"{scripts}{os.pathsep}{os.environ['PATH']}",
+        },
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
       )
-      self.assertEqual(result.returncode, 0, result.stdout)
-      self.assertIn("SKIP: Daily Pi ephemeral home /", result.stdout)
+      self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+      self.assertFalse((root / "sannux-ran").exists())
+      self.assertIn("PASS: Pi host / Ollama / fixture-local", result.stdout)
+      self.assertIn("PASS: Claude host / haiku", result.stdout)
+      self.assertEqual(result.stdout.count("SKIP: "), 5)
       self.assertIn("Failures: 0", result.stdout)
 
 

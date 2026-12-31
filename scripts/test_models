@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-# Run manually on each host, with Daily/Sannux consumers idle during refresh.
+# Run manually on each host, with Sannux consumers idle during refresh.
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck disable=SC1090
 source "${OM_PATHS_FILE:-$script_dir/../config/paths.sh}"
@@ -43,8 +43,18 @@ check_model() {
   failures=$((failures + 1))
 }
 
+# A Linux host can run its agents without Sannux (bwrap): no image, nothing to
+# check. On macOS a missing image is a fault, and with Docker down the checks run
+# and fail saying so.
+no_image() {
+  [[ "$(uname -s)" == Linux ]] && docker info > /dev/null 2>&1 &&
+    ! docker image inspect "sannux/$1:latest" > /dev/null 2>&1
+}
+
 printf 'Refreshing Sannux Pi resources on %s...\n' "$(hostname -s)"
-if "$script_dir/sannux_ephemeral" --refresh-pi-resources; then
+if no_image pi; then
+  results+=("SKIP: Sannux Pi (no sannux/pi image here)")
+elif "$script_dir/sannux_ephemeral" --refresh-pi-resources; then
   refresh_ok=true
   results+=("PASS: Pi resource refresh")
 else
@@ -112,36 +122,21 @@ for model in "${claude_models[@]}"; do
     results+=("SKIP: Claude ephemeral and persistent home / $model (no secret-proxy sandbox on macOS)")
     continue
   fi
+  if no_image claude-code; then
+    results+=("SKIP: Claude ephemeral and persistent home / $model (no sannux/claude-code image here)")
+    continue
+  fi
   check_model "Claude ephemeral home / $model" \
     sannux_ephemeral claude-code -p --model "$model" --no-session-persistence
   check_model "Claude persistent home / $model" \
     sannux run claude-code -p --model "$model" --no-session-persistence
 done
 
-check_model 'Antigravity ephemeral home / Gemini 4 Neon (High)' \
-  sannux_agy_stdin --model gemini-4-neon --effort high --dangerously-skip-permissions
-
-if [[ "$refresh_ok" == true ]]; then
-  daily_runner="$PROJECTS_DIR/daily-paper/runners/run-pi-ephemeral.sh"
-  daily_paths="${OM_PATHS_FILE:-$HOME/.config/daily-paper/host.env}"
-  if [[ -z "${LOCAL_MODEL:-}" || "$local_model_ok" == false ]]; then
-    :
-  elif [[ -n "${OM_PATHS_FILE:-}" || -f "$daily_paths" || "$(uname -s)" == Linux ]]; then
-    # host.env enables the claude-code sandbox, which the Pi runner rejects:
-    # source it through a wrapper that turns the sandbox off for this smoke.
-    printf '. %q || return $?\nexport DAILY_PAPER_SANDBOX=0\n' "$daily_paths" \
-      > "$workspace/daily-paths.sh"
-    check_model "Daily Pi ephemeral home / Ollama / $LOCAL_MODEL" \
-      env "OM_PATHS_FILE=$workspace/daily-paths.sh" "$daily_runner" --provider ollama \
-      --model "$LOCAL_MODEL" --thinking low --no-session -p
-  else
-    # The Daily runner needs this host's Daily Paper runtime and blog
-    # dependencies; a --workspace launch still needs the latter, so skip here
-    # instead of failing on a host that never ran the Daily.
-    printf '\n========== Daily Pi ephemeral home / Ollama / %s ==========\n' "$LOCAL_MODEL"
-    printf 'Skipped: no Daily Paper host config at %s\n' "$daily_paths"
-    results+=("SKIP: Daily Pi ephemeral home / Ollama / $LOCAL_MODEL (no Daily Paper host config)")
-  fi
+if no_image agy; then
+  results+=("SKIP: Antigravity ephemeral home (no sannux/agy image here)")
+else
+  check_model 'Antigravity ephemeral home / Gemini 4 Neon (High)' \
+    sannux_agy_stdin --model gemini-4-neon --effort high --dangerously-skip-permissions
 fi
 
 printf '\n========== SUMMARY: %s ==========\n' "$(hostname -s)"

@@ -43,7 +43,7 @@ overrides before editing.
 | `$AGENT_HOME_PATH/.pi/agent/models.json` and `settings.json`                | Sannux Pi catalog and defaults                                                      | `sannux_ephemeral pi` copies the persistent home into a private per-run home; editing host Pi alone does not update it |
 | Active Omnews SQLite `app_settings.runtime_config` → `ai.external_runners`  | Executable, literal model argv, timeout, tool-access declaration                    | Edit through Settings; summarization, curation, and briefing each select literal runner chains                         |
 | `~/.config/omnews/config.toml`                                              | Legacy Omnews import                                                                | Not the current Settings authority; editing it does not update the active database                                     |
-| Daily Paper `runners/run-pi-ephemeral.sh`                                   | Daily mounts/environment, then `sannux_ephemeral pi`                                | Forwards argv; uses the same persistent Pi catalog, not an independent image-baked catalog                             |
+| Daily Paper `runners/run-pi-ephemeral.sh`                                   | Dormant Pi harness: mounts/environment, then `sannux_ephemeral pi`                  | Forwards argv; uses the same persistent Pi catalog, not an independent image-baked catalog                             |
 | Daily Paper `runners/queue-automatic-daily-paper-live.sh`                   | Scheduled editorial model selection                                                 | Explicit cloud-model pin; changing the local Ollama default must not replace it                                        |
 
 `models.json` is not baked into the Pi image: new ephemeral runs copy the
@@ -61,17 +61,17 @@ an accepted limitation.
 
 `test_models` first runs `sannux_ephemeral --refresh-pi-resources`, then makes
 real model requests on the host and in the Sannux homes (local Ollama models and
-Claude Code `opus`, `sonnet`, `haiku`) and exits nonzero on any failure. Run it
-with consumers idle. It does not log in.
+Claude Code `opus`, `sonnet`, `haiku`) and exits nonzero on any failure. A host
+with no image of a Sannux template skips that template's checks. Run it with
+consumers idle. It does not log in.
 
 ### keepwarm
 
 `keepwarm` is a single central worker. Every round pings each target on `m132`,
 `m4128`, and `fedoraair` over SSH: host Claude Code (skipped on the daily
 driver, which keeps its login fresh by use; on the other Mac it runs as a `bq`
-job, since a fresh SSH session may not read the login Keychain), Sannux Claude
-Code on Linux only, where its token reaches the container through a secret-proxy
-sandbox (`haiku`, override with `KEEPWARM_CLAUDE_MODEL`), and Sannux Antigravity
+job, since a fresh SSH session may not read the login Keychain; `haiku`,
+override with `KEEPWARM_CLAUDE_MODEL`) and, on the Macs, Sannux Antigravity
 (`gemini-4-neon-low`, 120-second print timeout).
 
 The `agy` ping passes its prompt in argv, not through `sannux_agy_stdin`: Gemini

@@ -53,7 +53,7 @@ homes, so private SSH, browser, and config files stored there travel too.
 `sannux_token_guard` runs on each peer before a pull and here before publishing:
 a real Claude or GitHub token under the Sannux checkout or `agent-homes/` holds
 back those two paths (only) from or to every host; `SANNUX_TOKEN_GUARD=allow`
-syncs them anyway for a deliberate rollback.
+syncs them anyway.
 
 Symlinks are preserved, not dereferenced or rewritten. Use relative targets that
 exist at the same relative location on every host; `$HOME` or `~` inside a link

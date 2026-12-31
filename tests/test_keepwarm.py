@@ -47,7 +47,7 @@ class KeepwarmTests(unittest.TestCase):
       shell = shlex.split(args[-1])
       self.assertEqual(shell[:5], ["zsh", "-l", "-i", "+m", "-c"])
 
-  def test_once_checks_all_eight_ssh_targets_without_replacing_a_worker(self):
+  def test_once_checks_every_ssh_target_without_replacing_a_worker(self):
     with tempfile.TemporaryDirectory() as temporary:
       root = Path(temporary)
       home = root / "home"
@@ -110,13 +110,13 @@ class KeepwarmTests(unittest.TestCase):
             output.seek(0)
             stdout = output.read()
           records = [json.loads(line) for line in ssh_log.read_text().splitlines()]
-          self.assertEqual(len(records), 6)
+          self.assertEqual(len(records), 4)
           self.assertFalse((home / "unexpected-kill").exists())
           self.assertEqual(state_file.read_text(), "existing-worker-token\n")
           self.assertEqual(status, int(bool(failed_host)))
-          # The daily driver skips its host Claude login; Sannux Claude runs
-          # only on the Linux host (secret-proxy sandbox).
-          per_host = {"m132": 1, "m4128": 2, "fedoraair": 3}
+          # The daily driver skips its host Claude login; only the Macs run
+          # Sannux.
+          per_host = {"m132": 1, "m4128": 2, "fedoraair": 1}
           start = 0
           for host, count in per_host.items():
             host_records = records[start : start + count]
@@ -124,6 +124,9 @@ class KeepwarmTests(unittest.TestCase):
             self.assertTrue(all(row["args"][-2] == host for row in host_records))
             for index, row in enumerate(host_records):
               self.assert_ssh_ping(row, gui=host == "m4128" and index == 0)
+            if host == "fedoraair":
+              self.assertNotIn(f"{host}/agy-sannux", stdout)
+              continue
             agy = shlex.split(shlex.split(host_records[-1]["args"][-1])[-1])
             self.assertEqual(agy[:2], ["bash", "-c"])
             # The prompt goes in argv, not through sannux_agy_stdin's file.
@@ -131,7 +134,7 @@ class KeepwarmTests(unittest.TestCase):
             self.assertIn('--print "$(cat)"', agy[2])
             self.assertIn(f"{host}/agy-sannux ping", stdout)
           self.assertIn(
-            "4 successful, 2 failed" if failed_host else "6 successful, 0 failed",
+            "2 successful, 2 failed" if failed_host else "4 successful, 0 failed",
             stdout,
           )
 
@@ -141,7 +144,7 @@ class KeepwarmTests(unittest.TestCase):
     for target, error, status in (
       ("agy", quota, 0),
       ("agy", denied, 1),
-      ("claude-code", quota, 1),
+      ("haiku", quota, 1),  # the host Claude pings
     ):
       with (
         self.subTest(target=target, error=error),
@@ -206,7 +209,7 @@ class KeepwarmTests(unittest.TestCase):
       text = log.read_text()
       self.assertEqual(result.returncode, 1, text)
       self.assertIn("m4128/claude-host ping FAILED (rc=124): no answer in 2 s", text)
-      self.assertIn("5 successful, 1 failed (m4128/claude-host)", text)
+      self.assertIn("3 successful, 1 failed (m4128/claude-host)", text)
 
   def test_the_mac_ping_waits_for_its_job_and_says_what_it_said(self):
     """The Mac's side of the ping, run for real against a queue of two scripts."""
@@ -414,12 +417,12 @@ class KeepwarmTests(unittest.TestCase):
       self.assertNotIn("old line 2499", text)
       self.assertIn("old line 2500", text)
       rounds = [line.split(" ", 1)[1] for line in lines if "keepwarm round:" in line]
-      failed = "keepwarm round: 4 successful, 2 failed"
+      failed = "keepwarm round: 2 successful, 2 failed"
       failed += " (m4128/claude-host m4128/agy-sannux)."
       healed = "keepwarm round: 2 successful, 0 failed. Retry 1 of the failed targets."
       self.assertEqual(rounds, [failed, failed, healed])
-      # The retry pinged only m4128's two targets: 6 + 6 + 2 calls.
-      self.assertEqual(len(calls.read_text().splitlines()), 14)
+      # The retry pinged only m4128's two targets: 4 + 4 + 2 calls.
+      self.assertEqual(len(calls.read_text().splitlines()), 10)
 
   def prepare_replacement_fixture(self, root: Path) -> tuple[Path, Path]:
     bin_dir = root / "bin"
