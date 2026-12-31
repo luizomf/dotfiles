@@ -360,7 +360,10 @@ class ZshEnvironmentTests(unittest.TestCase):
         with self.subTest(platform=platform, inherited=inherited):
           paths = self.paths(platform, inherited)
           ours, shims = "/nonexistent/.local/bin", "/nonexistent/.pyenv/shims"
-          self.assert_order(paths, ours, venv, shims, brew, "/usr/bin")
+          # On Linux, Homebrew's own findmnt or openssl would hide the system's.
+          linux = platform == "linux-test"
+          last = ("/usr/bin", brew) if linux else (brew, "/usr/bin")
+          self.assert_order(paths, ours, venv, shims, *last)
           local = paths.index("/usr/local/bin")
           self.assertEqual(local < paths.index("/usr/bin"), platform == "darwin-test")
 
@@ -436,7 +439,7 @@ class ZshEnvironmentTests(unittest.TestCase):
             )
             self.assertLess(paths.index(str(link / "bin")), paths.index("/usr/bin"))
 
-  def test_lfs_keeps_native_tools_ahead_of_brew_dependencies(self):
+  def test_lfs_keeps_native_tools_ahead_of_pyenv_and_brew(self):
     brew = "/home/linuxbrew/.linuxbrew/bin"
     policy = (REPO / "config/shell/path.sh").read_text()
     for os_id in ("lfs", "lebasix", '"lebasix"', "'lebasix'", "marker", "fedora"):
@@ -456,8 +459,9 @@ class ZshEnvironmentTests(unittest.TestCase):
           check=True,
         )
         paths = result.stdout.splitlines()
-        order = (brew, "/usr/bin") if os_id == "fedora" else ("/usr/bin", brew)
-        self.assert_order(paths, *order)
+        shims = str(home / ".pyenv/shims")
+        first = (shims, "/usr/bin") if os_id == "fedora" else ("/usr/bin", shims)
+        self.assert_order(paths, *first, brew)
         self.assertEqual(paths[0], str(home / "dotfiles/scripts"))
 
   def test_mac_reaches_kegs_that_homebrew_links_nowhere(self):

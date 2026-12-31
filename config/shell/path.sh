@@ -69,10 +69,11 @@ case ${OSTYPE:-$(uname | tr '[:upper:]' '[:lower:]')} in
     _om_last=/opt/homebrew/opt/rustup/bin
     ;;
   *)
-    _om_tools=$_om_tools:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin
     _om_system=''
-    _om_last=/usr/local/bin
-    # LFS owns the base tools; Brew's transitive dependencies must not shadow them.
+    # Homebrew only adds what the system lacks: its dependencies bring their own
+    # findmnt, openssl, perl and a hundred more, which don't know this machine.
+    _om_last=/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/usr/local/bin
+    # LFS keeps its own Python and Node too, ahead of pyenv's and the rest.
     if [ -r /etc/lfs-release ]; then
       _om_native_first=1
     elif [ -r /etc/os-release ]; then
