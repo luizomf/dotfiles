@@ -8,8 +8,13 @@
 
 # The rest is for somebody typing: stay quiet and quick otherwise. Apple's bash
 # 3.2 is too old for it.
-[[ $- == *i* && -t 0 ]] || return 0
-((BASH_VERSINFO[0] >= 5)) || return 0
+# An interactive one that stops here keeps no history: with bash's default of 500
+# lines, saving would cut ~/.bash_history to that.
+[[ $- == *i* ]] || return 0
+if [[ ! -t 0 ]] || ((BASH_VERSINFO[0] < 5)); then
+  unset HISTFILE
+  return 0
+fi
 
 # The system's definitions (Fedora: completion, the colors of ls).
 [[ $OSTYPE != linux* || ! -r /etc/bashrc ]] || . /etc/bashrc
@@ -23,7 +28,8 @@ shopt -s checkwinsize globstar cdspell autocd
 . "$HOME/dotfiles/bash/config/history"
 . "$HOME/dotfiles/bash/config/toolchains"
 
-# Functions before aliases: bash expands an alias inside a function it is reading.
+# Functions before aliases: bash expands an alias inside a function it is reading
+# (the first time; reading again, or after the system's aliases, it still does).
 . "$HOME/dotfiles/config/shell/functions.sh"
 . "$HOME/dotfiles/config/shell/aliases.sh"
 . "$HOME/dotfiles/bash/config/aliases"

@@ -37,15 +37,22 @@ and `scripts/shell_parity` fails when the two drift (`updateall` runs it;
 - **`zsh/.zshenv`** also makes a command string (`zsh -c`, `ssh HOST CMD`) read
   an unmatched `*` and a word like `====` as plain text, as sh does; script
   files keep Zsh's defaults.
-- **`zsh/config/exports`**: what only a person at a prompt needs: editor,
-  colors, pickers, completions, and the shell functions of Homebrew, pyenv and
-  nvm.
+- **`config/shell/exports.sh`**: editor and pickers, for a person at a prompt in
+  zsh or bash. **`config/shell/aliases.sh`** and **`functions.sh`**: what both
+  shells offer.
+- **`zsh/config/exports`**: what only a person at a zsh prompt needs: colors,
+  completions, and the shell functions of Homebrew, pyenv and nvm.
+- **`bash/`**: `.bashrc` gives any bash `env.sh` and `path.sh`, and stops there
+  unless somebody is typing. `inputrc` is loaded by bash alone, not linked, so
+  other readline programs keep their keys. `~/.bashrc.local`, not in git, is
+  read by `config/history`.
 - **`config/paths.sh`**: shared host directories such as `PROJECTS_DIR`, not the
   executable PATH.
-- **`~/.env/.env.*`**: private service configuration, sourced by the interactive
-  loader in `config/use_this_to_load` (a single legacy `~/.env` file also
-  works). Do not move these files or their Keychain lookups into `.zshenv`. Only
-  `.env.NAME` loads: a backup there (`.env.x.bak`, `.env.x~`) is skipped.
+- **`~/.env/.env.*`**: private service configuration, sourced by
+  `config/shell/private-env.sh` for somebody typing (a single legacy `~/.env`
+  file also works). Do not move these files or their Keychain lookups into
+  `.zshenv`. Only `.env.NAME` loads: a backup there (`.env.x.bak`, `.env.x~`) is
+  skipped.
 
 The Docker Desktop block in `.zprofile` stays; the shared PATH is applied after
 it. None of this reaches GUI applications, services, or containers, and running
@@ -81,7 +88,7 @@ the guard, fzf's scripts print `(eval):1: can't change option: zle` there.
 ## Checks
 
 ```sh
-python3 -m unittest tests.test_zsh_environment tests.test_shell_parity
+python3 -m unittest tests.test_zsh_environment tests.test_bash_environment tests.test_shell_parity
 shell_parity
 ```
 

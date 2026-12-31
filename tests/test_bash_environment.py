@@ -77,6 +77,22 @@ class BashEnvironmentTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, result.stdout)
         self.assertIn(str(self.home / "dotfiles/scripts"), lines[0].split(":"))
 
+  def test_interactive_without_a_terminal_leaves_the_history_whole(self):
+    history = self.home / ".bash_history"
+    lines = "".join(f"echo {number}\n" for number in range(1000))
+    for bash in {str(BASH), "/bin/bash"}:
+      with self.subTest(bash=bash):
+        history.write_text(lines)
+        subprocess.run(  # noqa: S603
+          [bash, "-i"],
+          env=self.env,
+          input="true\n",
+          capture_output=True,
+          text=True,
+          check=False,
+        )
+        self.assertEqual(history.read_text(), lines)
+
   def test_a_person_gets_the_shared_and_the_bash_definitions(self):
     (self.home / ".env").write_text("LOADED_ENV=yes\n")
     (self.home / ".bashrc.local").write_text('HISTFILE="$HOME/elsewhere"\n')
