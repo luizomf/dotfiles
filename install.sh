@@ -295,8 +295,8 @@ backup_and_link "$REPO_DIR/nvim" "$HOME/.config/nvim"
 backup_and_link "$REPO_DIR/ghostty" "$HOME/.config/ghostty"
 backup_and_link "../../dotfiles/omxterm/config.json" \
   "$HOME/.config/omxterm/config.json"
-backup_and_link "../../dotfiles/omxterm/snippets.json" \
-  "$HOME/.config/omxterm/snippets.json"
+backup_and_link "../../dotfiles/omxterm/snippets.yaml" \
+  "$HOME/.config/omxterm/snippets.yaml"
 backup_and_link "../../dotfiles/omxterm/themes" \
   "$HOME/.config/omxterm/themes"
 backup_and_link "$REPO_DIR/fastfetch" "$HOME/.config/fastfetch"
@@ -386,7 +386,7 @@ required_links=(
   "$HOME/.config/nvim"
   "$HOME/.config/ghostty"
   "$HOME/.config/omxterm/config.json"
-  "$HOME/.config/omxterm/snippets.json"
+  "$HOME/.config/omxterm/snippets.yaml"
   "$HOME/.config/omxterm/themes"
   "$HOME/.config/fastfetch"
 )

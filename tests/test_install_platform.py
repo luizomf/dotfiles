@@ -2,6 +2,7 @@
 """Test installer policy without executing install.sh or package managers."""
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1311,6 +1312,16 @@ class InstallPlatformTests(unittest.TestCase):
           else:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("brew", result.stderr)
+
+  def test_every_linked_source_is_in_the_repository(self):
+    """A renamed file would leave a new machine with a dangling link."""
+    source = (ROOT / "install.sh").read_text()
+    link = r'backup_and_link "(?:\$REPO_DIR|\.\./\.\./dotfiles)/([^"]+)"'
+    linked = re.findall(link, source)
+    self.assertIn("bash/.bashrc", linked)
+    for name in linked:
+      with self.subTest(name=name):
+        self.assertTrue((ROOT / name).exists())
 
   def test_linux_does_not_install_or_require_ghostty(self):
     source = (ROOT / "install.sh").read_text()
