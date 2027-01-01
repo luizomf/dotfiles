@@ -59,15 +59,15 @@ _om_own_commands() {
     synchosts) _arguments $_om_words_synchosts ;;
     ff) _arguments $_om_words_ff '1:folder:_files -/' ;;
     norm) _arguments $_om_words_norm '*:file:_files' ;;
-    secret-proxy) (( CURRENT == 2 )) && _values command $_om_words_secret_proxy ;;
+    secret-proxy) (( CURRENT != 2 )) || _values command $_om_words_secret_proxy ;;
     sannux)
       if (( CURRENT == 2 )); then
         _values command $_om_words_sannux
       elif (( CURRENT == 3 )); then
         compadd -- "$PROJECTS_DIR"/sannux/templates/*(N/:t)
       fi ;;
-    cred) (( CURRENT == 2 )) && _values command $_om_words_cred ;;
-    omq) (( CURRENT == 2 )) && _values command $_om_words_omq ;;
+    cred) (( CURRENT != 2 )) || _values command $_om_words_cred ;;
+    omq) (( CURRENT != 2 )) || _values command $_om_words_omq ;;
   esac
 }
 compdef _om_own_commands sweep homedns sudo_for synchosts secret-proxy cred omq sannux ff norm

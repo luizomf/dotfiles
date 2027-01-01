@@ -157,6 +157,8 @@ tab sweep --
 tab sannux run p
 tab sannux_update p
 tab bq --l
+tab bq --json --l
+tab release_cooldown apply a
 tab omq logs x
 """
     )
@@ -183,6 +185,8 @@ tab omq logs x
         "sannux run p=pi",
         "sannux_update p=pi",
         "bq --l=--label",
+        "bq --json --l=--label",
+        "release_cooldown apply a=",
         "omq logs x=",
       ],
     )
