@@ -1,0 +1,107 @@
+# shellcheck shell=bash
+# shellcheck disable=SC1091
+# vim: set filetype=bash :
+
+# Tab for our own commands, as zsh/config/completions does for zsh.
+. "$HOME/dotfiles/config/shell/completions.sh"
+
+_om_reply() {
+  mapfile -t COMPREPLY < <(compgen -W "$1" -- "$2")
+}
+
+_om_templates() {
+  local dir names=
+  for dir in "${PROJECTS_DIR-}"/sannux/templates/*/; do
+    [[ ! -d $dir ]] || { dir=${dir%/} && names+=" ${dir##*/}"; }
+  done
+  _om_reply "$names" "$1"
+}
+
+# bash-completion's host names, aliases of ssh's config included (-a), under
+# either name.
+_om_hosts() {
+  local cur=$1
+  if declare -F _comp_compgen_known_hosts > /dev/null; then
+    _comp_compgen_known_hosts -a -- "$cur"
+  elif declare -F _known_hosts_real > /dev/null; then
+    _known_hosts_real -a -- "$cur"
+  fi
+}
+
+# _om_complete COMMAND WORD PREVIOUS
+_om_complete() {
+  local name=${1##*/} cur=$2 prev=$3 word words=
+  COMPREPLY=()
+  local -n list=_om_words_${name//-/_}
+  for word in "${list[@]}"; do
+    word=${word%%[\[\\]*}
+    words+=" ${word##*)}"
+  done
+  case $name in
+    sweep) _om_reply "$words" "$cur" ;;
+    synchosts)
+      if [[ $prev == --additional-hosts ]]; then _om_hosts "$cur"; else _om_reply "$words" "$cur"; fi
+      ;;
+    ff | norm)
+      # After an option that takes a number there is nothing to offer.
+      case $prev in -q | --quality | --target | --peak | --max-gain) compopt +o default && return ;; esac
+      if [[ $cur == -* ]]; then
+        _om_reply "$words" "$cur"
+      elif [[ $name == ff ]]; then # folders only
+        compopt +o default -o dirnames
+      fi
+      ;;
+    sannux)
+      if ((COMP_CWORD == 1)); then
+        _om_reply "$words" "$cur"
+      elif ((COMP_CWORD == 2)); then
+        _om_templates "$cur"
+      fi
+      ;;
+    *) ((COMP_CWORD != 1)) || _om_reply "$words" "$cur" ;;
+  esac
+}
+complete -F _om_complete sweep homedns sudo_for synchosts secret-proxy cred omq sannux
+complete -o default -F _om_complete ff norm
+
+# bq: its own options, as its --help lists them, then the command it will run,
+# completed as that command is.
+_om_bq() {
+  local i
+  COMPREPLY=()
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    [[ ${COMP_WORDS[i]} != -- ]] || break
+  done
+  if ((i < COMP_CWORD)); then # after --
+    ((i++))
+  else
+    for ((i = 1; i < COMP_CWORD; i += 2)); do
+      [[ ${COMP_WORDS[i]} == -* ]] || break
+      [[ ${COMP_WORDS[i]} != --setup ]] || ((i--))
+    done
+    if ((i == COMP_CWORD)) && [[ $2 == -* ]]; then
+      _om_reply "$(bq --help 2> /dev/null | grep -oE '^  --[a-z-]+')" "$2"
+      return
+    fi
+  fi
+  ((i <= COMP_CWORD)) || return 0 # an option's value
+  if declare -F _comp_command_offset > /dev/null; then
+    _comp_command_offset "$i"
+  elif declare -F _command_offset > /dev/null; then
+    _command_offset "$i"
+  fi
+}
+complete -o default -F _om_bq bq
+
+# The others that take a subcommand or a name. zsh has none for these.
+complete -W 'apply check' release_cooldown telemetry_off
+complete -W 'build run' installs_sandbox_smoke
+_om_complete_name() {
+  COMPREPLY=()
+  case ${1##*/} in
+    sannux_update) _om_templates "$2" ;;
+    *) ((COMP_CWORD != 1)) || _om_hosts "$2" ;;
+  esac
+}
+complete -F _om_complete_name sannux_update sshot sshc
+complete -W 'run tunnel' browser-harness-ssh

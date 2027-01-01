@@ -5,38 +5,6 @@
 # shellcheck disable=SC1091
 . "$HOME/dotfiles/config/shell/functions.sh"
 
-# Wrapper para resolver um problema chato de SSH:
-# Minha confusão se estou local ou no server
-sshc() {
-  if [ -z "$TMUX" ]; then
-    # Não estamos no tmux
-    original_term=$TERM
-    TERM=$SSH_TERM
-    command ssh "${@}"
-    TERM=$original_term
-    return
-  fi
-
-  tmux setenv -g SSH_ACTIVE 1
-
-  # Pega o estilo atual do tmux
-  original_sl=$(tmux show-options -gqv status-left)
-  original_term=$TERM
-
-  # Lógica de limpeza
-  # shellcheck disable=SC2329,SC2317
-  _cleanup() {
-    tmux setenv -g SSH_ACTIVE 0
-    tmux set -g status-left "$original_sl"
-    TERM="$original_term"
-  }
-
-  trap _cleanup EXIT
-
-  TERM=$SSH_TERM
-  command ssh -q "$@"
-}
-
 # zsh has no decent interactive help for builtins, so yes, this calls Bash.
 # If this offends you, feel free to read 200 pages of `man zshbuiltins` instead.
 help() {

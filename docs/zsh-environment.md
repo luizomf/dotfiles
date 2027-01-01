@@ -38,8 +38,9 @@ and `scripts/shell_parity` fails when the two drift (`updateall` runs it;
   an unmatched `*` and a word like `====` as plain text, as sh does; script
   files keep Zsh's defaults.
 - **`config/shell/exports.sh`**: editor and pickers, for a person at a prompt in
-  zsh or bash. **`config/shell/aliases.sh`** and **`functions.sh`**: what both
-  shells offer.
+  zsh or bash. **`config/shell/aliases.sh`**, **`functions.sh`**,
+  **`completions.sh`** (what Tab offers for our commands, loaded by each shell's
+  `completions`) and **`title.sh`**: what both shells offer.
 - **`zsh/config/exports`**: what only a person at a zsh prompt needs: colors,
   completions, and the shell functions of Homebrew, pyenv and nvm.
 - **`bash/`**: `.bashrc` gives any bash `env.sh` and `path.sh`, and stops there
@@ -96,9 +97,9 @@ An entry deleted by hand comes back from any host that still has it.
 
 ## Terminal-only startup
 
-The interactive loader requests a window title through `scripts/title`, and
-`config/exports` sources `~/.fzf.zsh`, only when both stdin and stdout are
-terminals. Forced-interactive commands with pipes, such as
+`config/shell/title.sh` (zsh and bash) requests a window title through
+`scripts/title`, and zsh's `config/exports` sources `~/.fzf.zsh`, only when both
+stdin and stdout are terminals. Forced-interactive commands with pipes, such as
 `ssh host 'zsh -l -i +m -c ...'`, still load the environment and config. Without
 the guard, fzf's scripts print `(eval):1: can't change option: zle` there.
 

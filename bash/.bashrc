@@ -27,6 +27,7 @@ bind -f "$HOME/dotfiles/bash/inputrc"
 shopt -s checkwinsize globstar cdspell autocd
 . "$HOME/dotfiles/bash/config/history"
 . "$HOME/dotfiles/bash/config/toolchains"
+. "$HOME/dotfiles/bash/config/completions"
 
 # Functions before aliases: bash expands an alias inside a function it is reading
 # (the first time; reading again, or after the system's aliases, it still does).
@@ -41,3 +42,4 @@ unset _om_fzf
 
 . "$HOME/dotfiles/bash/config/prompt"
 . "$HOME/dotfiles/bash/config/sofya"
+. "$HOME/dotfiles/config/shell/title.sh"

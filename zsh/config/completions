@@ -47,60 +47,27 @@ if (( $+commands[docker] )) && [[ -f "$HOME/.docker/completions/_docker" ]]; the
   compdef _om_lazy_completion docker
 fi
 
-# Our own commands: fixed lists, nothing to run or generate at startup.
+# Our own commands: fixed lists, nothing to run or generate at startup. The words
+# are shared with bash.
+# shellcheck disable=SC1091
+source "$HOME/dotfiles/config/shell/completions.sh"
 _om_own_commands() {
   case "${service:t}" in
-    sweep)
-      _arguments '(-n --dry-run)'{-n,--dry-run}'[only list what it would do]' \
-        '--reboot[also stop services and quit apps, right before a reboot]' ;;
-    homedns) _arguments '1:mode:((on\:"Pi-hole, the normal way" off\:"public DNS, while Pi-hole is down"))' ;;
-    sudo_for) _arguments '1:duration or action:((30m\:"30 minutes" 2h\:"2 hours" status\:"the current grant" revoke\:"end it now"))' ;;
-    synchosts)
-      _arguments '--skip-pull[no Git updates, only files]' \
-        '--sync-auth[also publish Pi logins from here]' \
-        '--additional-hosts[hosts that only receive]:host:_hosts' ;;
-    ff)
-      _arguments '(-q --quality)'{-q,--quality}'[1 to 100, higher = better and bigger]:quality (default 45)' \
-        '--copy[keep the video as it is, convert only the audio]' \
-        '--loudnorm[also even out the loudness]' '--subs[keep text subtitles]' \
-        '1:folder:_files -/' ;;
-    norm)
-      _arguments '--target[loudness to reach]:LUFS (default -14)' \
-        '--peak[limiter ceiling]:dB (default -1.5)' \
-        '--max-gain[how far quiet passages may rise]:times (default 8)' \
-        '--no-leveler[only a fixed gain and the limiter, for music]' \
-        '*:file:_files' ;;
-    secret-proxy)
-      if (( CURRENT == 2 )); then
-        _values command 'doctor[check everything, with the fix for each problem]' \
-          'check[one real request with a key]' 'list[the keys, never their values]' \
-          'set[replace a value]' 'add[a new key]' 'remove[take a key out]' \
-          'log[what went through]' 'env[lines that opt a shell in]' \
-          'run[run a command opted in]' 'setup[first run]' 'help[everything]'
-      fi ;;
+    sweep) _arguments $_om_words_sweep ;;
+    homedns) _arguments "1:mode:((${(j: :)${_om_words_homedns}}))" ;;
+    sudo_for) _arguments "1:duration or action:((${(j: :)${_om_words_sudo_for}}))" ;;
+    synchosts) _arguments $_om_words_synchosts ;;
+    ff) _arguments $_om_words_ff '1:folder:_files -/' ;;
+    norm) _arguments $_om_words_norm '*:file:_files' ;;
+    secret-proxy) (( CURRENT == 2 )) && _values command $_om_words_secret_proxy ;;
     sannux)
       if (( CURRENT == 2 )); then
-        _values command 'run[the agent, in a throwaway container]' \
-          'shell[a shell in the container]' 'build[build the image]' \
-          'rebuild[build it from scratch]' 'up[start the long-running service]' \
-          'stop[stop it, keeping its data]' 'logs[follow a service]' \
-          'ps[its containers]' 'templates[list the templates]'
+        _values command $_om_words_sannux
       elif (( CURRENT == 3 )); then
         compadd -- "$PROJECTS_DIR"/sannux/templates/*(N/:t)
       fi ;;
-    cred)
-      if (( CURRENT == 2 )); then
-        _values command 'list[stored names]' 'set[store a value]' 'rm[delete one]' \
-          'run[run a command with a secret]' 'setup[macOS helper, once]' \
-          'unit[systemd lines]'
-      fi ;;
-    omq)
-      if (( CURRENT == 2 )); then
-        _values command 'ls[jobs, newest first]' 'logs[what a job printed]' \
-          'show[one job]' 'cancel[stop a job]' 'status[is the queue working]' \
-          'schedules[what runs later]' 'unschedule[remove a schedule]' \
-          'submit[queue a job]' 'schedule-add[queue it for later]'
-      fi ;;
+    cred) (( CURRENT == 2 )) && _values command $_om_words_cred ;;
+    omq) (( CURRENT == 2 )) && _values command $_om_words_omq ;;
   esac
 }
 compdef _om_own_commands sweep homedns sudo_for synchosts secret-proxy cred omq sannux ff norm

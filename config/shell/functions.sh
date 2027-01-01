@@ -199,3 +199,23 @@ startgui() {
   sudo systemctl start graphical.target
   sudo systemctl start sddm
 }
+
+# Wrapper para resolver um problema chato de SSH:
+# Minha confusão se estou local ou no server
+sshc() {
+  if [ -z "${TMUX:-}" ]; then
+    # Não estamos no tmux
+    TERM=$SSH_TERM command ssh "$@"
+    return
+  fi
+
+  # A subshell, so the traps that restore tmux are its own: in bash a function's
+  # EXIT trap would be the whole shell's.
+  (
+    status_left=$(tmux show-options -gqv status-left)
+    tmux setenv -g SSH_ACTIVE 1
+    trap 'tmux setenv -g SSH_ACTIVE 0; tmux set -g status-left "$status_left"' EXIT
+    trap 'exit 130' INT
+    TERM=$SSH_TERM command ssh -q "$@"
+  )
+}

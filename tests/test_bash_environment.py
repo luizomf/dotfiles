@@ -3,6 +3,7 @@
 
 import os
 import pty
+import re
 import select
 import shutil
 import subprocess
@@ -117,6 +118,96 @@ class BashEnvironmentTests(unittest.TestCase):
         self.assertIn("133;D", marks)
         self.assertNotIn("command not found", output)
         self.assertNotIn("syntax error", output)
+
+  def test_a_person_gets_the_window_named_and_sshc(self):
+    output = on_a_terminal(
+      [str(BASH), "-li", "-c", "declare -F sshc; type -t help"], self.env
+    )
+    self.assertIn("\x1b]2;", output)
+    self.assertIn("sshc", output)
+    self.assertIn("builtin", output)
+
+  def test_tab_offers_what_zsh_offers_for_our_commands(self):
+    stub = self.home / "bin/bq"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\nprintf '  --in DURATION\\n  --label LABEL\\n'\n")
+    stub.chmod(0o700)
+    (self.home / "projects/sannux/templates/pi").mkdir(parents=True)
+    probe = self.home / "probe"
+    probe.write_text(
+      """
+. ~/dotfiles/bash/config/completions
+compopt() { :; }
+PROJECTS_DIR=$HOME/projects
+tab() { # the words of a command line, the last one under the cursor
+  local spec
+  COMP_WORDS=("$@") COMP_CWORD=$(($# - 1))
+  spec=$(complete -p "$1") && spec=${spec##*-F }
+  "${spec%% *}" "$1" "${!#}" "${@:$#-1:1}"
+  echo "$*=${COMPREPLY[*]}"
+}
+tab omq sch
+tab cred r
+tab secret-proxy do
+tab homedns o
+tab ff --c
+tab norm --p
+tab synchosts --s
+tab sweep --
+tab sannux run p
+tab sannux_update p
+tab bq --l
+tab omq logs x
+"""
+    )
+    env = self.env | {"PATH": f"{stub.parent}:/usr/bin:/bin"}
+    result = subprocess.run(  # noqa: S603
+      [str(BASH), "--norc", str(probe)],
+      env=env,
+      capture_output=True,
+      text=True,
+      check=True,
+    )
+    self.assertEqual(result.stderr, "")
+    self.assertEqual(
+      result.stdout.splitlines(),
+      [
+        "omq sch=schedules schedule-add",
+        "cred r=rm run",
+        "secret-proxy do=doctor",
+        "homedns o=on off",
+        "ff --c=--copy",
+        "norm --p=--peak",
+        "synchosts --s=--skip-pull --sync-auth",
+        "sweep --=--dry-run --reboot",
+        "sannux run p=pi",
+        "sannux_update p=pi",
+        "bq --l=--label",
+        "omq logs x=",
+      ],
+    )
+
+  def test_the_listed_words_are_in_the_commands_help(self):
+    # sannux hands most of its words to another repository's justfile.
+    probe = (
+      '. "$1"; for c in sudo_for synchosts ff norm cred; do '
+      'declare -n l=_om_words_$c; for w in "${l[@]}"; do w=${w%%[\\[\\\\]*}; '
+      'echo "$c ${w##*)}"; done; unset -n l; done'
+    )
+    listed = subprocess.run(  # noqa: S603
+      [str(BASH), "-c", probe, "-", str(REPO / "config/shell/completions.sh")],
+      capture_output=True,
+      text=True,
+      check=True,
+    ).stdout.splitlines()
+    self.assertGreater(len(listed), 20)
+    for line in listed:
+      command, word = line.split()
+      if word in ("30m", "2h"):  # examples of a duration
+        continue
+      with self.subTest(command=command, word=word):
+        source = (REPO / "scripts" / command).read_text()
+        self.assertRegex(source, rf"(?<![\w-]){re.escape(word)}(?![\w-])")
 
 
 if __name__ == "__main__":
