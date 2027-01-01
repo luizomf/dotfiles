@@ -16,6 +16,7 @@ TOOLS = ("brew", "uv", "npm", "tmux", "sudo", "python3", "dnf")
 HELPERS = (
   "cleanNeovimLogs",
   "docker-noprompt",
+  "history_sync",
   "npm_global_upgrade",
   "shell_parity",
   "vuln_check",

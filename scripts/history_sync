@@ -1,0 +1,763 @@
+#!/usr/bin/env python3.14
+# Copyright (c) 2026 Luiz Otávio Miranda
+"""Keep the zsh and bash histories of every known host in step.
+
+Reads both files from every host and writes both here: what was typed in either
+shell, on any host, ends up in the two. Each host writes only its own files, when
+it runs this. An offline host is skipped: its commands arrive on a later run.
+
+A command matching the forget list (`history_forget`, next to this script: names,
+since that file is public) never survives a sync. For a value that can't be
+written there, such as a password typed by mistake, use --forget.
+"""
+
+import argparse
+import contextlib
+import getpass
+import hashlib
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+  from collections.abc import Collection, Generator, Iterable, Iterator, Sequence
+
+HOME = Path.home()
+ZSH_HISTORY = HOME / ".zsh_history"
+# Not ~/.bash_history: any bash started without the user's bashrc cuts that one
+# to 500 lines.
+BASH_HISTORY = HOME / ".bash_history_shared"
+# What --forget took out: one "TIME TAG" per command, never its text.
+FORGOTTEN = HOME / ".history_forgotten"
+BACKUP_DIR = HOME / ".zsh_history_bkp"
+KEEP_BACKUPS = 10
+
+HOST_RUNNER = Path(__file__).resolve().with_name("run_all_hosts")
+FORGET_LIST = Path(__file__).resolve().with_name("history_forget")
+REMOTE_FORGET = "~/dotfiles/scripts/history_sync --no-backups"
+HOST_LIST_TIMEOUT = 5
+SSH_READ_TIMEOUT = 120
+SSH_SYNC_TIMEOUT = 300
+
+# zsh's own rule: a lock older than this was left by a shell that died.
+STALE_LOCK_SECONDS = 10
+# How long after the swap a shell may still be writing to the file it had open.
+LATE_WRITE_SECONDS = 0.3
+SHOWN_MATCHES = 10
+
+ENTRY_START = b": "
+META_SPLITTER = b":"
+CMD_SPLITTER = b";"
+CONTINUATION = b"\\"
+NEWLINE = b"\n"
+
+# bash writes "#SECONDS" above each command. Nine digits or more, so that a line
+# such as "#1 first step" inside a longer command isn't taken for a date.
+BASH_DATE = re.compile(rb"^#(\d{9,12})\n", re.MULTILINE)
+
+
+class HistoryError(Exception):
+  """Something that must stop the sync before a file is replaced."""
+
+
+class Command(NamedTuple):
+  """What both shells agree on: when it was typed, and its text.
+
+  Without newlines around it: they mean nothing, zsh keeps the ones that were
+  pasted, and bash loses the first when it reads its file.
+  """
+
+  timestamp: int
+  text: bytes
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ZshHistoryEntry:
+  timestamp: int
+  duration: bytes
+  command: bytes
+  raw: bytes = field(compare=False)
+  typed: Command = field(compare=False)
+
+
+class Histories(NamedTuple):
+  """One host's files, or several merged. `bash` keeps only text and time."""
+
+  zsh: set[ZshHistoryEntry]
+  bash: set[Command]
+  forgotten: set[bytes]
+
+  def commands(self) -> set[Command]:
+    return {entry.typed for entry in self.zsh} | self.bash
+
+
+# --- zsh's format ---------------------------------------------------------
+
+
+def zsh_decode(stored: bytes) -> bytes:
+  """Undo what zsh does to a command before writing it.
+
+  A newline gets a backslash before it, a trailing backslash gets a space after
+  it, and the bytes zsh reserves (NUL and 0x83 to 0xa2, common inside UTF-8) are
+  written as 0x83 and the byte with one bit flipped. See Command for the strip.
+  """
+  text = stored.replace(CONTINUATION + NEWLINE, NEWLINE)
+  text = re.sub(rb"(\\ *) \Z", rb"\1", text)
+  if b"\x83" in text:
+    text = re.sub(rb"\x83(.)", lambda m: bytes((m[1][0] ^ 32,)), text, flags=re.DOTALL)
+  return text.strip(NEWLINE)
+
+
+def zsh_encode(text: bytes) -> bytes:
+  stored = re.sub(rb"[\x00\x83-\xa2]", lambda m: b"\x83" + bytes((m[0][0] ^ 32,)), text)
+  if re.search(rb"\\ *\Z", stored):
+    stored += b" "
+  return stored.replace(NEWLINE, CONTINUATION + NEWLINE)
+
+
+def zsh_entry(command: Command) -> ZshHistoryEntry:
+  stored = zsh_encode(command.text)
+  return ZshHistoryEntry(
+    timestamp=command.timestamp,
+    duration=b"0",
+    command=stored,
+    raw=b": %d:0;%s\n" % (command.timestamp, stored),
+    typed=command,
+  )
+
+
+def split_entries(raw_bytes: bytes) -> Iterator[bytes]:
+  """Yield one raw record per history entry.
+
+  zsh writes an embedded newline as a backslash glued to that newline, and
+  protects a literal trailing backslash by appending a space. So a line
+  ending in a backslash is always the continuation of the current entry,
+  even when the next line starts like a new one.
+  """
+  current = b""
+  continuing = False
+
+  for line in raw_bytes.splitlines(keepends=True):
+    if not continuing and line.startswith(ENTRY_START):
+      if current:
+        yield current
+      current = line
+    else:
+      current += line
+
+    continuing = line.rstrip(b"\r\n").endswith(CONTINUATION)
+
+  if current:
+    yield current
+
+
+def parse_entry(raw_entry: bytes) -> ZshHistoryEntry | None:
+  """Parse a raw record, or return None when it is not a history entry.
+
+  Anything an ssh session may prepend to the stream (banners, MOTD, warnings)
+  lands here as garbage and is dropped instead of aborting the whole sync.
+  """
+  if not raw_entry.startswith(ENTRY_START):
+    return None
+
+  meta, found_cmd, command = raw_entry[len(ENTRY_START) :].partition(CMD_SPLITTER)
+  if not found_cmd:
+    return None
+
+  timestamp, found_meta, duration = meta.partition(META_SPLITTER)
+  if not found_meta or not timestamp.strip().isdigit():
+    return None
+
+  return ZshHistoryEntry(
+    timestamp=int(timestamp),
+    duration=duration.strip(),
+    command=command.rstrip(b"\r\n"),
+    raw=raw_entry if raw_entry.endswith(NEWLINE) else raw_entry + NEWLINE,
+    typed=Command(int(timestamp), zsh_decode(command.removesuffix(NEWLINE))),
+  )
+
+
+def parse_zsh(raw_bytes: bytes) -> set[ZshHistoryEntry]:
+  parsed = (parse_entry(raw_entry) for raw_entry in split_entries(raw_bytes))
+  return {entry for entry in parsed if entry is not None}
+
+
+def undated_zsh(raw_bytes: bytes) -> set[ZshHistoryEntry]:
+  """Read the lines of this host's own file that have no date: time zero.
+
+  zsh takes them as commands. In another host's they are an ssh banner.
+  """
+  lines = (
+    line
+    for raw_entry in split_entries(raw_bytes)
+    if parse_entry(raw_entry) is None
+    for line in raw_entry.split(NEWLINE)
+  )
+  return {zsh_entry(Command(0, zsh_decode(line))) for line in lines if line.strip()}
+
+
+def render_zsh(entries: Iterable[ZshHistoryEntry]) -> bytes:
+  """Sort chronologically, breaking ties so the output is reproducible."""
+  ordered = sorted(entries, key=lambda e: (e.timestamp, e.command, e.duration))
+  return b"".join(entry.raw for entry in ordered)
+
+
+# --- bash's format --------------------------------------------------------
+
+
+def parse_bash(raw_bytes: bytes) -> set[Command]:
+  """Read bash's file. Lines above the first date have none: time zero."""
+  undated, *dated = BASH_DATE.split(raw_bytes)
+  commands = {Command(0, line) for line in undated.split(NEWLINE)}
+  for timestamp, text in zip(dated[::2], dated[1::2], strict=True):
+    commands.add(Command(int(timestamp), text.strip(NEWLINE)))
+  return {command for command in commands if command.text.strip()}
+
+
+def fits_bash(text: bytes) -> bool:
+  """Say whether bash's file can hold a command and give it back the same."""
+  return bool(text.strip()) and b"\0" not in text and not BASH_DATE.search(text + b"\n")
+
+
+def render_bash(commands: Iterable[Command]) -> bytes:
+  return b"".join(b"#%09d\n%s\n" % command for command in sorted(commands))
+
+
+# --- merging and forgetting -----------------------------------------------
+
+
+def latest(commands: Iterable[Command]) -> dict[bytes, int]:
+  """Map each command to the last time it was typed."""
+  last: dict[bytes, int] = {}
+  for timestamp, text in commands:
+    last[text] = max(timestamp, last.get(text, 0))
+  return last
+
+
+def merge(
+  zsh: set[ZshHistoryEntry], bash: set[Command]
+) -> tuple[set[ZshHistoryEntry], set[Command]]:
+  """Give each shell what only the other has.
+
+  zsh's own entries are kept as they are. zsh saves only the last use of a
+  command (HIST_SAVE_NO_DUPS), so it gets from bash what is newer than its own,
+  and bash's file, which has no such option, gets the last use of everything.
+  """
+  in_zsh = latest(entry.typed for entry in zsh)
+  last = latest([*(Command(when, text) for text, when in in_zsh.items()), *bash])
+  added = {
+    zsh_entry(Command(when, text))
+    for text, when in last.items()
+    if text not in in_zsh or in_zsh[text] < when
+  }
+  return zsh | added, {
+    Command(when, text) for text, when in last.items() if fits_bash(text)
+  }
+
+
+def tag(command: Command) -> bytes:
+  """Name a forgotten command by its time and 16 bits of its hash.
+
+  Enough to tell apart what was typed in the same second, and little help to
+  somebody guessing a password.
+  """
+  digest = hashlib.sha256(b"%d\0%s" % command).hexdigest()
+  return b"%d %s" % (command.timestamp, digest[:4].encode())
+
+
+def load_forget_patterns(path: Path = FORGET_LIST) -> list[bytes]:
+  """Read the plain-substring patterns; a missing file forgets nothing."""
+  try:
+    lines = path.read_bytes().splitlines()
+  except FileNotFoundError:
+    return []
+  return [line.strip() for line in lines if line.strip() and not line.startswith(b"#")]
+
+
+def drop_forgotten(histories: Histories, patterns: Sequence[bytes]) -> Histories:
+  """Drop whole commands (every line of them) that were forgotten."""
+  times = {int(line.split()[0]) for line in histories.forgotten}
+
+  def keep(command: Command, raw: bytes = b"") -> bool:
+    if any(p in raw or p in command.text for p in patterns):
+      return False
+    return command.timestamp not in times or tag(command) not in histories.forgotten
+
+  return Histories(
+    {entry for entry in histories.zsh if keep(entry.typed, entry.raw)},
+    {command for command in histories.bash if keep(command)},
+    histories.forgotten,
+  )
+
+
+def union(all_histories: Iterable[Histories]) -> Histories:
+  merged = Histories(set(), set(), set())
+  for histories in all_histories:
+    merged.zsh.update(histories.zsh)
+    merged.bash.update(histories.bash)
+    merged.forgotten.update(histories.forgotten)
+  return merged
+
+
+def parse_forgotten(raw_bytes: bytes) -> set[bytes]:
+  return set(re.findall(rb"^\d+ [0-9a-f]{4}$", raw_bytes, re.MULTILINE))
+
+
+# --- the hosts ------------------------------------------------------------
+
+
+def list_hosts(additional_hosts: Sequence[str]) -> list[str]:
+  """Use the shared fleet and alias validation before touching history."""
+  command = [str(HOST_RUNNER), "--list"]
+  if additional_hosts:
+    command.extend(["--additional-hosts", *additional_hosts])
+  # Fixed local runner, literal argv; the runner validates additional SSH aliases.
+  result = subprocess.run(  # noqa: S603
+    command, check=True, capture_output=True, text=True, timeout=HOST_LIST_TIMEOUT
+  )
+  return result.stdout.splitlines()
+
+
+def is_local_host(host: str) -> bool:
+  """Every machine shares this host list, so each one finds itself in it."""
+  return (
+    host.partition(".")[0].lower() == socket.gethostname().partition(".")[0].lower()
+  )
+
+
+def run_on(host: str, command: str, seconds: int) -> bytes:
+  # The runner validates host aliases; the remote command is fixed, not user text.
+  out = subprocess.run(  # noqa: S603
+    [str(HOST_RUNNER), "--host", host, "--capture", command],
+    check=False,
+    capture_output=True,
+    timeout=seconds,
+  )
+  if out.returncode != 0:
+    stderr_lines = out.stderr.decode(errors="replace").strip().splitlines()
+    raise HistoryError(stderr_lines[-1] if stderr_lines else f"exit {out.returncode}")
+  # A last line without its newline is still being written there: next time.
+  return out.stdout[: out.stdout.rfind(NEWLINE) + 1]
+
+
+def read_host(host: str) -> Histories | None:
+  """Return the host's histories, or None when one of them cannot be read.
+
+  All or nothing: a history without its forgotten list would bring back what was
+  forgotten there. A host that has no bash history or list yet is fine.
+  """
+
+  def read(path: Path, *, required: bool = False) -> bytes:
+    name = f"~/{path.name}"
+    command = f"cat {name}" if required else f"if [ -e {name} ]; then cat {name}; fi"
+    return run_on(host, command, SSH_READ_TIMEOUT)
+
+  try:
+    histories = Histories(
+      parse_zsh(read(ZSH_HISTORY, required=True)),
+      # Time zero here is an ssh banner, or a file this tool never wrote.
+      {command for command in parse_bash(read(BASH_HISTORY)) if command.timestamp},
+      parse_forgotten(read(FORGOTTEN)),
+    )
+  except HistoryError as err:
+    print(f"  {host}: skipped ({err})")
+    return None
+  except (subprocess.TimeoutExpired, OSError) as err:
+    print(f"  {host}: skipped ({type(err).__name__})")
+    return None
+
+  print(f"  {host}: {len(histories.zsh)} zsh entries, {len(histories.bash)} bash")
+  return histories
+
+
+def read_other_hosts(hosts: Sequence[str]) -> dict[str, Histories | None]:
+  others: dict[str, Histories | None] = {}
+  for host in hosts:
+    if is_local_host(host):
+      print(f"  {host}: skipped (this machine)")
+    else:
+      others[host] = read_host(host)
+  return others
+
+
+# --- this host's files ----------------------------------------------------
+
+
+@contextlib.contextmanager
+def history_lock() -> Generator[None]:
+  """Hold zsh's own lock, so that no zsh writes (or rewrites) its file meanwhile.
+
+  It also keeps two syncs apart. bash has no lock: carry_over does for it.
+  """
+  lock = ZSH_HISTORY.with_name(f"{ZSH_HISTORY.name}.LOCK")
+  owner = f"/pid-{os.getpid()}/host-{os.uname().nodename}"
+  while True:
+    try:
+      lock.symlink_to(owner)
+      break
+    except FileExistsError:
+      with contextlib.suppress(FileNotFoundError):
+        if time.time() - lock.lstat().st_mtime > STALE_LOCK_SECONDS:
+          lock.unlink()
+      time.sleep(0.02)
+  try:
+    yield
+  finally:
+    with contextlib.suppress(OSError):
+      if str(lock.readlink()) == owner:
+        lock.unlink()
+
+
+def write_atomically(path: Path, content: bytes, mode: int = 0o600) -> None:
+  fd, tmp_name = tempfile.mkstemp(
+    dir=path.parent, prefix=f"{path.name}.", suffix=".tmp"
+  )
+  tmp_path = Path(tmp_name)
+  try:
+    with os.fdopen(fd, "wb") as tmp_file:
+      tmp_file.write(content)
+      tmp_file.flush()
+      os.fsync(tmp_file.fileno())
+    tmp_path.chmod(mode)
+    tmp_path.replace(path)
+  except BaseException:
+    tmp_path.unlink(missing_ok=True)
+    raise
+
+
+class HistoryFile:
+  """A local history that shells may append to at any moment."""
+
+  def __init__(self, path: Path) -> None:
+    self.path = path
+    self.file = path.open("rb")
+    # A last line without its newline is still being written, if it's recent.
+    lines, newline, self.pending = self.file.read().rpartition(NEWLINE)
+    self.content = lines + newline
+    age = time.time() - os.fstat(self.file.fileno()).st_mtime
+    if self.pending and age > STALE_LOCK_SECONDS:
+      self.content += self.pending + NEWLINE
+      self.pending = b""
+
+  def replace(self, content: bytes) -> None:
+    mode = os.fstat(self.file.fileno()).st_mode & 0o777
+    write_atomically(self.path, content, mode)
+    self.carry_over()
+
+  def carry_over(self) -> None:
+    """Add to the new file what shells were still appending to the old one.
+
+    A shell that opened the old file before the swap writes to it, and nobody
+    would read that again.
+    """
+    lines, newline, self.pending = (self.pending + self.file.read()).rpartition(NEWLINE)
+    self.append(lines + newline)
+
+  def finish(self) -> None:
+    self.carry_over()
+    if self.pending:
+      self.append(self.pending + NEWLINE)
+    self.file.close()
+
+  def append(self, content: bytes) -> None:
+    if content:
+      with self.path.open("ab", buffering=0) as current:
+        current.write(content)
+
+
+def backup_history(path: Path) -> Path:
+  BACKUP_DIR.mkdir(mode=0o700, exist_ok=True)
+
+  # Two syncs within the same second must not overwrite each other's backup.
+  prefix = path.name.removeprefix(".")
+  stamp = time.strftime("%Y%m%d-%H%M%S")
+  backup_path = BACKUP_DIR / f"{prefix}-{stamp}"
+  collision = 0
+  while backup_path.exists():
+    collision += 1
+    backup_path = BACKUP_DIR / f"{prefix}-{stamp}-{collision:02d}"
+
+  shutil.copy2(path, backup_path)
+  backups = sorted(p for p in BACKUP_DIR.glob(f"{prefix}-*") if p.is_file())
+  for old_backup in backups[:-KEEP_BACKUPS]:
+    old_backup.unlink()
+
+  return backup_path
+
+
+def remove_backups() -> None:
+  """For --forget: the backups may hold what it takes out."""
+  for path in (ZSH_HISTORY, BASH_HISTORY):
+    for backup in BACKUP_DIR.glob(f"{path.name.removeprefix('.')}-*"):
+      backup.unlink()
+
+
+def check_nothing_lost(
+  name: str, before: Collection[Command], written: Collection[Command]
+) -> None:
+  """Refuse to replace a file unless each of its commands is in the new one."""
+  after = latest(written)
+  lost = sum(after.get(text, -1) < when for text, when in latest(before).items())
+  if lost:
+    message = f"{lost} commands of ~/{name} would be lost, nothing written there"
+    raise HistoryError(message)
+
+
+def remove_leftovers() -> None:
+  """Under the lock: whole histories left by a sync that was killed halfway."""
+  for path in (ZSH_HISTORY, BASH_HISTORY):
+    for leftover in path.parent.glob(f"{path.name}.*.tmp"):
+      leftover.unlink()
+
+
+def sync_local(
+  others: Iterable[Histories], *, dry_run: bool = False, keep_backups: bool = True
+) -> None:
+  """Merge what the other hosts have into this host's two files."""
+  others = list(others)
+  if not dry_run:
+    # Made here, or a shell could create it between the read and the swap.
+    BASH_HISTORY.touch(mode=0o600)
+
+  replaced: list[HistoryFile] = []
+  try:
+    with history_lock():
+      replace_histories(others, replaced, dry_run=dry_run, keep_backups=keep_backups)
+  finally:
+    # After the lock, so that no zsh waits for this.
+    if replaced:
+      time.sleep(LATE_WRITE_SECONDS)
+      for file in replaced:
+        file.finish()
+
+
+def replace_histories(
+  others: Sequence[Histories],
+  replaced: list[HistoryFile],
+  *,
+  dry_run: bool,
+  keep_backups: bool,
+) -> None:
+  if not dry_run:
+    remove_leftovers()
+  zsh_file = HistoryFile(ZSH_HISTORY)
+  bash_file = HistoryFile(BASH_HISTORY) if BASH_HISTORY.exists() else None
+  known = parse_forgotten(FORGOTTEN.read_bytes() if FORGOTTEN.exists() else b"")
+  disk = Histories(
+    parse_zsh(zsh_file.content) | undated_zsh(zsh_file.content),
+    parse_bash(bash_file.content if bash_file else b""),
+    known,
+  )
+  everything = union([disk, *others])
+  forgotten = everything.forgotten
+  patterns = load_forget_patterns()
+  local = drop_forgotten(disk._replace(forgotten=forgotten), patterns)
+  kept = drop_forgotten(everything, patterns)
+  zsh, bash = merge(kept.zsh, kept.bash)
+  dropped = len(disk.zsh) - len(local.zsh) + len(disk.bash) - len(local.bash)
+  print(
+    f"  local: {len(disk.zsh)} zsh entries, {len(disk.bash)} bash, {dropped} forgotten"
+  )
+  unfit = {entry.typed.text for entry in zsh} - {command.text for command in bash}
+  unfit = {text for text in unfit if text.strip()}
+  if unfit:
+    print(f"  {len(unfit)} zsh commands don't fit bash's format, left out of it")
+
+  zsh_bytes, bash_bytes = render_zsh(zsh), render_bash(bash)
+  # Read back what would be written: the check is on the bytes, not the sets.
+  check_nothing_lost(
+    ZSH_HISTORY.name,
+    local.commands(),
+    {entry.typed for entry in parse_zsh(zsh_bytes)},
+  )
+  check_nothing_lost(
+    BASH_HISTORY.name,
+    {command for command in local.commands() if fits_bash(command.text)},
+    parse_bash(bash_bytes),
+  )
+
+  for name, file, changed, content, added in (
+    ("zsh", zsh_file, zsh != disk.zsh, zsh_bytes, len(zsh - disk.zsh)),
+    ("bash", bash_file, bash != disk.bash, bash_bytes, len(bash - disk.bash)),
+  ):
+    if not changed:
+      print(f"{name}: nothing new, left untouched")
+    elif dry_run or file is None:
+      print(f"[dry-run] {name}: would write {len(content)} bytes (+{added} entries)")
+    else:
+      backup_path = backup_history(file.path)
+      replaced.append(file)
+      file.replace(content)
+      print(f"{name}: +{added} entries. Backup: {backup_path}")
+
+  if dry_run:
+    return
+  back_again = any(tag(command) in forgotten for command in disk.commands())
+  if back_again or not keep_backups:
+    remove_backups()
+    print("Backups removed: they may hold what was forgotten")
+  if forgotten != known:
+    write_atomically(FORGOTTEN, b"".join(b"%s\n" % t for t in sorted(forgotten)))
+
+
+# --- forgetting a value ---------------------------------------------------
+
+
+def files_with(text: bytes, host: str | None) -> list[str]:
+  """Name the history files, backups included, that hold the text in any form.
+
+  It reads bytes, not commands, so that no surprise in a file hides the text.
+  It also looks where this tool never writes, such as ~/.bash_history. The last
+  echo ends the last line, or run_on would take it for one being written.
+  """
+  script = (
+    "for f in ~/.zsh_history* ~/.bash_history* ~/.zsh_history_bkp/*;"
+    ' do if [ -f "$f" ]; then printf "\\000%s\\000" "$f"; cat "$f"; fi; done; echo'
+  )
+  if host is None:
+    # Fixed text, no user input.
+    argv = ["/bin/sh", "-c", script]
+    out = subprocess.run(argv, check=True, capture_output=True).stdout  # noqa: S603
+  else:
+    out = run_on(host, f"sh -c '{script}'", SSH_SYNC_TIMEOUT)
+  _, *pairs = (out + NEWLINE).split(b"\0")
+  forms = (text, zsh_encode(text))
+  return [
+    name.decode(errors="replace")
+    for name, content in zip(pairs[::2], pairs[1::2], strict=True)
+    if any(form in content for form in forms)
+  ]
+
+
+def ask_what_to_forget() -> bytes:
+  prompt = "Forget the commands containing (not shown as you type): "
+  text = getpass.getpass(prompt) if sys.stdin.isatty() else input()
+  return text.strip().encode()
+
+
+def confirm(found: Collection[Command], text: bytes) -> bool:
+  shown = sorted(found)[-SHOWN_MATCHES:]
+  print(f"Commands to forget: {len(found)}. The last {len(shown)}, with *** for it:")
+  for timestamp, command in shown:
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(timestamp))
+    if sys.stdin.isatty():
+      print(f"  {when}  {command.replace(text, b'***').decode(errors='replace')}")
+    else:
+      print(f"  {when}")
+  print("They go for good from every host's history, and all its backups go too.")
+  if len(found) > SHOWN_MATCHES:
+    print(f"Type {len(found)} to forget them all: ")
+    return input().strip() == str(len(found))
+  print("Forget them? [y/N] ")
+  return input().strip().lower() in {"y", "yes", "s", "sim"}
+
+
+def forget(hosts: Sequence[str]) -> bool:
+  """Take commands out of every copy on every host. True when they are gone."""
+  text = ask_what_to_forget()
+  if not text:
+    print("Nothing given, nothing forgotten")
+    return False
+  others = read_other_hosts(hosts)
+  offline = [host for host, histories in others.items() if histories is None]
+  reached = {host: found for host, found in others.items() if found is not None}
+  zsh_bytes = HistoryFile(ZSH_HISTORY).content
+  bash_bytes = HistoryFile(BASH_HISTORY).content if BASH_HISTORY.exists() else b""
+  local = Histories(
+    parse_zsh(zsh_bytes) | undated_zsh(zsh_bytes), parse_bash(bash_bytes), set()
+  )
+  commands = union([local, *reached.values()]).commands()
+  marks = {tag(command) for command in commands if text in command.text}
+  # All that the marks reach, so that nothing goes without being shown.
+  found = {command for command in commands if tag(command) in marks}
+  copies: list[str | None] = [None, *reached]
+  if not found and not any(files_with(text, host) for host in copies):
+    print("No copy of the history contains it")
+  else:
+    if not confirm(found, text):
+      print("Nothing forgotten")
+      return False
+    sync_local([*reached.values(), Histories(set(), set(), marks)], keep_backups=False)
+    for host in reached:
+      try:
+        run_on(host, REMOTE_FORGET, SSH_SYNC_TIMEOUT)
+      except (HistoryError, subprocess.TimeoutExpired, OSError) as err:
+        print(f"  {host}: its sync failed ({err})")
+
+  still = [
+    f"{host or 'this machine'}: {name}"
+    for host in copies
+    for name in files_with(text, host)
+  ]
+  for where in still:
+    print(f"STILL THERE, take it out by hand: {where}")
+  if offline:
+    print(f"Run this again when they are on: {', '.join(offline)}")
+  if found and not still:
+    print("Forgotten. An open zsh still offers it until it closes")
+  return not offline and not still
+
+
+def main() -> int:
+  parser = argparse.ArgumentParser(
+    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+  )
+  parser.add_argument(
+    "--dry-run", action="store_true", help="read and merge without writing"
+  )
+  parser.add_argument(
+    "--forget",
+    action="store_true",
+    help="ask for a text and take the commands containing it out of every host",
+  )
+  parser.add_argument(
+    "--no-backups",
+    action="store_true",
+    help="remove this host's backups after the sync (--forget asks it of the others)",
+  )
+  parser.add_argument("--additional-hosts", nargs="+", default=[], metavar="HOST")
+  args = parser.parse_args()
+  if args.dry_run and args.forget:
+    parser.error("--forget already shows what it found and asks")
+  try:
+    hosts = list_hosts(args.additional_hosts)
+  except (subprocess.SubprocessError, OSError) as err:
+    print(f"Cannot load host list: {err}", file=sys.stderr)
+    if isinstance(err, subprocess.CalledProcessError) and err.stderr:
+      print(err.stderr.strip(), file=sys.stderr)
+    return 1
+
+  if not ZSH_HISTORY.is_file():
+    print(f"ABORT: {ZSH_HISTORY} does not exist")
+    return 1
+
+  try:
+    if args.forget:
+      return 0 if forget(hosts) else 1
+    print()
+    print("History sync starting...")
+    others = read_other_hosts(hosts)
+    sync_local(
+      [histories for histories in others.values() if histories is not None],
+      dry_run=args.dry_run,
+      keep_backups=not args.no_backups,
+    )
+  except HistoryError as err:
+    print(f"ABORT: {err}")
+    print("Sync failed!")
+    return 1
+  print("Sync done!")
+  print()
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

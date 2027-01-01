@@ -5,10 +5,10 @@
 #   updateall    run every step below; a few minutes, sudo only if needed
 #
 # Steps: old history backups removed, tmux config reloaded, Neovim logs
-# cleaned, zsh history merged with the other hosts, then Homebrew, Oh My Zsh,
-# uv (itself, its tools, its Pythons), global npm packages, dnf on Fedora, and
-# checks for known vulnerabilities and for commands that a terminal finds and a
-# script doesn't. A tool this machine lacks is skipped.
+# cleaned, zsh and bash histories merged with the other hosts, then Homebrew,
+# Oh My Zsh, uv (itself, its tools, its Pythons), global npm packages, dnf on
+# Fedora, and checks for known vulnerabilities and for commands that a terminal
+# finds and a script doesn't. A tool this machine lacks is skipped.
 #
 # A step that fails doesn't stop the others. The end says "done" when all of
 # them worked, or names each failed one to run again alone (exit status 1).
@@ -85,7 +85,7 @@ if have tmux && command tmux list-sessions >/dev/null 2>&1; then
   step "${commands[tmux]}" source "${HOME}/.tmux.conf"
 fi
 step "$scripts/cleanNeovimLogs"
-step python3 "$scripts/zsh_history_sync.py"
+step "$scripts/history_sync"
 
 if have brew; then
   step brew update

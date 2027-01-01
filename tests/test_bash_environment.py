@@ -95,7 +95,6 @@ class BashEnvironmentTests(unittest.TestCase):
 
   def test_a_person_gets_the_shared_and_the_bash_definitions(self):
     (self.home / ".env").write_text("LOADED_ENV=yes\n")
-    (self.home / ".bashrc.local").write_text('HISTFILE="$HOME/elsewhere"\n')
     probe = (
       "alias j gst zs; declare -F dtouch; "
       'echo "got:$LOADED_ENV:$EDITOR:${SHELL##*/}:${HISTFILE##*/}"; '
@@ -109,7 +108,7 @@ class BashEnvironmentTests(unittest.TestCase):
           "alias gst='git status'",
           "alias zs='. ~/.bashrc'",
           "dtouch",
-          "got:yes:nvim:bash:elsewhere",
+          "got:yes:nvim:bash:.bash_history_shared",
         ):
           self.assertIn(expected, output)
         # Read again, as zs does: the marks and the history hook are still there.

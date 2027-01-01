@@ -33,7 +33,7 @@ class SyncHostsTests(unittest.TestCase):
     for name in [
       "synchosts",
       "run_all_hosts",
-      "zsh_history_sync.py",
+      "history_sync",
       "sannux_token_guard",
     ]:
       shutil.copy2(REPOSITORY / "scripts" / name, scripts / name)
@@ -60,7 +60,7 @@ class SyncHostsTests(unittest.TestCase):
     runner.write_text(runner_text)
     # The merger uses Python's hostname API, not the fake hostname executable.
     # Give both the same fixture identity without changing the production API.
-    history = scripts / "zsh_history_sync.py"
+    history = scripts / "history_sync"
     history_text = history.read_text()
     self.assertEqual(history_text.count("socket.gethostname()"), 1)
     history.write_text(
@@ -662,7 +662,7 @@ class SyncHostsTests(unittest.TestCase):
         self.assertCountEqual(history_reads, [h for h in main_hosts if h != caller])
 
   def test_forgotten_history_entries_never_survive_a_sync(self):
-    forget = self.root / "checkout" / "scripts" / "zsh_history_forget"
+    forget = self.root / "checkout" / "scripts" / "history_forget"
     forget.write_text("# names only\n\nFORGET_ME=\n")
     keep = ": 100:0;echo keep\n: 400:0;echo also keep\\\nsecond line\n"
     multi = ": 200:0;echo one\\\nexport FORGET_ME=x\\\necho three\n"

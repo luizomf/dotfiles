@@ -155,7 +155,7 @@ rsync_remote='PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" rsync'
 # Ordinary sync never stops services or prunes their state. Idle maintenance
 # remains a separate explicit operation with its own guards.
 history_ready=0
-if run_step 'history merge (offline peers are optional)' "$script_dir/zsh_history_sync.py"; then
+if run_step 'history merge (offline peers are optional)' "$script_dir/history_sync"; then
   history_ready=1
 fi
 # Publish the default server, not an incidental custom/agent socket inherited

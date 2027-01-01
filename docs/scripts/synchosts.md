@@ -26,7 +26,7 @@ synchosts --sync-auth --additional-hosts sandbox-vm test-vps
 - **Main hosts:** collect from every other main host, keeping the newest
   modification time per file, then distribute the result among them.
 - **Additional hosts:** receive the consolidated data (checksum-based, ignoring
-  their mtimes) but are never collection sources, including for Zsh history.
+  their mtimes) but are never collection sources, including for shell history.
   Their own extra files are neither deleted nor sent back. An alias that is
   already a main host stays bidirectional.
 
@@ -46,7 +46,7 @@ not write its old state back, and keep backups for recovery.
 | `~/.ollama/service/`            | Whole directory                                                                                                               |
 | `~/.config/omxterm/`            | Whole directory                                                                                                               |
 | `~/.local/share/tmux/lazy/`     | Only the caller's exported `state.json`, while its tmux server runs                                                           |
-| `~/.zsh_history`                | Merged from the main fleet minus `scripts/zsh_history_forget` matches, then sent to every destination                         |
+| `~/.zsh_history`                | Merged from the main fleet minus `scripts/history_forget` matches, then sent to every destination                             |
 
 Shared exclusions apply everywhere. The Sannux tree includes its nested agent
 homes, so private SSH, browser, and config files stored there travel too.
@@ -141,13 +141,13 @@ Elsewhere it uses `rsync` from PATH; `RSYNC_BIN` overrides the local choice.
 
 ## Workflow and failures
 
-Order: validate hosts, merge Zsh history, stage tmux state, run `pullall`,
-collect from main peers, distribute to main and additional peers, sync the
-Helium browser's settings (on a Mac), then run the optional post-sync hook. A
-`pullall` failure is reported but does not stop the transfers. If any main-host
-collection fails, data, history, and auth publication are skipped (already
-collected files are not rolled back). A failed push does not stop the others.
-The summary lists failures and exits nonzero.
+Order: validate hosts, merge the shell histories, stage tmux state, run
+`pullall`, collect from main peers, distribute to main and additional peers,
+sync the Helium browser's settings (on a Mac), then run the optional post-sync
+hook. A `pullall` failure is reported but does not stop the transfers. If any
+main-host collection fails, data, history, and auth publication are skipped
+(already collected files are not rolled back). A failed push does not stop the
+others. The summary lists failures and exits nonzero.
 
 **Helium settings:** [`helium-sync`](../../scripts/helium-sync) merges them
 between the two Macs setting by setting, both ways. An open Helium is read but

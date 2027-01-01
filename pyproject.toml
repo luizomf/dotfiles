@@ -38,6 +38,7 @@ include = [
   "scripts/clear_sannux_transients",
   "scripts/genimage-server",
   "scripts/helium-sync",
+  "scripts/history_sync",
   "scripts/mac_settings",
   "scripts/omqueue_inbox_watch",
   "scripts/password_generator",
@@ -52,7 +53,7 @@ include = [
 "scripts/binunicode" = "py314"
 "scripts/password_generator" = "py314"
 "scripts/termbench" = "py314"
-"scripts/zsh_history_sync.py" = "py314"
+"scripts/history_sync" = "py314"
 # bq evaluates PEP 604 union annotations at runtime.
 "scripts/bq" = "py310"
 
@@ -92,6 +93,7 @@ include = [
   "scripts/clear_sannux_transients",
   "scripts/genimage-server",
   "scripts/helium-sync",
+  "scripts/history_sync",
   "scripts/mac_settings",
   "scripts/omqueue_inbox_watch",
   "scripts/password_generator",
@@ -107,7 +109,7 @@ executionEnvironments = [
   { root = "scripts/binunicode", pythonVersion = "3.14" },
   { root = "scripts/password_generator", pythonVersion = "3.14" },
   { root = "scripts/termbench", pythonVersion = "3.14" },
-  { root = "scripts/zsh_history_sync.py", pythonVersion = "3.14" },
+  { root = "scripts/history_sync", pythonVersion = "3.14" },
   { root = "scripts/bq", pythonVersion = "3.10" },
   { root = ".", pythonVersion = "3.9" },
 ]

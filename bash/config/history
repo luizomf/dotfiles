@@ -1,11 +1,27 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2016,SC2034 # expanded at each prompt; bash reads them
 # vim: set filetype=bash :
 
-# Everything about bash's history is here. ~/.bashrc.local (this host's own, not
-# in git) may point it somewhere else.
-HISTSIZE=100000 HISTFILESIZE=100000 HISTCONTROL=ignoreboth
-shopt -s histappend
-# shellcheck disable=SC1090,SC1091
-[[ ! -r $HOME/.bashrc.local ]] || . "$HOME/.bashrc.local"
-# All the windows share it. Kept when this is read again, with what was added since.
-[[ ${PROMPT_COMMAND[*]} == *'history -a'* ]] || PROMPT_COMMAND=('history -a; history -n')
+# Everything about bash's history is here. scripts/history_sync keeps this file
+# in step with zsh's, on every host. Not ~/.bash_history: any bash that starts
+# without this file cuts that one to 500 lines.
+HISTSIZE=1000000 HISTFILESIZE=1000000 HISTCONTROL=ignoreboth
+HISTFILE=$HOME/.bash_history_shared
+# Without a format bash writes no dates, and splits a command of several lines.
+HISTTIMEFORMAT='%F %T  '
+shopt -s histappend cmdhist lithist
+
+# Never record commands matching scripts/history_forget. These are globs: what
+# isn't plain text matches any character.
+HISTIGNORE=
+while IFS= read -r _om_name; do
+  [[ -z $_om_name || $_om_name == '#'* ]] ||
+    HISTIGNORE+="${HISTIGNORE:+:}*${_om_name//[^[:alnum:] _=.\/-]/?}*"
+done < "$HOME/dotfiles/scripts/history_forget"
+unset _om_name
+
+# All the windows share it. It is read again whole, not just its end (history -n):
+# a sync puts commands in the middle and takes out the forgotten ones. That is
+# 10 ms with 36,000 commands. Kept when this is read again, with what was added since.
+[[ ${PROMPT_COMMAND[*]} == *'history -a'* ]] ||
+  PROMPT_COMMAND=('[[ -z ${HISTFILE-} ]] || { history -a && [[ -r $HISTFILE ]] && history -c && history -r; }')

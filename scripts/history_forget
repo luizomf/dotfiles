@@ -1,0 +1,16 @@
+# Shell history entries (zsh and bash) to forget, one pattern per line.
+#
+# Each pattern is a plain substring (no regex, no glob), matched byte for byte
+# against the whole entry, so a multi-line command is dropped whole. Blank
+# lines and lines starting with "#" are ignored.
+# history_sync applies this list after merging every host and before writing
+# locally or sending anywhere; zsh/config/config and bash/config/history also
+# feed it to their shell, so new matching commands are not recorded.
+#
+# Put NAMES here (variable names, tool names), never secret values: this file
+# is committed and shared with every host. To forget a value, such as a
+# password typed by mistake, run `history_sync --forget`.
+NAS_SMB_PASSWORD=
+UPSTREAM_DEPLOY_TOKEN=
+docker swarm join --token
+Foxfire/60.0

@@ -44,8 +44,7 @@ and `scripts/shell_parity` fails when the two drift (`updateall` runs it;
   completions, and the shell functions of Homebrew, pyenv and nvm.
 - **`bash/`**: `.bashrc` gives any bash `env.sh` and `path.sh`, and stops there
   unless somebody is typing. `inputrc` is loaded by bash alone, not linked, so
-  other readline programs keep their keys. `~/.bashrc.local`, not in git, is
-  read by `config/history`.
+  other readline programs keep their keys.
 - **`config/paths.sh`**: shared host directories such as `PROJECTS_DIR`, not the
   executable PATH.
 - **`~/.env/.env.*`**: private service configuration, sourced by
@@ -58,24 +57,42 @@ The Docker Desktop block in `.zprofile` stays; the shared PATH is applied after
 it. None of this reaches GUI applications, services, or containers, and running
 shells keep their environment until reopened.
 
-## History retention
+## History, in zsh and bash
 
-`zsh/config/config` sets `HISTSIZE` and `SAVEHIST` to 1,000,000 in one place.
-`scripts/zsh_history_sync.py` merges entries without a cap, and Zsh applies its
-own retention afterward, so keep the limits the same on every synced machine: a
-shell with a lower limit trims the merged history.
+`scripts/history_sync` (run by `updateall`) merges `~/.zsh_history` and
+`~/.bash_history_shared` of every host into the two files here, dates and
+commands of several lines included. Each host writes its own files when it runs
+the sync, after copying them to `~/.zsh_history_bkp`. Shells may go on typing
+during it: it holds zsh's own lock, and carries over what a bash was still
+writing.
+
+- **zsh's file** gets what was typed in bash; its own entries stay as they are.
+- **bash's file** gets the last use of each command, as zsh saves its own
+  (`HIST_SAVE_NO_DUPS`). It isn't `~/.bash_history` because any bash started
+  without `bash/config/history` cuts that one to 500 lines.
+- **Limits:** the merge has none, and each shell then applies its own, so keep
+  1,000,000 in `zsh/config/config` and `bash/config/history` on every host: a
+  shell with a lower limit trims the merged history.
 
 ## Forgetting history entries
 
-An entry deleted by hand comes back from any host that still has it, or from a
-shell that rewrites its in-memory history. To remove one for good, add a plain
-substring (a name, never a secret value) to `scripts/zsh_history_forget`, one
-per line. `scripts/zsh_history_sync.py` drops every whole entry (multi-line
-included) containing one, from the local file and from every host's history,
-before writing locally and before `synchosts` pushes the result.
-`zsh/config/config` turns the same list into `HISTORY_IGNORE`, so new matching
-commands are not recorded. Each host cleans its own file the next time it runs
-the sync.
+An entry deleted by hand comes back from any host that still has it.
+
+- **A value typed by mistake**, such as a password: `history_sync --forget`. It
+  asks for the text without showing it, takes every command containing it out of
+  both files on every host that is on, removes the backups there, and reads
+  everything again to check. It names what it can't clean, such as the old
+  `~/.bash_history`. What it keeps, in `~/.history_forgotten`, is the time of
+  each command and 16 bits of its hash, so that a host that was off doesn't
+  bring it back. An open zsh still offers the command until it closes; bash
+  drops it at its next prompt. Other copies (disk backups, terminal scrollback,
+  hosts that only receive from `synchosts`) are out of reach: change the
+  password too.
+- **A name to never record**: a plain substring in `scripts/history_forget`, one
+  per line, never a secret value, since the file is public. The sync drops every
+  whole command containing one before writing locally and before `synchosts`
+  pushes the result, and both shells stop recording new ones (`HISTORY_IGNORE`,
+  `HISTIGNORE`). Each host cleans its own files the next time it runs the sync.
 
 ## Terminal-only startup
 
