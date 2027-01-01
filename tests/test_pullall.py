@@ -35,11 +35,15 @@ class PullAllTests(unittest.TestCase):
     timeout = self.bin / "timeout"
     timeout.write_text(
       f"#!{sys.executable}\n"
-      "import os, sys\n"
-      "# Scale only the production deadline/grace, not process supervision.\n"
-      "args = [{'60s': '0.5s', "
-      "'--kill-after=5s': '--kill-after=0.2s'}.get(a, a) for a in "
-      "sys.argv[1:]]\n"
+      "import os, pathlib, sys\n"
+      "# Scale only the production deadline/grace, not process supervision, and\n"
+      "# only for the repository that stalls: a loaded machine takes longer than\n"
+      "# that over a real fetch. 2s: the shim must get to ignore TERM first.\n"
+      "args = sys.argv[1:]\n"
+      "stalled = os.environ.get('STALLED_REPO')\n"
+      "if stalled and any(pathlib.Path(a).name == stalled for a in args):\n"
+      " scaled = {'60s': '2s', '--kill-after=5s': '--kill-after=0.2s'}\n"
+      " args = [scaled.get(a, a) for a in args]\n"
       f"os.execv({self.timeout!r}, [{self.timeout!r}, *args])\n"
     )
     timeout.chmod(0o755)
@@ -79,6 +83,9 @@ class PullAllTests(unittest.TestCase):
       "  '-c', 'user.name=x', '-c', 'user.email=x@example.invalid', 'commit',\n"
       "  '-qm', 'local work', '--']\n"
       f" subprocess.check_call([{self.git!r}, '-C', args[1], *action, file])\n"
+      "# SLOW_GIT: seconds these take to start, as on a loaded machine.\n"
+      "if args[2] in ('fetch', 'add', 'log', 'merge'):\n"
+      " time.sleep(float(os.environ.get('SLOW_GIT', '0')))\n"
       "# A pull is `fetch --all`, then `merge`: real for fixture clones of a\n"
       "# local origin, faked for repositories whose remote is example.invalid.\n"
       "pulling = args[2] == 'fetch' and '--all' in args\n"
@@ -97,7 +104,7 @@ class PullAllTests(unittest.TestCase):
       "   role = 'parent' if child else 'child'\n"
       "   (pathlib.Path(os.environ['HOME']) / (role + '.pid')).write_text("
       "str(os.getpid()))\n"
-      "  time.sleep(2)  # Bounded even before timeout support exists.\n"
+      "  time.sleep(20)  # Bounded even before timeout support exists.\n"
       " if pathlib.Path(args[1]).name == 'failed':\n"
       "  sys.exit(17)\n"
       " if fake:\n"
@@ -146,7 +153,7 @@ class PullAllTests(unittest.TestCase):
       env={**self.env, **env},
       capture_output=True,
       text=True,
-      timeout=15,
+      timeout=120,  # only for a hang: a loaded machine is slow
       check=False,
     )
 
@@ -291,6 +298,15 @@ class PullAllTests(unittest.TestCase):
         not process.stdout.strip() or process.stdout.strip().startswith("Z"),
         process.stdout,
       )
+
+  def test_a_slow_git_is_not_a_stalled_one(self):
+    # Under load a real fetch took longer than the fixtures' short deadline.
+    clone = self.history_clone("slow", behind=2)
+    (clone / "a").write_text("3\n")
+    result = self.run_pullall(SLOW_GIT="0.6")
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("Fast-forwarded " + str(clone), result.stdout)
+    self.assert_at_tip(clone)
 
   def test_gtimeout_fallback_keeps_deadline_when_timeout_is_incompatible(self):
     (self.bin / "timeout").rename(self.bin / "gtimeout")
