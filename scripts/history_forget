@@ -14,3 +14,6 @@ NAS_SMB_PASSWORD=
 UPSTREAM_DEPLOY_TOKEN=
 docker swarm join --token
 Foxfire/60.0
+
+# What the tests of Sofya typed in an interactive shell, hundreds at a time.
+/debug/sofya a -t sofya-app-
