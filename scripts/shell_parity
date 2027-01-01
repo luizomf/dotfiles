@@ -5,15 +5,18 @@
   shell_parity          compare this host's shells; exit 1 when they drifted
   shell_parity HOST     also `ssh HOST CMD` with HOST's own terminal
 
-It starts a terminal's zsh (interactive login, on a pty) and `zsh -c`, which is
-also what `ssh HOST CMD` runs, and compares:
+It starts a terminal's shell (the login shell, bash or else zsh, interactive on
+a pty) and what runs commands here: `zsh -c` where there is a zsh and, for a
+bash login, `bash -lc` and `bash -c` as sshd starts it. It compares:
 
 - every command on PATH: the same name must reach the same file;
 - the names of the exported variables. Values are never read: some are keys.
 
 What differs on purpose is listed below, with the reason. The rest is a
-directory or a variable set only for the prompt (zsh/config/exports, or
-config/shell/exports.sh): move it to config/shell/env.sh, which every shell reads.
+directory or a variable set only for the prompt (bash/.bashrc and bash/config,
+zsh/config/exports, or config/shell/exports.sh): move it to
+config/shell/env.sh, which every shell reads. A plain `bash -c` reads no file at
+all and has what its caller had, so it isn't compared.
 
 Test: python3 -m unittest tests.test_shell_parity
 """
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import os
 import pty
+import pwd
 import re
 import select
 import shutil
@@ -45,14 +49,15 @@ BARE_PATHS = ("/usr/bin:/bin:/usr/sbin:/sbin",) + (
 )
 # ~/.env holds private settings and keys: only a terminal's session has them.
 PRIVATE = (
-  "[[ ! -f ~/.env ]] || source ~/.env; "
-  'for f in ~/.env/.env.*(N); do [[ "${${f:t}#.env.}" == *[.~]* ]] || source $f; done; '
+  'f="$HOME/dotfiles/config/shell/private-env.sh"; [ ! -f "$f" ] || . "$f"; unset f; '
 )
 MARK = "@@shell_parity"
-PROBE = (
-  f'print -r -- "{MARK} path ${{(j.:.)path}}"; '
-  f'print -r -- "{MARK} names ${{(kj.,.)parameters[(R)*export*]}}"'
-)
+# Exported names alone, in words zsh and bash both read.
+NAMES = """$(awk 'BEGIN{for (k in ENVIRON) printf "%s,", k}')"""
+PROBE = f'echo "{MARK} path $PATH"; echo "{MARK} names {NAMES}"'
+NEW_BASH = "/opt/homebrew/bin/bash"
+# Makes bash read ~/.bashrc for a command, as it does under sshd.
+SSHD = {"SSH_CLIENT": "127.0.0.1 1 22"}
 TIMEOUT = 60
 ASKED = "--compare"  # PATH NAMES: what a command got here, from another host
 
@@ -73,16 +78,26 @@ def parse(output: str) -> Shell:
   return {"path": found["path"].split(":"), "names": set(found["names"].split(","))}
 
 
-def zsh() -> str:
-  found = shutil.which("zsh", path="/bin:/usr/bin:/usr/local/bin")
+def zsh() -> str | None:
+  return shutil.which("zsh", path="/bin:/usr/bin:/usr/local/bin")
+
+
+def login_shell() -> str:
+  """The shell a window and `ssh HOST CMD` start here. $SHELL may be older."""
+  shell = pwd.getpwuid(os.getuid()).pw_shell
+  # Apple's bash hands somebody typing to Homebrew's (bash/.bash_profile), which
+  # a probe with a command never sees: ask the one a window ends up in.
+  if shell == "/bin/bash" and os.access(NEW_BASH, os.X_OK):
+    shell = NEW_BASH
+  found = shell if Path(shell).name == "bash" else zsh()
   if found is None:
-    give_up("no zsh here")
+    give_up("no zsh here, and the login shell isn't bash")
   return found
 
 
 def bare(path: str) -> dict[str, str]:
   keep = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME") if k in os.environ}
-  return {**keep, "SHELL": zsh(), "TERM": "xterm-256color", "PATH": path}
+  return {**keep, "SHELL": login_shell(), "TERM": "xterm-256color", "PATH": path}
 
 
 def on_a_terminal(argv: list[str], env: dict[str, str]) -> str:
@@ -108,10 +123,16 @@ def on_a_terminal(argv: list[str], env: dict[str, str]) -> str:
   return output.decode(errors="replace")
 
 
-def command(script: str, *flags: str, path: str = BARE_PATHS[0]) -> Shell:
+def command(
+  shell: str,
+  script: str,
+  flag: str = "-c",
+  path: str = BARE_PATHS[0],
+  extra: dict[str, str] | None = None,
+) -> Shell:
   result = subprocess.run(  # noqa: S603 - our own probe
-    [zsh(), *(flags or ("-c",)), script],
-    env=bare(path),
+    [shell, flag, script],
+    env={**bare(path), **(extra or {})},
     stdin=subprocess.DEVNULL,
     capture_output=True,
     text=True,
@@ -159,11 +180,26 @@ def differences(
   return lines
 
 
+def runners() -> dict[str, Shell]:
+  """What a command gets from each way of running one here."""
+  found: dict[str, Shell] = {}
+  login, other = login_shell(), zsh()
+  for path in BARE_PATHS:
+    if other:
+      found[f"zsh -c from PATH={path}"] = command(other, PROBE, path=path)
+    if Path(login).name == "bash":
+      for title, flag, extra in (("bash -lc", "-lc", None), ("ssh bash", "-c", SSHD)):
+        found[f"{title} from PATH={path}"] = command(login, PROBE, flag, path, extra)
+  return found
+
+
 def drift(shells: dict[str, Shell]) -> int:
   """How many differences each shell has from this host's terminal, printed."""
   # -li as a terminal opens it; -c only carries the question.
-  terminal = parse(on_a_terminal([zsh(), "-lic", PROBE], bare(BARE_PATHS[0])))
-  allowed = command(PROBE, "-lc")["names"] | command(PRIVATE + PROBE)["names"]
+  login = login_shell()
+  terminal = parse(on_a_terminal([login, "-lic", PROBE], bare(BARE_PATHS[0])))
+  allowed = command(login, PROBE, "-lc")["names"]
+  allowed |= command(login, PRIVATE + PROBE)["names"]
   mine, wrong = commands(terminal["path"]), 0
   for title, other in shells.items():
     names = terminal["names"] - other["names"]
@@ -185,10 +221,10 @@ def main() -> int:
   if len(arguments) > 1 or (arguments and arguments[0].startswith("-")):
     print("shell_parity: takes one HOST at most (see --help)", file=sys.stderr)
     return 2
-  wrong = drift({f"zsh -c from PATH={p}": command(PROBE, path=p) for p in BARE_PATHS})
+  wrong = drift(runners())
   if arguments:
     # The host's shell says what it got before anything (a pyenv shim) adds to it.
-    question = f'shell_parity {ASKED} "$PATH" "${{(kj.,.)parameters[(R)*export*]}}"'
+    question = f'shell_parity {ASKED} "$PATH" "{NAMES}"'
     ssh = ["ssh", "-n", "-o", "BatchMode=yes", "--", arguments[0], question]
     result = subprocess.run(ssh, timeout=2 * TIMEOUT, check=False)  # noqa: S603
     if result.returncode not in {0, 1}:

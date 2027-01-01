@@ -14,9 +14,10 @@ changes it again.
 ## Where to edit
 
 A command gets the same environment as a terminal: the same tools, in the same
-versions, whether typed at a prompt, run by `zsh -c` or sent by `ssh HOST CMD`.
-So PATH and exported variables live in `config/shell`, which every shell reads,
-and `scripts/shell_parity` fails when the two drift (`updateall` runs it;
+versions, whether typed at a prompt (of the login shell, bash or zsh), run by
+`zsh -c` or, with bash, `bash -lc`, or sent by `ssh HOST CMD`. So PATH and
+exported variables live in `config/shell`, which every shell reads, and
+`scripts/shell_parity` fails when the two drift (`updateall` runs it;
 `shell_parity HOST` checks another machine over SSH).
 
 - **`config/shell/path.sh`**: the single PATH policy, in plain sh so that Bash
