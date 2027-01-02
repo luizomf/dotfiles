@@ -80,7 +80,8 @@ class SyncHostsTests(unittest.TestCase):
         ".local/share/tmux/lazy",
       ]:
         (home / directory).mkdir(parents=True)
-      (home / ".zshrc").write_text("# isolated shell fixture\n")
+      # Zsh's own syntax, as a real one has: bash reading it prints errors.
+      (home / ".zshrc").write_text("setopt no_beep\ntypeset -U path\n")
       # Peers run their own guard (pullall keeps ~/dotfiles current).
       (home / "dotfiles/scripts").mkdir(parents=True)
       shutil.copy2(
@@ -134,7 +135,9 @@ class SyncHostsTests(unittest.TestCase):
       " env={**os.environ,'HOME':str(home),'ZDOTDIR':str(home)}\n"
       " if host==os.environ.get('FAIL_REMOTE_TRASH') and 'trash' in command: "
       "env['FAIL_TRASH']='1'\n"
-      " sys.exit(subprocess.call(['/bin/zsh','-fc',command],env=env))\n"
+      " shell=['bash','--norc','--noprofile','-c'] "
+      "if os.environ.get('FAKE_SHELL')=='bash' else ['/bin/zsh','-fc']\n"
+      " sys.exit(subprocess.call([*shell,command],env=env))\n"
       "if name=='rsync':\n"
       " src,dst=args[-2:]\n"
       " if src.startswith(os.environ.get('FAIL_PULL','!')+':'): sys.exit(23)\n"
@@ -772,6 +775,29 @@ class SyncHostsTests(unittest.TestCase):
       if "scripts/clear_sannux_transients" in c or "scripts/stop_omnivoicetts" in c
     ]
     self.assertEqual(relevant, [])
+
+  def test_remote_commands_run_cleanly_under_either_account_shell(self):
+    for shell in ("bash", "zsh"):
+      with self.subTest(shell=shell):
+        self.log.write_text("")
+        result = self.run_sync(extra_env={"FAKE_SHELL": shell})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for error in ("command not found", "invalid option", "syntax error"):
+          self.assertNotIn(error, result.stdout + result.stderr)
+        self.assertEqual(sum(c[0] == "pullall" for c in self.commands()), 3)
+
+  def test_no_script_reads_a_startup_file_before_a_command(self):
+    # `ssh HOST CMD` already has PATH and the public variables, whichever the
+    # account's shell; `. ~/.zshrc` there is zsh's syntax handed to bash.
+    reading = re.compile(r"(?:\.|source)\s+~/\.(?:zsh|bash|profile)\w*\s*(?:>.*)?;")
+    found = [
+      f"{path.name}: {line.strip()}"
+      for path in sorted((REPOSITORY / "scripts").iterdir())
+      if path.is_file()
+      for line in path.read_text(errors="replace").splitlines()
+      if reading.search(line) and not line.lstrip().startswith(("#", "alias "))
+    ]
+    self.assertEqual(found, [])
 
   def test_newest_file_is_collected_before_distribution(self):
     for host, text, timestamp in [

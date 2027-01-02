@@ -150,7 +150,7 @@ case "${1:-}" in
         (( before )) && found=1
       else
         "$script_dir/run_all_hosts" --host "$host" --capture \
-          '. ~/.zshrc >/dev/null 2>&1; openwork'
+          'openwork'
         result=$?
       fi
       case "$result" in

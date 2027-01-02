@@ -170,7 +170,9 @@ fi
 if (( skip_pull )); then
   print -r -- 'Skipping Git updates (--skip-pull); file synchronization remains enabled.'
 else
-  run_step 'pullall' "$host_runner" "$@" -- '. ~/.zshrc ; pullall'
+  # No startup file to source: `ssh HOST CMD` has PATH and the public variables
+  # whether the account's shell is bash or zsh.
+  run_step 'pullall' "$host_runner" "$@" -- 'pullall'
 fi
 
 echo
