@@ -39,3 +39,4 @@ alias brewcheck='brew leaves | sort'
 # Tree ignorando .git, __pycache__, node_modules, .venv, dist, .DS_Store
 alias tre="tree --prune -a -C -I '__pycache__|node_modules|.git|.venv|dist|.DS_Store|*.egg*|.pytest_cache|.ruff_cache'"
 alias j="just"
+alias sy='sofya'
