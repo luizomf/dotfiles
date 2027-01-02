@@ -786,19 +786,6 @@ class SyncHostsTests(unittest.TestCase):
           self.assertNotIn(error, result.stdout + result.stderr)
         self.assertEqual(sum(c[0] == "pullall" for c in self.commands()), 3)
 
-  def test_no_script_reads_a_startup_file_before_a_command(self):
-    # `ssh HOST CMD` already has PATH and the public variables, whichever the
-    # account's shell; `. ~/.zshrc` there is zsh's syntax handed to bash.
-    reading = re.compile(r"(?:\.|source)\s+~/\.(?:zsh|bash|profile)\w*\s*(?:>.*)?;")
-    found = [
-      f"{path.name}: {line.strip()}"
-      for path in sorted((REPOSITORY / "scripts").iterdir())
-      if path.is_file()
-      for line in path.read_text(errors="replace").splitlines()
-      if reading.search(line) and not line.lstrip().startswith(("#", "alias "))
-    ]
-    self.assertEqual(found, [])
-
   def test_newest_file_is_collected_before_distribution(self):
     for host, text, timestamp in [
       ("m132", "old", 100),

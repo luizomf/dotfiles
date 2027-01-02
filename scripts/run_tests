@@ -13,8 +13,9 @@
 # python3 -m unittest, shell tests with bash, Lua tests with headless nvim
 # (skipped when nvim is missing).
 # tests/test_cred.sh writes to the host's real secret store, so it runs only in
-# a full run or when named. Repository-wide lints (tests/test_inline_python.py)
-# run with any selection: no single path names what they cover.
+# a full run or when named. Repository-wide lints (tests/test_inline_python.py,
+# tests/test_remote_startup.py) run with any selection: no single path names
+# what they cover.
 
 set -euo pipefail
 
@@ -22,7 +23,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 
 full_run_only=(tests/test_cred.sh)
-every_run=(tests/test_inline_python.py)
+every_run=(tests/test_inline_python.py tests/test_remote_startup.py)
 
 all_tests() {
   local test_file
